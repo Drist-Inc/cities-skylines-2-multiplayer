@@ -92,7 +92,12 @@ namespace CS2M.Helpers
                 }
 
                 byte[] slice = _slices[id];
-                int remain = _sliceLength - offset;
+                if (offset >= slice.Length)
+                {
+                    break;
+                }
+
+                int remain = slice.Length - offset;
                 int toRead = Math.Min(remain, bytes - readBytes);
 
                 fixed (byte* pSource = slice)
@@ -143,29 +148,27 @@ namespace CS2M.Helpers
 
         public bool AppendSlice(byte[] slice)
         {
-            if (slice.Length > _sliceLength)
+            if (slice == null || slice.Length > _sliceLength)
             {
                 return false;
             }
 
-            if (slice.Length < _sliceLength)
+            if (slice.Length == 0)
             {
-                Array.Copy(slice, 0, _sliceBuffer, 0, slice.Length);
-                _slices.Add(_sliceBuffer.ToArray());
-            }
-            else
-            {
-                _slices.Add(slice);
+                return true;
             }
 
-            _streamLength += _sliceLength;
+            byte[] copy = new byte[slice.Length];
+            Array.Copy(slice, 0, copy, 0, slice.Length);
+            _slices.Add(copy);
+            _streamLength += slice.Length;
             return true;
         }
 
         public void Clear()
         {
             _slices.Clear();
-            _sliceWriteOffset = 0;
+            _sliceReadOffset = 0;
             _sliceWriteOffset = 0;
             _streamLength = 0;
         }

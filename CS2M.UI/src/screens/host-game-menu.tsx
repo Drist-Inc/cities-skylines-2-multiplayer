@@ -9,8 +9,10 @@ import {setVal} from "../api";
 export const hostMenuVisible = bindValue<boolean>(mod.id, 'HostMenuVisible');
 export const modSupport = bindValue<Array<any>>(mod.id, 'modSupport');
 export const port = bindValue<number>(mod.id, 'HostPort');
+export const password = bindValue<string>(mod.id, 'Password');
 export const username = bindValue<string>(mod.id, 'Username');
 export const playerStatus = bindValue<string>(mod.id, 'PlayerStatus');
+export const connectedPlayers = bindValue<Array<string>>(mod.id, 'ConnectedPlayers');
 
 export function hideHostGame() {
     trigger(mod.id, "HideHostGameMenu");
@@ -32,8 +34,10 @@ export const HostGameSettings = () => {
     const GameOptionsCSS = getModule('game-ui/menu/components/shared/game-options/game-options.module.scss', 'classes');
 
     let portValue = useValue(port);
+    let passwordValue = useValue(password);
     let usernameValue = useValue(username);
     const status = useValue(playerStatus);
+    const players = useValue(connectedPlayers);
 
     const enabled = status == "INACTIVE";
 
@@ -49,6 +53,10 @@ export const HostGameSettings = () => {
                                     onChange={(val: any) => {
                                         setIntVal("SetHostPort", val)
                                     }}></InputField>
+                        <InputField label={"CS2M.UI.Password"} value={passwordValue} disabled={!enabled}
+                                    onChange={(val: any) => {
+                                        setVal("SetPassword", val)
+                                    }}></InputField>
                         <InputField label={"CS2M.UI.Username"} value={usernameValue} disabled={!enabled}
                                     onChange={(val: any) => {
                                         setVal("SetUsername", val)
@@ -56,7 +64,11 @@ export const HostGameSettings = () => {
                     </NavigationScope>
                 </div>
                 <div className={GameOptionsCSS.infoColumn}>
-
+                    {!enabled && players && players.length > 0 && (
+                        <div>
+                            {players.map((p: string, idx: number) => <div key={idx}>{p}</div>)}
+                        </div>
+                    )}
                 </div>
             </div>
         </FocusBoundary>

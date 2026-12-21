@@ -1,13 +1,17 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading.Tasks;
 using Colossal;
+using CS2M.API;
 using CS2M.API.Commands;
 using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.ApiServer;
 using CS2M.Commands.Data.Internal;
 using CS2M.Helpers;
+using CS2M.Systems;
 using LiteNetLib;
 using Unity.Entities;
 
@@ -16,54 +20,47 @@ namespace CS2M.Networking
     public class NetworkInterface
     {
         public delegate void OnPlayerConnected(Player player);
-
         public delegate void OnPlayerDisconnected(Player player);
-
         public delegate void OnPlayerJoined(Player player);
-
         public delegate void OnPlayerLeft(Player player);
 
+        private const int WorldTransferMaxQueuedPackets = 64;
+
         private static NetworkInterface _instance;
+        private int _nextPlayerId = 1;
 
         public readonly LocalPlayer LocalPlayer = new();
 
         /// <summary>
-        ///     List of all players, which are connected on network level
+        ///     Players connected on the network level (handshake passed, possibly still downloading map).
         /// </summary>
         public List<Player> PlayerListConnected = new();
 
         /// <summary>
-        ///     List of all players, which are connected on game level
+        ///     Players actively joined in gameplay.
         /// </summary>
         public List<Player> PlayerListJoined = new();
 
         public NetworkInterface()
         {
-            PlayerListConnected.Add(LocalPlayer);
-            PlayerListJoined.Add(LocalPlayer);
+            ResetPlayerLists();
         }
 
         public static NetworkInterface Instance => _instance ??= new NetworkInterface();
 
-        /// <summary>
-        ///     Event is triggered, when a player is connected on the network level
-        /// </summary>
         public event OnPlayerConnected PlayerConnectedEvent;
-
-        /// <summary>
-        ///     Event is triggered, when a player disconnects on the network level
-        /// </summary>
         public event OnPlayerDisconnected PlayerDisconnectedEvent;
-
-        /// <summary>
-        ///     Event is triggered, when a player joins on the game level
-        /// </summary>
         public event OnPlayerJoined PlayerJoinedEvent;
-
-        /// <summary>
-        ///     Event is triggered, when a player leaves on the game level
-        /// </summary>
         public event OnPlayerLeft PlayerLeftEvent;
+
+        public void ResetPlayerLists()
+        {
+            PlayerListConnected.Clear();
+            PlayerListJoined.Clear();
+            PlayerListConnected.Add(LocalPlayer);
+            PlayerListJoined.Add(LocalPlayer);
+            _nextPlayerId = 1;
+        }
 
         public void OnUpdate()
         {
@@ -82,12 +79,19 @@ namespace CS2M.Networking
 
         public void StartServer(ConnectionConfig connectionConfig)
         {
+            ResetPlayerLists();
+            LocalPlayer.PlayerId = 0;
+            Command.LocalPlayerId = 0;
+            World.DefaultGameObjectInjectionWorld?
+                .GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
+                .EnsureAllPersistentEntitiesRegistered();
             LocalPlayer.Playing(connectionConfig);
         }
 
         public void StopServer()
         {
             LocalPlayer.Inactive();
+            ResetPlayerLists();
         }
 
         public void SendToAll(CommandBase message)
@@ -103,7 +107,7 @@ namespace CS2M.Networking
             }
             else
             {
-                Log.Warn("Trying to send packet to non-csm player, ignoring.");
+                Log.Warn("Trying to send packet to non-remote player, ignoring.");
             }
         }
 
@@ -124,68 +128,216 @@ namespace CS2M.Networking
 
         public RemotePlayer GetPlayerByPeer(NetPeer peer)
         {
+            if (peer == null) return null;
             return PlayerListConnected
-                .Where(p => p is RemotePlayer)
-                .Cast<RemotePlayer>()
-                .FirstOrDefault(p => p.NetPeer.Id == peer.Id);
+                .OfType<RemotePlayer>()
+                .FirstOrDefault(p => p.NetPeer != null && p.NetPeer.Id == peer.Id);
+        }
+
+        public RemotePlayer GetPlayerById(int playerId)
+        {
+            return PlayerListConnected
+                .OfType<RemotePlayer>()
+                .FirstOrDefault(p => p.PlayerId == playerId);
         }
 
         public bool IsPeerConnected(NetPeer peer)
         {
-            return PlayerListConnected
-                .Where(p => p is RemotePlayer)
-                .Cast<RemotePlayer>()
-                .Any(p => p.NetPeer.Id == peer.Id);
+            return GetPlayerByPeer(peer) != null;
         }
 
         public bool IsPeerJoined(NetPeer peer)
         {
+            if (peer == null) return false;
             return PlayerListJoined
-                .Where(p => p is RemotePlayer)
-                .Cast<RemotePlayer>()
-                .Any(p => p.NetPeer.Id == peer.Id);
+                .OfType<RemotePlayer>()
+                .Any(p => p.NetPeer != null && p.NetPeer.Id == peer.Id);
+        }
+
+        public RemotePlayer CreateConnectedPlayer(NetPeer peer, string username)
+        {
+            int assignedId = _nextPlayerId++;
+            return new RemotePlayer(peer, assignedId, username, PlayerType.CLIENT);
         }
 
         public void PlayerConnected(RemotePlayer player)
         {
-            Log.Debug($"RemotePlayer '{player.Username}' connected.");
+            Log.Info($"RemotePlayer '{player.Username}' (PlayerId={player.PlayerId}) connected.");
+            player.SetStatus(PlayerStatus.DOWNLOADING_MAP);
             PlayerListConnected.Add(player);
             PlayerConnectedEvent?.Invoke(player);
 
-            // Get max packet size from MTU discovery
             int maxPacketSize = player.NetPeer.GetMaxSinglePacketSize(DeliveryMethod.ReliableOrdered);
-            maxPacketSize -= 25; // Maximum packet overhead as computed and tested in `PacketSizeOverhead` unit test
+            maxPacketSize = Math.Max(512, maxPacketSize - 32);
 
-            // Send world
-            TaskManager.instance.EnqueueTask("LoadMap", async () =>
+            TaskManager.instance.EnqueueTask("CS2M_WorldTransfer", async () =>
             {
-                SaveLoadHelper saveLoadHelper =
-                    World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<SaveLoadHelper>();
-                SlicedPacketStream stream = await saveLoadHelper.SaveGame(maxPacketSize);
-                int remainingBytes = (int)stream.Length;
-                bool newTransfer = true;
-
-                var watch = new Stopwatch();
-                watch.Start();
-
-                Log.Debug($"Sending world with size of {stream.Length} bytes. Slice size: {maxPacketSize}");
-                foreach (byte[] slice in stream.GetSlices())
+                try
                 {
-                    remainingBytes -= slice.Length;
-                    var cmd = new WorldTransferCommand
+                    World.DefaultGameObjectInjectionWorld
+                        .GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
+                        .EnsureAllPersistentEntitiesRegistered();
+                    SaveLoadHelper saveLoadHelper =
+                        World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<SaveLoadHelper>();
+                    SlicedPacketStream stream = await saveLoadHelper.SaveGame(maxPacketSize);
+
+                    int remainingBytes = (int)stream.Length;
+                    bool newTransfer = true;
+                    var watch = Stopwatch.StartNew();
+
+                    Log.Info($"Sending world ({stream.Length} bytes, slice={maxPacketSize}) to '{player.Username}'...");
+                    foreach (byte[] slice in stream.GetSlices())
                     {
-                        WorldSlice = slice,
-                        RemainingBytes = remainingBytes,
-                        NewTransfer = newTransfer,
-                    };
+                        if (player.NetPeer == null || player.NetPeer.ConnectionState != ConnectionState.Connected)
+                        {
+                            Log.Warn($"World transfer to '{player.Username}' aborted: peer disconnected.");
+                            return;
+                        }
 
-                    CommandInternal.Instance.SendToClient(player, cmd);
+                        // Backpressure so LiteNetLib reliable queue does not grow unbounded on large saves
+                        while (player.NetPeer.ConnectionState == ConnectionState.Connected &&
+                               player.NetPeer.GetPacketsCountInReliableQueue((byte)DeliveryChannel.WorldTransfer, true)
+                               >= WorldTransferMaxQueuedPackets)
+                        {
+                            await Task.Delay(5);
+                        }
 
-                    newTransfer = false;
+                        if (player.NetPeer.ConnectionState != ConnectionState.Connected)
+                        {
+                            Log.Warn($"World transfer to '{player.Username}' aborted during backpressure.");
+                            return;
+                        }
+
+                        remainingBytes -= slice.Length;
+                        var cmd = new WorldTransferCommand
+                        {
+                            WorldSlice = slice,
+                            RemainingBytes = Math.Max(0, remainingBytes),
+                            NewTransfer = newTransfer,
+                        };
+
+                        LocalPlayer.SendToClient(player.NetPeer, cmd);
+                        newTransfer = false;
+                    }
+
+                    player.SetStatus(PlayerStatus.LOADING_MAP);
+                    Log.Info($"[WorldTransfer] Sent {stream.Length} bytes to '{player.Username}' in {watch.ElapsedMilliseconds}ms");
                 }
-
-                Log.Debug($"[SaveGame] Save game packaging took {watch.ElapsedMilliseconds}ms");
+                catch (Exception ex)
+                {
+                    Log.Error($"[WorldTransfer] Failed transferring world to '{player.Username}'", ex);
+                }
             });
+        }
+
+        public void HandlePreconditionsSuccess(PreconditionsSuccessCommand cmd)
+        {
+            ResetPlayerLists();
+            LocalPlayer.PlayerId = cmd.AssignedPlayerId;
+            Command.LocalPlayerId = cmd.AssignedPlayerId;
+
+            if (cmd.JoinedPlayerIds != null && cmd.JoinedPlayerNames != null)
+            {
+                int count = Math.Min(cmd.JoinedPlayerIds.Count, cmd.JoinedPlayerNames.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    int pid = cmd.JoinedPlayerIds[i];
+                    if (pid == LocalPlayer.PlayerId) continue;
+
+                    var remote = new RemotePlayer(pid, cmd.JoinedPlayerNames[i],
+                        pid == 0 ? PlayerType.SERVER : PlayerType.CLIENT);
+                    remote.SetStatus(PlayerStatus.PLAYING);
+                    PlayerListConnected.Add(remote);
+                    PlayerListJoined.Add(remote);
+                }
+            }
+
+            LocalPlayer.WaitingToJoin();
+        }
+
+        public void HandleClientLevelLoaded(int playerId)
+        {
+            if (LocalPlayer.PlayerType != PlayerType.SERVER)
+            {
+                return;
+            }
+
+            RemotePlayer player = GetPlayerById(playerId);
+            if (player == null)
+            {
+                Log.Warn($"HandleClientLevelLoaded: unknown playerId {playerId}");
+                return;
+            }
+
+            if (!PlayerListJoined.Contains(player))
+            {
+                PlayerListJoined.Add(player);
+            }
+
+            player.SetStatus(PlayerStatus.PLAYING);
+            Log.Info($"Player '{player.Username}' (PlayerId={player.PlayerId}) finished loading and joined gameplay.");
+            Chat.Instance?.PrintGameMessage($"{player.Username} joined the game.");
+
+            PlayerJoinedEvent?.Invoke(player);
+            CommandInternal.Instance.HandleClientConnect(player);
+
+            CommandInternal.Instance.SendToOtherClients(new PlayerJoinedCommand
+            {
+                PlayerId = player.PlayerId,
+                Username = player.Username
+            }, player);
+        }
+
+        public void HandleRemotePlayerJoined(int playerId, string username)
+        {
+            if (playerId == LocalPlayer.PlayerId) return;
+            if (PlayerListJoined.Any(p => p.PlayerId == playerId)) return;
+
+            var remote = new RemotePlayer(playerId, username, PlayerType.CLIENT);
+            remote.SetStatus(PlayerStatus.PLAYING);
+            PlayerListConnected.Add(remote);
+            PlayerListJoined.Add(remote);
+            PlayerJoinedEvent?.Invoke(remote);
+        }
+
+        public void HandleRemotePlayerLeft(int playerId)
+        {
+            RemotePlayer remote = GetPlayerById(playerId);
+            if (remote == null) return;
+
+            PlayerListConnected.Remove(remote);
+            PlayerListJoined.Remove(remote);
+            TransactionHandler.ClearTransactions(playerId);
+            PlayerLeftEvent?.Invoke(remote);
+            PlayerDisconnectedEvent?.Invoke(remote);
+        }
+
+        public void HandlePlayerDisconnected(RemotePlayer player, string reason)
+        {
+            if (player == null) return;
+
+            bool wasJoined = PlayerListJoined.Remove(player);
+            PlayerListConnected.Remove(player);
+            player.HandleDisconnect();
+            TransactionHandler.ClearTransactions(player.PlayerId);
+
+            Log.Info($"Player '{player.Username}' (PlayerId={player.PlayerId}) disconnected ({reason}).");
+
+            if (wasJoined)
+            {
+                Chat.Instance?.PrintGameMessage($"{player.Username} left the game ({reason}).");
+                PlayerLeftEvent?.Invoke(player);
+                CommandInternal.Instance.HandleClientDisconnect(player);
+
+                CommandInternal.Instance.SendToClients(new PlayerLeftCommand
+                {
+                    PlayerId = player.PlayerId,
+                    Username = player.Username,
+                    Reason = reason
+                });
+            }
+
+            PlayerDisconnectedEvent?.Invoke(player);
         }
     }
 }

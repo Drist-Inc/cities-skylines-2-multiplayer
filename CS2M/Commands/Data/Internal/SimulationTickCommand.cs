@@ -1,0 +1,15 @@
+using CS2M.API.Commands;
+
+namespace CS2M.Commands.Data.Internal
+{
+    /// <summary>
+    ///     Periodic authoritative simulation heartbeat broadcast from server to clients.
+    /// </summary>
+    public class SimulationTickCommand : CommandBase
+    {
+        public uint ServerFrameIndex { get; set; }
+        public float SelectedSpeed { get; set; }
+        public int PlayerMoney { get; set; }
+        public bool HasMoney { get; set; }
+    }
+}

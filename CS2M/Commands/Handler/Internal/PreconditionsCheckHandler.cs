@@ -1,4 +1,5 @@
-﻿using System.Linq;
+﻿using System.Collections.Generic;
+using System.Linq;
 using CS2M.API.Commands;
 using CS2M.API.Networking;
 using CS2M.Commands.Data.Internal;
@@ -14,6 +15,8 @@ namespace CS2M.Commands.Handler.Internal
         public PreconditionsCheckHandler()
         {
             TransactionCmd = false;
+            RelayOnServer = false;
+            AllowBeforeJoined = true;
         }
 
         protected override void Handle(PreconditionsCheckCommand command)
@@ -26,33 +29,52 @@ namespace CS2M.Commands.Handler.Internal
 
             PreconditionsUtil.Result result = PreconditionsUtil.CheckPreconditions(command);
 
-            // Check the client username to see if anyone on the server already have a username
-            if (NetworkInterface.Instance.PlayerListConnected.Any(p => p.Username.Equals(command.Username)))
+            string requestedName = string.IsNullOrWhiteSpace(command.Username) ? $"Player{peer.Id}" : command.Username.Trim();
+
+            // Check if anyone on the server already uses this username
+            if (NetworkInterface.Instance.PlayerListConnected.Any(p =>
+                    !string.IsNullOrEmpty(p.Username) && p.Username.Equals(requestedName)))
             {
-                Log.Debug($"[Preconditions Check] Username '{command.Username}' is already connected.");
+                Log.Debug($"[Preconditions Check] Username '{requestedName}' is already connected.");
                 result.Errors |= PreconditionsUtil.Errors.USERNAME_NOT_AVAILABLE;
             }
 
-            // Check the password to see if it matches (only if the server has provided a password).
-            if (!string.IsNullOrEmpty(NetworkInterface.Instance.LocalPlayer.GetConnectionPassword()))
+            // Check the password if the server has one configured
+            string serverPassword = NetworkInterface.Instance.LocalPlayer.GetConnectionPassword();
+            if (!string.IsNullOrEmpty(serverPassword))
             {
-                if (!NetworkInterface.Instance.LocalPlayer.GetConnectionPassword().Equals(command.Password))
+                if (!serverPassword.Equals(command.Password))
                 {
-                    Log.Debug($"[Preconditions Check] Password '{command.Password}' is not correct.");
+                    Log.Debug("[Preconditions Check] Incorrect password.");
                     result.Errors |= PreconditionsUtil.Errors.PASSWORD_INCORRECT;
                 }
             }
 
             if (result.Errors == PreconditionsUtil.Errors.NONE)
             {
-                NetworkInterface.Instance.LocalPlayer.SendToClient(peer, new PreconditionsSuccessCommand());
+                RemotePlayer remotePlayer = NetworkInterface.Instance.CreateConnectedPlayer(peer, requestedName);
 
-                // Add the new player as a connected player
-                NetworkInterface.Instance.PlayerConnected(new RemotePlayer(peer, command.Username, PlayerType.CLIENT));
+                var joinedIds = new List<int>();
+                var joinedNames = new List<string>();
+                foreach (Player p in NetworkInterface.Instance.PlayerListJoined)
+                {
+                    joinedIds.Add(p.PlayerId);
+                    joinedNames.Add(p.Username ?? string.Empty);
+                }
+
+                NetworkInterface.Instance.LocalPlayer.SendToClient(peer, new PreconditionsSuccessCommand
+                {
+                    AssignedPlayerId = remotePlayer.PlayerId,
+                    ServerUsername = NetworkInterface.Instance.LocalPlayer.Username ?? "Host",
+                    JoinedPlayerIds = joinedIds,
+                    JoinedPlayerNames = joinedNames
+                });
+
+                NetworkInterface.Instance.PlayerConnected(remotePlayer);
             }
             else
             {
-                NetworkInterface.Instance.LocalPlayer.SendToClient(peer, new PreconditionsErrorCommand()
+                NetworkInterface.Instance.LocalPlayer.SendToClient(peer, new PreconditionsErrorCommand
                 {
                     Errors = result.Errors,
                     ModVersion = VersionUtil.GetModVersion(),

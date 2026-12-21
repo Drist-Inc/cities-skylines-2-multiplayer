@@ -19,6 +19,8 @@ using Unity.Entities;
 using UnityEngine;
 using BinaryReader = Colossal.Serialization.Entities.BinaryReader;
 using BinaryWriter = Colossal.Serialization.Entities.BinaryWriter;
+using Vector2 = UnityCore::UnityEngine.Vector2;
+using Vector3 = UnityCore::UnityEngine.Vector3;
 
 namespace CS2M.Test
 {

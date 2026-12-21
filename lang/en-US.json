@@ -12,6 +12,7 @@
   "CS2M.UI.Multiplayer": "Multiplayer",
   "CS2M.UI.IPAddress": "IP Address",
   "CS2M.UI.Port": "Port",
+  "CS2M.UI.Password": "Password",
   "CS2M.UI.Username": "Username",
   "CS2M.UI.Compatibility": "Compatibility Info",
   "CS2M.UI.ClientSide": "Client Side",

@@ -1,0 +1,21 @@
+<Project>
+    <!-- Optional local developer overrides (gitignored), e.g. CSII_MANAGED_PATH / CSII_USERDATAPATH -->
+    <Import Project="$(MSBuildThisFileDirectory)Directory.Build.props.user"
+            Condition="Exists('$(MSBuildThisFileDirectory)Directory.Build.props.user')" />
+
+    <PropertyGroup>
+        <LangVersion>9</LangVersion>
+        <CSII_TOOLPATH Condition="'$(CSII_TOOLPATH)' == ''">$([System.Environment]::GetEnvironmentVariable('CSII_TOOLPATH'))</CSII_TOOLPATH>
+        <CSII_MANAGED_PATH Condition="'$(CSII_MANAGED_PATH)' == ''">$([System.Environment]::GetEnvironmentVariable('CSII_MANAGED_PATH'))</CSII_MANAGED_PATH>
+        <CSII_USERDATAPATH Condition="'$(CSII_USERDATAPATH)' == ''">$([System.Environment]::GetEnvironmentVariable('CSII_USERDATAPATH'))</CSII_USERDATAPATH>
+        <HasModdingToolchain Condition="'$(CSII_TOOLPATH)' != '' And Exists('$(CSII_TOOLPATH)/Mod.props')">true</HasModdingToolchain>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(CSII_MANAGED_PATH)' != '' And Exists('$(CSII_MANAGED_PATH)')">
+        <ReferencePath>$(ReferencePath);$(CSII_MANAGED_PATH)</ReferencePath>
+    </PropertyGroup>
+
+    <ItemGroup Condition="'$([MSBuild]::IsOSPlatform(&quot;Windows&quot;))' != 'true'">
+        <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    </ItemGroup>
+</Project>

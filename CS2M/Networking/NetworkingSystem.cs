@@ -1,13 +1,10 @@
-﻿using Unity.Entities;
+﻿using CS2M.Helpers;
+using Unity.Entities;
 
 namespace CS2M.Networking
 {
     public partial class NetworkingSystem : SystemBase
     {
-
-        private ConnectionConfig _config;
-        private int _maxPlayers;
-
         protected override void OnCreate()
         {
             base.OnCreate();
@@ -15,6 +12,7 @@ namespace CS2M.Networking
 
         protected override void OnUpdate()
         {
+            TestPipeServer.Instance?.Poll();
             NetworkInterface.Instance.OnUpdate();
         }
     }

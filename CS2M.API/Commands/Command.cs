@@ -9,7 +9,15 @@ namespace CS2M.API.Commands
 
         public static MultiplayerRole CurrentRole { get; set; }
 
-        public static void ConnectToCSM(Action<CommandBase> sendToAll, Action<CommandBase> sendToServer, Action<CommandBase> sendToClients, Func<Type, CommandHandler> getCommandHandler)
+        public static int LocalPlayerId { get; set; } = -1;
+
+        public static bool IsMultiplayerActive => CurrentRole != MultiplayerRole.None;
+
+        public static void ConnectToCSM(
+            Action<CommandBase> sendToAll,
+            Action<CommandBase> sendToServer,
+            Action<CommandBase> sendToClients,
+            Func<Type, CommandHandler> getCommandHandler)
         {
             SendToAll = sendToAll;
             SendToServer = sendToServer;
@@ -30,15 +38,14 @@ namespace CS2M.API.Commands
         None,
 
         /// <summary>
-        ///     The game is connect to a server and must broadcast
-        ///     it's update to the server and update internal values
-        ///     from the server.
+        ///     The game is connected to a server and must broadcast
+        ///     its updates to the server and apply incoming updates.
         /// </summary>
         Client,
 
         /// <summary>
-        ///     The game is acting as a server, it will send out updates to all connected
-        ///     clients and receive information about the game from the clients.
+        ///     The game is acting as a server, sending out updates to all connected
+        ///     clients and coordinating client mutations.
         /// </summary>
         Server
     }

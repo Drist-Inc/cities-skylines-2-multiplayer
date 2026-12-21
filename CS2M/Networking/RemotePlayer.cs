@@ -7,22 +7,29 @@ namespace CS2M.Networking
     {
         public NetPeer NetPeer { get; }
 
-        public RemotePlayer(NetPeer peer, string username, PlayerType playerType) : base()
+        public RemotePlayer(NetPeer peer, int playerId, string username, PlayerType playerType)
         {
             NetPeer = peer;
+            PlayerId = playerId;
             Username = username;
             PlayerType = playerType;
             PlayerStatusChangedEvent += PlayerStatusChanged;
             PlayerTypeChangedEvent += PlayerTypeChanged;
         }
 
-        public RemotePlayer(string username, PlayerType playerType) : base()
+        public RemotePlayer(int playerId, string username, PlayerType playerType)
         {
             NetPeer = null;
+            PlayerId = playerId;
             Username = username;
             PlayerType = playerType;
             PlayerStatusChangedEvent += PlayerStatusChanged;
             PlayerTypeChangedEvent += PlayerTypeChanged;
+        }
+
+        public void SetStatus(PlayerStatus status)
+        {
+            PlayerStatus = status;
         }
 
         public void PlayerStatusChanged(PlayerStatus oldPlayerStatus, PlayerStatus newPlayerStatus)
@@ -43,11 +50,12 @@ namespace CS2M.Networking
 
         public void Disconnect()
         {
-            NetPeer.Disconnect();
+            NetPeer?.Disconnect();
         }
 
         public void HandleDisconnect()
         {
+            PlayerStatus = PlayerStatus.INACTIVE;
         }
     }
 }

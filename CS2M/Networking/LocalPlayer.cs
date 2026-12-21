@@ -1,9 +1,9 @@
-﻿using System;
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Linq;
 using Colossal;
 using Colossal.PSI.Common;
 using CS2M.API.Commands;
+using CS2M.API.Helpers;
 using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.ApiServer;
@@ -20,7 +20,7 @@ namespace CS2M.Networking
     public class LocalPlayer : Player
     {
         private SlicedPacketStream _packetStream;
-        private readonly SaveLoadHelper _saveLoadHelper;
+        private SaveLoadHelper _saveLoadHelper;
         private NetworkManager _networkManager;
         private UISystem _uiSystem;
 
@@ -28,7 +28,16 @@ namespace CS2M.Networking
         {
             PlayerStatusChangedEvent += PlayerStatusChanged;
             PlayerTypeChangedEvent += PlayerTypeChanged;
-            _saveLoadHelper = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<SaveLoadHelper>();
+        }
+
+        private SaveLoadHelper GetSaveLoadHelper()
+        {
+            if (_saveLoadHelper == null && World.DefaultGameObjectInjectionWorld != null)
+            {
+                _saveLoadHelper = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<SaveLoadHelper>();
+            }
+
+            return _saveLoadHelper;
         }
 
         public bool GetServerInfo(ConnectionConfig connectionConfig)
@@ -48,18 +57,25 @@ namespace CS2M.Networking
 
             if (!_networkManager.InitConnect(connectionConfig))
             {
-                _uiSystem.SetJoinErrors("CS2M.UI.JoinError.ClientFailed");
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.ClientFailed");
                 return false;
             }
 
             if (!_networkManager.SetupNatConnect())
             {
-                _uiSystem.SetJoinErrors("CS2M.UI.JoinError.InvalidIP");
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.InvalidIP");
                 return false;
             }
 
             PlayerType = PlayerType.CLIENT;
             PlayerStatus = PlayerStatus.GET_SERVER_INFO;
+
+            // If direct endpoint is immediately ready (loopback / LAN), connect right away
+            if (_networkManager.IsDirectEndpointReady)
+            {
+                return DirectConnect();
+            }
+
             return true;
         }
 
@@ -72,7 +88,7 @@ namespace CS2M.Networking
 
             if (!_networkManager.Connect())
             {
-                _uiSystem.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
                 Inactive();
                 return false;
             }
@@ -91,7 +107,7 @@ namespace CS2M.Networking
 
             if (!_networkManager.Connect())
             {
-                _uiSystem.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
                 Inactive();
                 return false;
             }
@@ -102,7 +118,7 @@ namespace CS2M.Networking
 
         public bool ConnectionFailed()
         {
-            _uiSystem.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
+            _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
             Inactive();
             return true;
         }
@@ -186,7 +202,7 @@ namespace CS2M.Networking
                 errors.Add(string.Join(", ", clientNotServer));
             }
 
-            _uiSystem.SetJoinErrors(errors.ToArray());
+            _uiSystem?.SetJoinErrors(errors.ToArray());
         }
 
         public bool WaitingToJoin()
@@ -196,10 +212,8 @@ namespace CS2M.Networking
                 return false;
             }
 
-            //TODO: Implement JoinRequest
-
             PlayerStatus = PlayerStatus.WAITING_TO_JOIN;
-            return DownloadingMap(); //TODO: Switch to 'return true;', when JoinRequest implemented
+            return DownloadingMap();
         }
 
         public bool DownloadingMap()
@@ -209,10 +223,8 @@ namespace CS2M.Networking
                 return false;
             }
 
-            // Change state to downloading map, next step is to wait until all
-            // map packets have been received by `SliceReceived` below.
             PlayerStatus = PlayerStatus.DOWNLOADING_MAP;
-            _uiSystem.SetLoadProgress(0, 0);
+            _uiSystem?.SetLoadProgress(0, 0);
             return true;
         }
 
@@ -231,13 +243,13 @@ namespace CS2M.Networking
             else if (_packetStream == null)
             {
                 Log.Warn("Received world slice without initialized packet stream");
-                _uiSystem.SetJoinErrors("CS2M.JoinError.DownloadFailed");
+                _uiSystem?.SetJoinErrors("CS2M.JoinError.DownloadFailed");
                 Inactive();
                 return;
             }
 
             _packetStream.AppendSlice(cmd.WorldSlice);
-            _uiSystem.SetLoadProgress((int)_packetStream.Length, cmd.RemainingBytes);
+            _uiSystem?.SetLoadProgress((int)_packetStream.Length, cmd.RemainingBytes);
 
             if (cmd.RemainingBytes == 0)
             {
@@ -255,13 +267,24 @@ namespace CS2M.Networking
             PlayerStatus = PlayerStatus.LOADING_MAP;
             TaskManager.instance.EnqueueTask("LoadMap", async () =>
             {
-                bool success = await _saveLoadHelper.LoadGame(_packetStream);
+                SaveLoadHelper helper = GetSaveLoadHelper();
+                bool success = helper != null && await helper.LoadGame(_packetStream);
+                _packetStream?.Clear();
+                _packetStream = null;
+
                 if (success)
                 {
-                    _packetStream = null; // Clean up save game memory
-                    Playing();
+                    if (Playing())
+                    {
+                        SendToServer(new ClientLevelLoadedCommand());
+                    }
                 }
-                // TODO: Error handling
+                else
+                {
+                    Log.Error("Failed to load transferred multiplayer save game.");
+                    _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.DownloadFailed");
+                    Inactive();
+                }
             });
         }
 
@@ -292,11 +315,8 @@ namespace CS2M.Networking
                 return false;
             }
 
-            //TODO: Setup server variables (player list, etc.)
-
-            PlayerStatus = PlayerStatus.PLAYING;
             PlayerType = PlayerType.SERVER;
-
+            PlayerStatus = PlayerStatus.PLAYING;
             return true;
         }
 
@@ -304,40 +324,35 @@ namespace CS2M.Networking
         {
         }
 
-        // PLAYING -> INACTIVE
         public bool Inactive()
         {
-            // if (PlayerStatus != PlayerStatus.PLAYING)
-            // {
-            //     return false;
-            // }
+            TransactionHandler.ClearTransactions();
+            IgnoreHelper.Instance.ResetIgnore();
 
-            if (PlayerType == PlayerType.SERVER)
-            {
-                //TODO: Clear server variables (player list, etc.)
-            }
-            else if (PlayerType == PlayerType.CLIENT)
-            {
-                //TODO: Clean-Up client
-            }
+            _packetStream?.Clear();
+            _packetStream = null;
 
             _networkManager?.Stop();
+            _networkManager = null;
 
             PlayerStatus = PlayerStatus.INACTIVE;
             PlayerType = PlayerType.NONE;
+            PlayerId = -1;
+            Command.LocalPlayerId = -1;
             return true;
         }
 
         public void OnUpdate()
         {
-            if (_uiSystem == null)
+            if (_uiSystem == null && World.DefaultGameObjectInjectionWorld != null)
             {
                 _uiSystem = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<UISystem>();
             }
 
-            if (PlayerStatus != PlayerStatus.INACTIVE)
+            if (PlayerStatus != PlayerStatus.INACTIVE && _networkManager != null)
             {
                 _networkManager.ProcessEvents();
+                TransactionHandler.FinishSend();
             }
         }
 
@@ -345,7 +360,6 @@ namespace CS2M.Networking
         {
             if (PlayerStatus != PlayerStatus.INACTIVE)
             {
-                //TODO: Print Warning
                 return;
             }
 
@@ -359,7 +373,7 @@ namespace CS2M.Networking
 
         public string GetConnectionPassword()
         {
-            return _networkManager.GetConnectionPassword();
+            return _networkManager?.GetConnectionPassword() ?? string.Empty;
         }
 
         public void SendToAll(CommandBase message)
@@ -367,18 +381,18 @@ namespace CS2M.Networking
             message.SenderId = PlayerId;
             if (PlayerType == PlayerType.SERVER)
             {
-                _networkManager.SendToAllClients(message);
+                _networkManager?.SendToAllClients(message);
             }
-            else
+            else if (PlayerType == PlayerType.CLIENT)
             {
-                _networkManager.SendToServer(message);
+                _networkManager?.SendToServer(message);
             }
         }
 
         public void SendToClient(NetPeer peer, CommandBase message)
         {
             message.SenderId = PlayerId;
-            _networkManager.SendToClient(peer, message);
+            _networkManager?.SendToClient(peer, message);
         }
 
         public void SendToServer(CommandBase message)
@@ -386,7 +400,7 @@ namespace CS2M.Networking
             if (PlayerType == PlayerType.CLIENT)
             {
                 message.SenderId = PlayerId;
-                _networkManager.SendToServer(message);
+                _networkManager?.SendToServer(message);
             }
         }
 
@@ -395,13 +409,13 @@ namespace CS2M.Networking
             if (PlayerType == PlayerType.SERVER)
             {
                 message.SenderId = PlayerId;
-                _networkManager.SendToAllClients(message);
+                _networkManager?.SendToAllClients(message);
             }
         }
 
         public void SendToApiServer(ApiCommandBase message)
         {
-            _networkManager.SendToApiServer(message);
+            _networkManager?.SendToApiServer(message);
         }
 
         public void PlayerStatusChanged(PlayerStatus oldPlayerStatus, PlayerStatus newPlayerStatus)
@@ -412,6 +426,12 @@ namespace CS2M.Networking
         public void PlayerTypeChanged(PlayerType oldPlayerType, PlayerType newPlayerType)
         {
             Log.Debug($"LocalPlayer: changed player type from {oldPlayerType} to {newPlayerType}");
+            Command.CurrentRole = newPlayerType switch
+            {
+                PlayerType.SERVER => MultiplayerRole.Server,
+                PlayerType.CLIENT => MultiplayerRole.Client,
+                _ => MultiplayerRole.None
+            };
         }
     }
 }

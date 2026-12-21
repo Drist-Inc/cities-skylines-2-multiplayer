@@ -9,11 +9,13 @@ namespace CS2M.Commands.Handler.Internal
         public PreconditionsSuccessHandler()
         {
             TransactionCmd = false;
+            RelayOnServer = false;
+            AllowBeforeJoined = true;
         }
 
         protected override void Handle(PreconditionsSuccessCommand command)
         {
-            NetworkInterface.Instance.LocalPlayer.WaitingToJoin();
+            NetworkInterface.Instance.HandlePreconditionsSuccess(command);
         }
     }
 }

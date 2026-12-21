@@ -6,6 +6,14 @@ namespace CS2M.Commands.Handler.Internal
 {
     public class WorldTransferHandler : CommandHandler<WorldTransferCommand>
     {
+        public WorldTransferHandler()
+        {
+            TransactionCmd = false;
+            RelayOnServer = false;
+            AllowBeforeJoined = true;
+            Channel = DeliveryChannel.WorldTransfer;
+        }
+
         protected override void Handle(WorldTransferCommand command)
         {
             NetworkInterface.Instance.LocalPlayer.SliceReceived(command);

@@ -32,92 +32,105 @@ namespace CS2M.Commands
             Command.ConnectToCSM(SendToAll, SendToServer, SendToClients, GetCommandHandler);
         }
 
-        /// <summary>
-        ///     This method is used to send a command to a connected client.
-        ///     Does only work if the current game acts as a server.
-        /// </summary>
-        /// <param name="player">The Player to send the command to.</param>
-        /// <param name="command">The command to send.</param>
         public void SendToClient(Player player, CommandBase command)
         {
+            TransactionHandler.StartTransaction(command);
             NetworkInterface.Instance.SendToClient(player, command);
         }
 
-        /// <summary>
-        ///     This method is used to send a command to all connected clients.
-        ///     Does only work if the current game acts as a server.
-        /// </summary>
-        /// <param name="command">The command to send.</param>
         public void SendToClients(CommandBase command)
         {
-            // TransactionHandler.StartTransaction(command);
-            //
+            TransactionHandler.StartTransaction(command);
             NetworkInterface.Instance.SendToClients(command);
         }
 
-        // /// <summary>
-        // ///     This method is used to send a command to all connected clients except the excluded player.
-        // ///     Does only work if the current game acts as a server.
-        // /// </summary>
-        // /// <param name="command">The command to send.</param>
-        // /// <param name="exclude">The player to not send the packet to.</param>
-        // public void SendToOtherClients(CommandBase command, Player exclude)
-        // {
-        //     foreach (CSMPlayer player in MultiplayerManager.Instance.CurrentServer.ConnectedPlayers.Values)
-        //     {
-        //         if (player.Equals(exclude))
-        //             continue;
-        //
-        //         SendToClient(player, command);
-        //     }
-        // }
+        public void SendToOtherClients(CommandBase command, Player exclude)
+        {
+            foreach (Player player in NetworkInterface.Instance.PlayerListJoined.ToList())
+            {
+                if (player is not RemotePlayer remotePlayer)
+                {
+                    continue;
+                }
 
-        /// <summary>
-        ///     This method is used to send a command to the server.
-        ///     Does only work if the current game acts as a client.
-        /// </summary>
-        /// <param name="command">The command to send.</param>
+                if (exclude != null && remotePlayer.PlayerId == exclude.PlayerId)
+                {
+                    continue;
+                }
+
+                NetworkInterface.Instance.SendToClient(remotePlayer, command);
+            }
+        }
+
         public void SendToServer(CommandBase command)
         {
-            // if (MultiplayerManager.Instance.CurrentClient.Status == ClientStatus.Disconnected ||
-            //     MultiplayerManager.Instance.CurrentClient.Status == ClientStatus.PreConnecting)
-            //     return;
-            //
-            // TransactionHandler.StartTransaction(command);
-            //
+            if (NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.INACTIVE)
+            {
+                return;
+            }
+
+            TransactionHandler.StartTransaction(command);
             NetworkInterface.Instance.SendToServer(command);
         }
 
-        /// <summary>
-        ///     This method is used to send a command to a connected partner.
-        ///     If the current game acts as a server, the command is sent to all clients.
-        ///     If it acts as a client, the command is sent to the server.
-        /// </summary>
-        /// <param name="command">The command to send.</param>
         public void SendToAll(CommandBase command)
         {
-            NetworkInterface.Instance.SendToAll(command);
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
+            {
+                SendToClients(command);
+            }
+            else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
+            {
+                SendToServer(command);
+            }
         }
 
-        /// <summary>
-        ///     This method is used to get the handler of given command.
-        /// </summary>
-        /// <param name="commandType">The Type of a CommandBase subclass.</param>
-        /// <returns>The handler for the given command.</returns>
+        public void HandleClientConnect(Player player)
+        {
+            foreach (CommandHandler handler in _cmdMapping.Values)
+            {
+                try
+                {
+                    handler.OnClientConnect(player);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"Exception in OnClientConnect for {handler.GetType().Name}", ex);
+                }
+            }
+        }
+
+        public void HandleClientDisconnect(Player player)
+        {
+            foreach (CommandHandler handler in _cmdMapping.Values)
+            {
+                try
+                {
+                    handler.OnClientDisconnect(player);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"Exception in OnClientDisconnect for {handler.GetType().Name}", ex);
+                }
+            }
+        }
+
         public CommandHandler GetCommandHandler(Type commandType)
         {
             _cmdMapping.TryGetValue(commandType, out CommandHandler handler);
             return handler;
         }
 
-        /// <summary>
-        ///     This method is used to get the handler of given command.
-        /// </summary>
-        /// <returns>The handler for the given command.</returns>
         public TH GetCommandHandler<T, TH>() where T : CommandBase where TH : CommandHandler<T>
         {
             _cmdMapping.TryGetValue(typeof(T), out CommandHandler handler);
             return (TH)handler;
+        }
+
+        public DeliveryChannel GetDeliveryChannel(CommandBase command)
+        {
+            CommandHandler handler = GetCommandHandler(command.GetType());
+            return handler?.Channel ?? DeliveryChannel.Gameplay;
         }
 
         public byte[] Serialize(CommandBase command)
@@ -135,9 +148,7 @@ namespace CS2M.Commands
             _cmdMapping.Clear();
             try
             {
-                // Configure MessagePack resolver
                 IFormatterResolver resolver = CompositeResolver.Create(
-                    // enable extension packages first
                     ColossalResolver.Instance,
                     UnityBlitResolver.Instance,
                     UnityResolver.Instance,
@@ -145,10 +156,7 @@ namespace CS2M.Commands
                 );
                 MessagePackSerializerOptionsBuilder options =
                     MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure();
-                // First, find all CSM classes, then the other mods. This is necessary to
-                // ensure that our management packets have always the same ids,
-                // as for example the ConnectionRequest and ConnectionResult commands are used
-                // to determine the installed mods.
+
                 List<Type> packets = AssemblyHelper.FindClassesInCSM(typeof(CommandHandler)).ToList();
                 var assemblies = new List<Assembly>
                 {
@@ -166,7 +174,6 @@ namespace CS2M.Commands
 
                 Log.Info($"Initializing data model with {packets.Count} commands...");
 
-                // Create instances of the handlers, initialize mappings and register command subclasses in the protobuf model
                 foreach (Type type in packets)
                 {
                     var handler = (CommandHandler)Activator.CreateInstance(type);

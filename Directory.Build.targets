@@ -1,0 +1,5 @@
+<Project>
+    <PropertyGroup Condition="'$(CSII_MANAGED_PATH)' != '' And Exists('$(CSII_MANAGED_PATH)')">
+        <AssemblySearchPaths>$(AssemblySearchPaths);$(CSII_MANAGED_PATH)</AssemblySearchPaths>
+    </PropertyGroup>
+</Project>

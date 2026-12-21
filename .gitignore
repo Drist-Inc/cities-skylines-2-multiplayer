@@ -11,4 +11,5 @@ assemblies/*.dll
 CS2M/Library
 *.sln.DotSettings.user
 *csproj.user
+Directory.Build.props.user
 *.drawio.bkp

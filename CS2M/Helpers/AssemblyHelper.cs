@@ -10,8 +10,11 @@ namespace CS2M.Helpers
     {
         private static IEnumerable<Assembly> GetEnabledAssemblies()
         {
-            return GameManager.instance.modManager.Where(info => info.asset.isEnabled)
-                .Select(info => info.asset.assembly).ToList();
+            return GameManager.instance.modManager
+                .Where(info => info.isLoaded && info.asset != null && info.asset.assembly != null)
+                .Select(info => info.asset.assembly)
+                .Distinct()
+                .ToList();
         }
 
         /// <summary>

@@ -1,0 +1,501 @@
+using System;
+using System.Collections.Generic;
+using Colossal.Serialization.Entities;
+using Game;
+using Game.Areas;
+using Game.Buildings;
+using Game.City;
+using Game.Common;
+using Game.Net;
+using Game.Objects;
+using Game.Prefabs;
+using Game.Routes;
+using Game.Simulation;
+using Game.Tools;
+using Game.Zones;
+using Unity.Collections;
+using Unity.Entities;
+using Unity.Mathematics;
+
+namespace CS2M.Systems
+{
+    public readonly struct WorldChecksumReport
+    {
+        public readonly int RegisteredCount;
+        public readonly int RoadNodeCount;
+        public readonly int RoadEdgeCount;
+        public readonly int BuildingCount;
+        public readonly int ZoneBlockCount;
+        public readonly int AreaCount;
+        public readonly int RouteCount;
+        public readonly int TreeCount;
+        public readonly int Money;
+        public readonly uint FrameIndex;
+        public readonly ulong Hash;
+
+        public WorldChecksumReport(
+            int registeredCount,
+            int roadNodeCount,
+            int roadEdgeCount,
+            int buildingCount,
+            int zoneBlockCount,
+            int areaCount,
+            int routeCount,
+            int treeCount,
+            int money,
+            uint frameIndex,
+            ulong hash)
+        {
+            RegisteredCount = registeredCount;
+            RoadNodeCount = roadNodeCount;
+            RoadEdgeCount = roadEdgeCount;
+            BuildingCount = buildingCount;
+            ZoneBlockCount = zoneBlockCount;
+            AreaCount = areaCount;
+            RouteCount = routeCount;
+            TreeCount = treeCount;
+            Money = money;
+            FrameIndex = frameIndex;
+            Hash = hash;
+        }
+    }
+
+    /// <summary>
+    ///     Maintains a persistent, save-serialized bidirectional mapping between local Unity ECS
+    ///     Entities and stable network IDs (ulong). Because this system implements IDefaultSerializable
+    ///     and writes Entity references through Colossal's native IWriter/IReader, SaveLoadHelper
+    ///     world transfers automatically preserve identical NetId -> Entity mappings on every peer.
+    /// </summary>
+    public partial class NetworkEntityRegistrySystem : GameSystemBase, IDefaultSerializable
+    {
+        private const int SerializationVersion = 1;
+
+        private readonly Dictionary<Entity, ulong> _entityToNetId = new();
+        private readonly Dictionary<ulong, Entity> _netIdToEntity = new();
+        private ulong _nextNetId = 1;
+
+        private PrefabTableSystem _prefabTable;
+        private SimulationSystem _simulationSystem;
+        private CitySystem _citySystem;
+        private EntityQuery _persistentQuery;
+        private EntityQuery _createdQuery;
+
+        public int RegisteredCount => _entityToNetId.Count;
+        public ulong NextNetId => _nextNetId;
+
+        protected override void OnCreate()
+        {
+            base.OnCreate();
+            _prefabTable = World.GetOrCreateSystemManaged<PrefabTableSystem>();
+            _simulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
+            _citySystem = World.GetOrCreateSystemManaged<CitySystem>();
+
+            _persistentQuery = GetEntityQuery(new EntityQueryDesc
+            {
+                Any = new[]
+                {
+                    ComponentType.ReadOnly<Game.Net.Node>(),
+                    ComponentType.ReadOnly<Edge>(),
+                    ComponentType.ReadOnly<Building>(),
+                    ComponentType.ReadOnly<Static>(),
+                    ComponentType.ReadOnly<Tree>(),
+                    ComponentType.ReadOnly<Area>(),
+                    ComponentType.ReadOnly<Route>(),
+                    ComponentType.ReadOnly<Waypoint>(),
+                    ComponentType.ReadOnly<Block>(),
+                },
+                None = new[]
+                {
+                    ComponentType.ReadOnly<Temp>(),
+                    ComponentType.ReadOnly<Deleted>(),
+                }
+            });
+
+            _createdQuery = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<Created>() },
+                Any = new[]
+                {
+                    ComponentType.ReadOnly<Game.Net.Node>(),
+                    ComponentType.ReadOnly<Edge>(),
+                    ComponentType.ReadOnly<Building>(),
+                    ComponentType.ReadOnly<Static>(),
+                    ComponentType.ReadOnly<Tree>(),
+                    ComponentType.ReadOnly<Area>(),
+                    ComponentType.ReadOnly<Route>(),
+                    ComponentType.ReadOnly<Waypoint>(),
+                    ComponentType.ReadOnly<Block>(),
+                },
+                None = new[]
+                {
+                    ComponentType.ReadOnly<Temp>(),
+                    ComponentType.ReadOnly<Deleted>(),
+                }
+            });
+
+            Enabled = false;
+        }
+
+        protected override void OnUpdate()
+        {
+        }
+
+        public bool TryGetNetId(Entity entity, out ulong netId)
+        {
+            if (entity == Entity.Null)
+            {
+                netId = 0;
+                return false;
+            }
+
+            return _entityToNetId.TryGetValue(entity, out netId);
+        }
+
+        public bool TryGetEntity(ulong netId, out Entity entity)
+        {
+            if (netId == 0)
+            {
+                entity = Entity.Null;
+                return false;
+            }
+
+            if (_netIdToEntity.TryGetValue(netId, out entity) && EntityManager.Exists(entity))
+            {
+                return true;
+            }
+
+            entity = Entity.Null;
+            return false;
+        }
+
+        public ulong RegisterEntity(Entity entity)
+        {
+            if (entity == Entity.Null || !EntityManager.Exists(entity))
+            {
+                return 0;
+            }
+
+            if (_entityToNetId.TryGetValue(entity, out ulong existing))
+            {
+                return existing;
+            }
+
+            ulong id = _nextNetId++;
+            _entityToNetId[entity] = id;
+            _netIdToEntity[id] = entity;
+            return id;
+        }
+
+        public void RegisterWithExplicitId(Entity entity, ulong netId)
+        {
+            if (entity == Entity.Null || netId == 0 || !EntityManager.Exists(entity))
+            {
+                return;
+            }
+
+            if (_entityToNetId.TryGetValue(entity, out ulong oldId))
+            {
+                _netIdToEntity.Remove(oldId);
+            }
+
+            if (_netIdToEntity.TryGetValue(netId, out Entity oldEntity))
+            {
+                _entityToNetId.Remove(oldEntity);
+            }
+
+            _entityToNetId[entity] = netId;
+            _netIdToEntity[netId] = entity;
+            if (netId >= _nextNetId)
+            {
+                _nextNetId = netId + 1;
+            }
+        }
+
+        public void PurgeDestroyed()
+        {
+            List<Entity> stale = null;
+            foreach (KeyValuePair<Entity, ulong> kv in _entityToNetId)
+            {
+                if (!EntityManager.Exists(kv.Key) || EntityManager.HasComponent<Deleted>(kv.Key))
+                {
+                    stale ??= new List<Entity>();
+                    stale.Add(kv.Key);
+                }
+            }
+
+            if (stale == null)
+            {
+                return;
+            }
+
+            foreach (Entity e in stale)
+            {
+                if (_entityToNetId.TryGetValue(e, out ulong id))
+                {
+                    _entityToNetId.Remove(e);
+                    _netIdToEntity.Remove(id);
+                }
+            }
+        }
+
+        /// <summary>
+        ///     Scans all persistent world entities and deterministically assigns NetIds to any
+        ///     that are not yet tracked. Called on the host before saving the world for a joining client.
+        /// </summary>
+        public int EnsureAllPersistentEntitiesRegistered()
+        {
+            PurgeDestroyed();
+            int added = 0;
+
+            using NativeArray<Entity> entities = _persistentQuery.ToEntityArray(Allocator.Temp);
+            var unregistered = new List<(Entity entity, string sortKey)>();
+
+            for (int i = 0; i < entities.Length; i++)
+            {
+                Entity e = entities[i];
+                if (_entityToNetId.ContainsKey(e))
+                {
+                    continue;
+                }
+
+                unregistered.Add((e, BuildCanonicalSortKey(e)));
+            }
+
+            if (unregistered.Count == 0)
+            {
+                return 0;
+            }
+
+            unregistered.Sort((a, b) => string.CompareOrdinal(a.sortKey, b.sortKey));
+
+            foreach ((Entity e, string _) in unregistered)
+            {
+                RegisterEntity(e);
+                added++;
+            }
+
+            Log.Info($"[NetRegistry] Registered {added} persistent entities (total={_entityToNetId.Count}, nextId={_nextNetId}).");
+            return added;
+        }
+
+        /// <summary>
+        ///     Collects newly Created persistent entities in canonical order.
+        /// </summary>
+        public List<Entity> GetCanonicalCreatedEntities()
+        {
+            using NativeArray<Entity> entities = _createdQuery.ToEntityArray(Allocator.Temp);
+            var list = new List<(Entity entity, string sortKey)>(entities.Length);
+
+            for (int i = 0; i < entities.Length; i++)
+            {
+                Entity e = entities[i];
+                list.Add((e, BuildCanonicalSortKey(e)));
+            }
+
+            list.Sort((a, b) => string.CompareOrdinal(a.sortKey, b.sortKey));
+            var result = new List<Entity>(list.Count);
+            foreach ((Entity e, string _) in list)
+            {
+                result.Add(e);
+            }
+
+            return result;
+        }
+
+        private string BuildCanonicalSortKey(Entity e)
+        {
+            string prefabName = string.Empty;
+            if (EntityManager.HasComponent<PrefabRef>(e))
+            {
+                PrefabRef prefabRef = EntityManager.GetComponentData<PrefabRef>(e);
+                prefabName = _prefabTable.GetPrefabDebugName(prefabRef.m_Prefab);
+            }
+
+            float3 pos = GetEntityPosition(e);
+            int qx = (int)math.round(pos.x * 100f);
+            int qy = (int)math.round(pos.y * 100f);
+            int qz = (int)math.round(pos.z * 100f);
+            return $"{prefabName}|{qx:D9}|{qy:D9}|{qz:D9}";
+        }
+
+        private float3 GetEntityPosition(Entity e)
+        {
+            if (EntityManager.HasComponent<Transform>(e))
+            {
+                return EntityManager.GetComponentData<Transform>(e).m_Position;
+            }
+
+            if (EntityManager.HasComponent<Game.Net.Node>(e))
+            {
+                return EntityManager.GetComponentData<Game.Net.Node>(e).m_Position;
+            }
+
+            if (EntityManager.HasComponent<Edge>(e))
+            {
+                Edge edge = EntityManager.GetComponentData<Edge>(e);
+                float3 a = EntityManager.HasComponent<Game.Net.Node>(edge.m_Start)
+                    ? EntityManager.GetComponentData<Game.Net.Node>(edge.m_Start).m_Position
+                    : float3.zero;
+                float3 b = EntityManager.HasComponent<Game.Net.Node>(edge.m_End)
+                    ? EntityManager.GetComponentData<Game.Net.Node>(edge.m_End).m_Position
+                    : float3.zero;
+                return (a + b) * 0.5f;
+            }
+
+            if (EntityManager.HasComponent<Block>(e))
+            {
+                return EntityManager.GetComponentData<Block>(e).m_Position;
+            }
+
+            if (EntityManager.HasComponent<Position>(e))
+            {
+                return EntityManager.GetComponentData<Position>(e).m_Position;
+            }
+
+            return float3.zero;
+        }
+
+        public WorldChecksumReport ComputeWorldChecksum()
+        {
+            PurgeDestroyed();
+
+            int roadNodes = 0;
+            int roadEdges = 0;
+            int buildings = 0;
+            int zoneBlocks = 0;
+            int areas = 0;
+            int routes = 0;
+            int trees = 0;
+
+            var entries = new List<(ulong netId, Entity entity)>(_entityToNetId.Count);
+            foreach (KeyValuePair<Entity, ulong> kv in _entityToNetId)
+            {
+                entries.Add((kv.Value, kv.Key));
+            }
+
+            entries.Sort((a, b) => a.netId.CompareTo(b.netId));
+
+            const ulong fnvOffset = 14695981039346656037UL;
+            const ulong fnvPrime = 1099511628211UL;
+            ulong hash = fnvOffset;
+
+            void MixUlong(ulong v)
+            {
+                for (int b = 0; b < 8; b++)
+                {
+                    hash ^= (v >> (b * 8)) & 0xFFUL;
+                    hash *= fnvPrime;
+                }
+            }
+
+            void MixString(string s)
+            {
+                if (string.IsNullOrEmpty(s)) return;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    hash ^= s[i];
+                    hash *= fnvPrime;
+                }
+            }
+
+            foreach ((ulong netId, Entity e) in entries)
+            {
+                if (EntityManager.HasComponent<Game.Net.Node>(e)) roadNodes++;
+                if (EntityManager.HasComponent<Edge>(e)) roadEdges++;
+                if (EntityManager.HasComponent<Building>(e)) buildings++;
+                if (EntityManager.HasComponent<Block>(e)) zoneBlocks++;
+                if (EntityManager.HasComponent<Area>(e)) areas++;
+                if (EntityManager.HasComponent<Route>(e)) routes++;
+                if (EntityManager.HasComponent<Tree>(e)) trees++;
+
+                MixUlong(netId);
+                if (EntityManager.HasComponent<PrefabRef>(e))
+                {
+                    MixString(_prefabTable.GetPrefabDebugName(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab));
+                }
+
+                float3 pos = GetEntityPosition(e);
+                MixUlong((ulong)(long)math.round(pos.x * 10f));
+                MixUlong((ulong)(long)math.round(pos.y * 10f));
+                MixUlong((ulong)(long)math.round(pos.z * 10f));
+            }
+
+            int money = 0;
+            if (_citySystem != null && _citySystem.City != Entity.Null &&
+                EntityManager.HasComponent<PlayerMoney>(_citySystem.City))
+            {
+                money = EntityManager.GetComponentData<PlayerMoney>(_citySystem.City).money;
+            }
+
+            uint frame = _simulationSystem?.frameIndex ?? 0u;
+
+            return new WorldChecksumReport(
+                entries.Count,
+                roadNodes,
+                roadEdges,
+                buildings,
+                zoneBlocks,
+                areas,
+                routes,
+                trees,
+                money,
+                frame,
+                hash);
+        }
+
+        public void Serialize<TWriter>(TWriter writer) where TWriter : IWriter
+        {
+            PurgeDestroyed();
+            writer.Write(SerializationVersion);
+            writer.Write(_nextNetId);
+            writer.Write(_entityToNetId.Count);
+
+            foreach (KeyValuePair<Entity, ulong> kv in _entityToNetId)
+            {
+                writer.Write(kv.Value);
+                writer.Write(kv.Key);
+            }
+
+            Log.Debug($"[NetRegistry] Serialized {_entityToNetId.Count} entities (nextId={_nextNetId}).");
+        }
+
+        public void Deserialize<TReader>(TReader reader) where TReader : IReader
+        {
+            _entityToNetId.Clear();
+            _netIdToEntity.Clear();
+
+            reader.Read(out int version);
+            if (version != SerializationVersion)
+            {
+                Log.Warn($"[NetRegistry] Unexpected serialization version {version}; resetting registry.");
+                _nextNetId = 1;
+                return;
+            }
+
+            reader.Read(out ulong nextNetId);
+            _nextNetId = Math.Max(1UL, nextNetId);
+
+            reader.Read(out int count);
+            for (int i = 0; i < count; i++)
+            {
+                reader.Read(out ulong netId);
+                reader.Read(out Entity entity);
+                if (netId != 0 && entity != Entity.Null)
+                {
+                    _entityToNetId[entity] = netId;
+                    _netIdToEntity[netId] = entity;
+                }
+            }
+
+            Log.Info($"[NetRegistry] Deserialized {_entityToNetId.Count} entities (nextId={_nextNetId}).");
+        }
+
+        public void SetDefaults(Context context)
+        {
+            _entityToNetId.Clear();
+            _netIdToEntity.Clear();
+            _nextNetId = 1;
+            _prefabTable?.ClearCache();
+        }
+    }
+}

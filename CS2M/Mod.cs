@@ -2,14 +2,19 @@
 using Colossal.IO.AssetDatabase;
 using CS2M.Commands;
 using CS2M.Commands.ApiServer;
+using CS2M.Helpers;
 using CS2M.Mods;
 using CS2M.Networking;
 using CS2M.Settings;
+using CS2M.Systems;
 using CS2M.UI;
+using CS2M.Util;
 using Game;
 using Game.Modding;
+using Game.Serialization;
 using HarmonyLib;
 using LiteNetLib;
+using Unity.Entities;
 
 namespace CS2M
 {
@@ -45,6 +50,9 @@ namespace CS2M
             Instance = this;
             Log.Info($"Loading {Name} version {Assembly.GetExecutingAssembly().GetName().Version}");
 
+            // Load built-in localization files without requiring external localization mods
+            LocaleLoader.LoadLocales();
+
             // Register mod settings to game options UI.
             Log.Info("Loading Mod Settings");
             Settings = new ModSettings(this);
@@ -67,13 +75,25 @@ namespace CS2M
             harmony.PatchAll(Assembly.GetExecutingAssembly());
 
             // Set up systems
+            World world = World.DefaultGameObjectInjectionWorld;
+            world.GetOrCreateSystemManaged<PrefabTableSystem>();
+            world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            world.GetOrCreateSystemManaged<SerializerSystem>().SetDirty();
+
             updateSystem.UpdateBefore<NetworkingSystem>(SystemUpdatePhase.PreSimulation);
+            updateSystem.UpdateAfter<SimulationSyncSystem>(SystemUpdatePhase.PreSimulation);
             updateSystem.UpdateAt<UISystem>(SystemUpdatePhase.UIUpdate);
+
+            // Optional opt-in local E2E test pipe (active only when CS2M_TEST_PIPE env var is set)
+            TestPipeServer.TryStartFromEnvironment();
+
             Log.Info("Loading complete");
         }
 
         public void OnDispose()
         {
+            TestPipeServer.StopIfRunning();
+            NetworkInterface.Instance.StopServer();
             new Harmony(HarmonyPatchID).UnpatchAll(HarmonyPatchID);
 
             ModSupport.Instance.DestroyConnections();

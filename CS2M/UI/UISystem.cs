@@ -27,7 +27,9 @@ namespace CS2M.UI
         private ValueBinding<string> _joinIPAddress;
         private ValueBinding<bool> _joinMenuVisible;
         private ValueBinding<int> _joinPort;
+        private ValueBinding<string> _password;
         private ValueBinding<List<string>> _joinErrorMessage;
+        private ValueBinding<List<string>> _connectedPlayers;
 
         private ValueBinding<List<ModSupportStatus>> _modSupportStatus;
         private ValueBinding<string> _playerStatus;
@@ -62,6 +64,7 @@ namespace CS2M.UI
             AddBinding(new TriggerBinding<string>(Mod.Name, "SetJoinIpAddress", ip => { _joinIPAddress.Update(ip); }));
             AddBinding(new TriggerBinding<int>(Mod.Name, "SetJoinPort", port => { _joinPort.Update(port); }));
             AddBinding(new TriggerBinding<int>(Mod.Name, "SetHostPort", port => { _hostPort.Update(port); }));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "SetPassword", password => { _password.Update(password); }));
             AddBinding(new TriggerBinding<string>(Mod.Name, "SetUsername",
                 username => { _username.Update(username); }));
 
@@ -74,10 +77,11 @@ namespace CS2M.UI
             AddBinding(_modSupportStatus = new ValueBinding<List<ModSupportStatus>>(Mod.Name, "modSupport",
                 new List<ModSupportStatus>(), new ListWriter<ModSupportStatus>(new ValueWriter<ModSupportStatus>())));
 
-            AddBinding(_joinIPAddress = new ValueBinding<string>(Mod.Name, "JoinIpAddress", ""));
-            AddBinding(_joinPort = new ValueBinding<int>(Mod.Name, "JoinPort", 0));
-            AddBinding(_hostPort = new ValueBinding<int>(Mod.Name, "HostPort", 0));
-            AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", ""));
+            AddBinding(_joinIPAddress = new ValueBinding<string>(Mod.Name, "JoinIpAddress", "127.0.0.1"));
+            AddBinding(_joinPort = new ValueBinding<int>(Mod.Name, "JoinPort", 4230));
+            AddBinding(_hostPort = new ValueBinding<int>(Mod.Name, "HostPort", 4230));
+            AddBinding(_password = new ValueBinding<string>(Mod.Name, "Password", ""));
+            AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", "Player"));
 
             AddBinding(_playerStatus = new ValueBinding<string>(Mod.Name, "PlayerStatus", "INACTIVE"));
             AddBinding(_downloadDone = new ValueBinding<int>(Mod.Name, "DownloadDone", 0));
@@ -85,17 +89,23 @@ namespace CS2M.UI
             AddBinding(_downloadSpeed = new ValueBinding<int>(Mod.Name, "DownloadSpeed", 0));
             AddBinding(_joinErrorMessage = new ValueBinding<List<string>>(Mod.Name, "JoinErrorMessage",
                 new List<string>(), new ListWriter<string>()));
+            AddBinding(_connectedPlayers = new ValueBinding<List<string>>(Mod.Name, "ConnectedPlayers",
+                new List<string>(), new ListWriter<string>()));
 
             RegisterChatPanelBindings();
 
             NetworkInterface.Instance.LocalPlayer.PlayerStatusChangedEvent += (_, status) =>
             {
                 _playerStatus.Update(status.ToString());
+                RefreshConnectedPlayers();
                 if (status == PlayerStatus.LOADING_MAP)
                 {
                     _joinMenuVisible.Update(false);
                 }
             };
+            NetworkInterface.Instance.PlayerJoinedEvent += _ => RefreshConnectedPlayers();
+            NetworkInterface.Instance.PlayerLeftEvent += _ => RefreshConnectedPlayers();
+            NetworkInterface.Instance.PlayerDisconnectedEvent += _ => RefreshConnectedPlayers();
         }
 
         private void RefreshModSupport()
@@ -132,16 +142,24 @@ namespace CS2M.UI
             _hostMenuVisible.Update(false);
         }
 
+        private void RefreshConnectedPlayers()
+        {
+            _connectedPlayers?.Update(
+                NetworkInterface.Instance.PlayerListJoined
+                    .Select(p => $"{p.Username} (#{p.PlayerId})")
+                    .ToList());
+        }
+
         private void JoinGame()
         {
             NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
-            NetworkInterface.Instance.Connect(new ConnectionConfig(_joinIPAddress.value, _joinPort.value, ""));
+            NetworkInterface.Instance.Connect(new ConnectionConfig(_joinIPAddress.value, _joinPort.value, _password.value));
         }
 
         private void HostGame()
         {
             NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
-            NetworkInterface.Instance.StartServer(new ConnectionConfig(_hostPort.value));
+            NetworkInterface.Instance.StartServer(new ConnectionConfig(_hostPort.value, _password.value));
         }
 
         private void StopServer()

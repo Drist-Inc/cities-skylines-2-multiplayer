@@ -11,6 +11,7 @@ export const modSupport = bindValue<Array<any>>(mod.id, 'modSupport');
 
 export const ipAddress = bindValue<string>(mod.id, 'JoinIpAddress');
 export const port = bindValue<number>(mod.id, 'JoinPort');
+export const password = bindValue<string>(mod.id, 'Password');
 export const username = bindValue<string>(mod.id, 'Username');
 export const playerStatus = bindValue<string>(mod.id, 'PlayerStatus');
 export const downloadDone = bindValue<number>(mod.id, 'DownloadDone');
@@ -35,6 +36,7 @@ export const JoinGameSettings = () => {
 
     const ipAddressValue = useValue(ipAddress);
     const portValue = useValue(port);
+    const passwordValue = useValue(password);
     const usernameValue = useValue(username);
     const status = useValue(playerStatus);
     const errMsg = useValue(joinErrorMessage);
@@ -101,6 +103,10 @@ export const JoinGameSettings = () => {
                         <InputField label={"CS2M.UI.Port"} value={portValue} disabled={!enabled}
                                     onChange={(val: any) => {
                                         setIntVal("SetJoinPort", val)
+                                    }}></InputField>
+                        <InputField label={"CS2M.UI.Password"} value={passwordValue} disabled={!enabled}
+                                    onChange={(val: any) => {
+                                        setVal("SetPassword", val)
                                     }}></InputField>
                         <InputField label={"CS2M.UI.Username"} value={usernameValue} disabled={!enabled}
                                     onChange={(val: any) => {

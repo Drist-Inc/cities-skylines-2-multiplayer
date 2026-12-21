@@ -9,11 +9,13 @@ namespace CS2M.Commands.Handler.Internal
         public PreconditionsErrorHandler()
         {
             TransactionCmd = false;
+            RelayOnServer = false;
+            AllowBeforeJoined = true;
         }
 
         protected override void Handle(PreconditionsErrorCommand command)
         {
-            Log.Debug($"[Preconditions Error] {command.Errors.ToString()}");
+            Log.Debug($"[Preconditions Error] {command.Errors}");
 
             NetworkInterface.Instance.LocalPlayer.PreconditionsError(command);
         }
