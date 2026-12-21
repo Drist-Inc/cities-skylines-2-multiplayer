@@ -1,4 +1,5 @@
-﻿using System;
+﻿extern alias UnityShims;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -13,8 +14,8 @@ using CS2M.Util;
 using MessagePack;
 using MessagePack.Attributeless;
 using MessagePack.Resolvers;
-using MessagePack.Unity;
-using MessagePack.Unity.Extension;
+using UnityShims::MessagePack.Unity;
+using UnityShims::MessagePack.Unity.Extension;
 
 namespace CS2M.Commands
 {

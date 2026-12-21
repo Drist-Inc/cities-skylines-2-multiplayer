@@ -302,6 +302,11 @@ namespace CS2M.Systems
             return result;
         }
 
+        public string GetCanonicalKey(Entity e)
+        {
+            return BuildCanonicalSortKey(e);
+        }
+
         private string BuildCanonicalSortKey(Entity e)
         {
             string prefabName = string.Empty;

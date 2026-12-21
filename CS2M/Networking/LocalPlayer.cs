@@ -10,6 +10,7 @@ using CS2M.Commands.ApiServer;
 using CS2M.Commands.Data.Internal;
 using CS2M.Helpers;
 using CS2M.Mods;
+using CS2M.Systems;
 using CS2M.UI;
 using CS2M.Util;
 using LiteNetLib;
@@ -230,6 +231,13 @@ namespace CS2M.Networking
 
         public void SliceReceived(WorldTransferCommand cmd)
         {
+            if (cmd.NewTransfer && PlayerStatus == PlayerStatus.PLAYING)
+            {
+                // Seamless live /resync initiated while already playing
+                PlayerStatus = PlayerStatus.DOWNLOADING_MAP;
+                _uiSystem?.SetLoadProgress(0, 0);
+            }
+
             if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP)
             {
                 Log.Warn("Received world slice, but not in downloading state");
@@ -328,6 +336,7 @@ namespace CS2M.Networking
         {
             TransactionHandler.ClearTransactions();
             IgnoreHelper.Instance.ResetIgnore();
+            ToolSyncState.Reset();
 
             _packetStream?.Clear();
             _packetStream = null;

@@ -1,4 +1,5 @@
-﻿using System;
+﻿extern alias UnityShims;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using CS2M.Commands.ApiServer.Handler;
@@ -59,8 +60,8 @@ namespace CS2M.Commands.ApiServer
                 // Configure MessagePack resolver
                 IFormatterResolver resolver = CompositeResolver.Create(
                     // enable extension packages first
-                    MessagePack.Unity.Extension.UnityBlitResolver.Instance,
-                    MessagePack.Unity.UnityResolver.Instance,
+                    UnityShims::MessagePack.Unity.Extension.UnityBlitResolver.Instance,
+                    UnityShims::MessagePack.Unity.UnityResolver.Instance,
                     StandardResolver.Instance
                 );
                 var options = MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure();

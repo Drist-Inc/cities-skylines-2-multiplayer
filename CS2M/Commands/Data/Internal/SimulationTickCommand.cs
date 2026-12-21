@@ -11,5 +11,9 @@ namespace CS2M.Commands.Data.Internal
         public float SelectedSpeed { get; set; }
         public int PlayerMoney { get; set; }
         public bool HasMoney { get; set; }
+        public bool HasClimate { get; set; }
+        public float Temperature { get; set; }
+        public float Precipitation { get; set; }
+        public float Cloudiness { get; set; }
     }
 }

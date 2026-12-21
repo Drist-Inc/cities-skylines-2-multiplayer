@@ -245,6 +245,12 @@ namespace CS2M.Helpers
                     return $"{{\"ok\":true,\"registered\":{r.RegisteredCount},\"roadNodes\":{r.RoadNodeCount},\"roadEdges\":{r.RoadEdgeCount},\"buildings\":{r.BuildingCount},\"zoneBlocks\":{r.ZoneBlockCount},\"areas\":{r.AreaCount},\"routes\":{r.RouteCount},\"trees\":{r.TreeCount},\"money\":{r.Money},\"frameIndex\":{r.FrameIndex},\"hash\":\"{r.Hash:x16}\"}}";
                 }
 
+                case "resync":
+                {
+                    CommandInternal.Instance.SendToServer(new ResyncRequestCommand());
+                    return "{\"ok\":true}";
+                }
+
                 default:
                     return $"{{\"ok\":false,\"error\":\"unknown command: {Escape(verb)}\"}}";
             }

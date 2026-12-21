@@ -21,10 +21,13 @@ namespace CS2M.Systems
     {
         private const float SpeedEpsilon = 0.01f;
         private const uint HeartbeatIntervalFrames = 30u;
+        private const uint ChecksumIntervalFrames = 300u;
         private const int MaxClientLeadFrames = 12;
 
         private SimulationSystem _simulationSystem;
         private CitySystem _citySystem;
+        private ClimateSystem _climateSystem;
+        private NetworkEntityRegistrySystem _registry;
 
         private float _lastObservedSpeed = -1f;
         private float _authoritativeSpeed = 1f;
@@ -32,6 +35,7 @@ namespace CS2M.Systems
         private bool _joinBarrierActive;
         private bool _throttledByServerFrame;
         private uint _lastHeartbeatSentFrame;
+        private uint _lastChecksumSentFrame;
         private uint _lastServerFrame;
 
         protected override void OnCreate()
@@ -39,6 +43,8 @@ namespace CS2M.Systems
             base.OnCreate();
             _simulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
             _citySystem = World.GetOrCreateSystemManaged<CitySystem>();
+            _climateSystem = World.GetOrCreateSystemManaged<ClimateSystem>();
+            _registry = World.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
         }
 
         protected override void OnUpdate()
@@ -54,6 +60,7 @@ namespace CS2M.Systems
                 _lastObservedSpeed = _simulationSystem.selectedSpeed;
                 _joinBarrierActive = false;
                 _throttledByServerFrame = false;
+                ClearClimateOverrides();
                 return;
             }
 
@@ -140,12 +147,30 @@ namespace CS2M.Systems
                     money = EntityManager.GetComponentData<PlayerMoney>(_citySystem.City).money;
                 }
 
+                bool hasClimate = _climateSystem != null;
                 CommandInternal.Instance.SendToClients(new SimulationTickCommand
                 {
                     ServerFrameIndex = frame,
                     SelectedSpeed = currentSpeed,
                     HasMoney = hasMoney,
-                    PlayerMoney = money
+                    PlayerMoney = money,
+                    HasClimate = hasClimate,
+                    Temperature = hasClimate ? (float)_climateSystem.temperature : 0f,
+                    Precipitation = hasClimate ? (float)_climateSystem.precipitation : 0f,
+                    Cloudiness = hasClimate ? (float)_climateSystem.cloudiness : 0f
+                });
+            }
+
+            if (frame >= _lastChecksumSentFrame + ChecksumIntervalFrames && _registry != null)
+            {
+                _lastChecksumSentFrame = frame;
+                WorldChecksumReport report = _registry.ComputeWorldChecksum();
+                CommandInternal.Instance.SendToClients(new WorldChecksumCommand
+                {
+                    RegisteredCount = report.RegisteredCount,
+                    Hash = report.Hash,
+                    FrameIndex = report.FrameIndex,
+                    Money = report.Money
                 });
             }
         }
@@ -242,6 +267,25 @@ namespace CS2M.Systems
                     EntityManager.SetComponentData(_citySystem.City, new PlayerMoney(cmd.PlayerMoney));
                 }
             }
+
+            // Reconcile weather / climate with server
+            if (cmd.HasClimate && _climateSystem != null)
+            {
+                _climateSystem.temperature.overrideValue = cmd.Temperature;
+                _climateSystem.temperature.overrideState = true;
+                _climateSystem.precipitation.overrideValue = cmd.Precipitation;
+                _climateSystem.precipitation.overrideState = true;
+                _climateSystem.cloudiness.overrideValue = cmd.Cloudiness;
+                _climateSystem.cloudiness.overrideState = true;
+            }
+        }
+
+        private void ClearClimateOverrides()
+        {
+            if (_climateSystem == null) return;
+            _climateSystem.temperature.overrideState = false;
+            _climateSystem.precipitation.overrideState = false;
+            _climateSystem.cloudiness.overrideState = false;
         }
 
         private void SetSpeedInternally(float speed)

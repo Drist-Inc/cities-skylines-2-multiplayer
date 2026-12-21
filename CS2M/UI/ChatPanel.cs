@@ -78,18 +78,40 @@ namespace CS2M.UI
 
         private void SendMessage()
         {
+            string text = (LocalChatMessage.value ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(text))
+            {
+                LocalChatMessage.Update(string.Empty);
+                return;
+            }
+
+            if (text.Equals("/resync", StringComparison.OrdinalIgnoreCase))
+            {
+                if (NetworkInterface.Instance.LocalPlayer.PlayerType == API.Networking.PlayerType.CLIENT)
+                {
+                    PrintGameMessage("Requesting full world resync from host...");
+                    CommandInternal.Instance.SendToServer(new ResyncRequestCommand());
+                }
+                else
+                {
+                    PrintGameMessage("Only connected clients can run /resync.");
+                }
+                LocalChatMessage.Update(string.Empty);
+                return;
+            }
+
             string username = GetCurrentUsername();
             if (string.IsNullOrEmpty(username))
             {
                 username = "Local";
             }
 
-            PrintChatMessage(username, LocalChatMessage.value);
+            PrintChatMessage(username, text);
 
             ChatMessageCommand message = new ChatMessageCommand()
             {
-                Username = GetCurrentUsername(),
-                Message = LocalChatMessage.value
+                Username = username,
+                Message = text
             };
             CommandInternal.Instance.SendToAll(message);
 

@@ -82,6 +82,10 @@ namespace CS2M
 
             updateSystem.UpdateBefore<NetworkingSystem>(SystemUpdatePhase.PreSimulation);
             updateSystem.UpdateAfter<SimulationSyncSystem>(SystemUpdatePhase.PreSimulation);
+            updateSystem.UpdateBefore<ToolSyncReplaySystem>(SystemUpdatePhase.PreTool);
+            updateSystem.UpdateBefore<ToolSyncCaptureSystem>(SystemUpdatePhase.ApplyTool);
+            updateSystem.UpdateAfter<ToolSyncCommitSystem>(SystemUpdatePhase.ModificationEnd);
+            updateSystem.UpdateAt<PlayerCursorSystem>(SystemUpdatePhase.Rendering);
             updateSystem.UpdateAt<UISystem>(SystemUpdatePhase.UIUpdate);
 
             // Optional opt-in local E2E test pipe (active only when CS2M_TEST_PIPE env var is set)

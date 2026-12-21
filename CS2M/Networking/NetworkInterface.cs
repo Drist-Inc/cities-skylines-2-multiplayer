@@ -163,10 +163,19 @@ namespace CS2M.Networking
         public void PlayerConnected(RemotePlayer player)
         {
             Log.Info($"RemotePlayer '{player.Username}' (PlayerId={player.PlayerId}) connected.");
-            player.SetStatus(PlayerStatus.DOWNLOADING_MAP);
             PlayerListConnected.Add(player);
             PlayerConnectedEvent?.Invoke(player);
+            SendWorldToPlayer(player);
+        }
 
+        public void SendWorldToPlayer(RemotePlayer player)
+        {
+            if (player == null || player.NetPeer == null)
+            {
+                return;
+            }
+
+            player.SetStatus(PlayerStatus.DOWNLOADING_MAP);
             int maxPacketSize = player.NetPeer.GetMaxSinglePacketSize(DeliveryMethod.ReliableOrdered);
             maxPacketSize = Math.Max(512, maxPacketSize - 32);
 
