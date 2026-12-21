@@ -210,7 +210,7 @@ namespace CS2M.Helpers
             // See GameManager::Save
             while (_saveGameSystem.Enabled)
             {
-                // TODO: Sleep?
+                await Task.Delay(10);
             }
 
             var watch = new Stopwatch();

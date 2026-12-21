@@ -244,7 +244,6 @@ namespace CS2M.Test
             };
 
             blob = MessagePackSerializer.Serialize(cmd, model);
-            Console.WriteLine("[{0}]", string.Join(", ", blob));
 
             // Test if max packet overhead was estimated correctly
             // 1 - 5 bytes type id, 2 bytes "NewTransfer", 2 - 6 bytes "RemainingBytes", 2 - 6 bytes "SenderId", 3 - 6 bytes "WorldSlice" overhead
@@ -254,6 +253,7 @@ namespace CS2M.Test
         }
 
         [Test]
+        [Explicit("Requires Unity native runtime (UnityPlayer NativeList allocator)")]
         public void MsgPack()
         {
             IFormatterResolver resolver = CompositeResolver.Create(

@@ -1,30 +1,62 @@
-# CS2M - Cities: Skylines 2 Multiplayer
+# CS2M — Cities: Skylines II Multiplayer
 
-[![Discord](https://img.shields.io/discord/508902220943851522.svg)](https://discord.gg/RjACPhd)
+Co-op multiplayer mod for **Cities: Skylines II** using a listen-server architecture over LiteNetLib (UDP), MessagePack serialization, and unified Unity DOTS/ECS synchronization.
 
-## Quick Links
+## Features
 
-- [Discord Server](https://discord.gg/RjACPhd)
-- [Developer Resources](https://cs2.paradoxwikis.com/Modding)
-- [Patreon](https://www.patreon.com/CSM_MultiplayerMod)
+- **Multiplayer Networking & Fast World Transfer**
+  - Direct connect (LAN / IP / VPN) and NAT hole-punching fallback on UDP port `4230` (configurable), optional server password, and multi-player server relay.
+  - 3-channel transport (`Gameplay`, `WorldTransfer`, `Transient`) with 32 KB chunked world transfers, join pause-barrier, and zero external localization mod dependencies (built-in native `lang/*.json` loader).
+- **Unified ECS World & Tool Synchronization**
+  - Captures and replays `CreationDefinition` actions natively through the game's `Modification` + `ApplyTool` pipeline with server-authoritative `NetId` bindings (`NetworkEntityRegistrySystem`).
+  - Synchronizes roads, highways, bridges, tunnels, transit tracks, pipes, power lines, upgrades, buildings, sub-upgrades, props, trees, bulldozing, zoning/dezoning, districts/areas, transit routes, and terrain brushes.
+- **Full City Management Synchronization**
+  - Taxes (area, residential job level, commercial/industrial/office resources), service budgets, service fees, loans, development tree unlocks, map tile purchases, city/district/building/route policies (including ticket prices, vehicle counts, building toggles, emptying, day/night schedules), service district assignments, transit vehicle models, route colors/deletion, and custom names.
+- **Simulation, UX & Desync Recovery**
+  - Synchronized game speed/pause, frame-lead throttling, authoritative treasury and weather/climate sync, in-game chat, live remote player cursors via `OverlayRenderSystem`, periodic `O(N)` world checksum checks, and live `/resync` chat command.
 
-## Introduction
+## Installation (Windows)
 
-CS2M is an in-development multiplayer / co-op mod for Cities: Skylines 2. This mod aims to provide a simple client-server experience where users can play and build together in a single game.
+1. Download the latest `CS2M-*-win-x64.zip` from Releases.
+2. Extract the `CS2M` folder into:
+   ```text
+   %USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods\CS2M
+   ```
+3. Launch **Cities: Skylines II** — no additional mod dependencies are required.
+4. Ensure UDP port `4230` (or your chosen port) is allowed through Windows Firewall on the host machine.
 
-Feel free to join the development Discord server [here](https://discord.gg/RjACPhd).
+## Building from Source
 
-## Developer Resources
+### Prerequisites
+- [.NET 8 SDK](https://dotnet.microsoft.com/) (targets `net472` for the mod and `net8.0;net472` for tests)
+- [Node.js 20+](https://nodejs.org/) for `CS2M.UI`
+- Local installation of **Cities: Skylines II** (for `Cities2_Data/Managed/*.dll` reference assemblies)
 
-### Mod Dependencies
+### Configure Managed Assembly Path
+Pass `-p:CSII_MANAGED_PATH="..."` to `dotnet build`, or create a gitignored `Directory.Build.props.user` in the repository root:
 
-Other Cities Skylines 2 mods that are required for CS2M to function properly:
+```xml
+<Project>
+  <PropertyGroup>
+    <CSII_MANAGED_PATH>C:\Program Files (x86)\Steam\steamapps\common\Cities Skylines II\Cities2_Data\Managed</CSII_MANAGED_PATH>
+  </PropertyGroup>
+</Project>
+```
 
-- [I18n EveryWhere](https://mods.paradoxplaza.com/mods/75426/Windows)
+### Build, Test & Package
 
-## Contributors
-A full list of contributors can be found [here](https://github.com/CitiesSkylinesMultiplayer/CS2M/graphs/contributors).
+**Windows (PowerShell):**
+```powershell
+.\scripts\package-release.ps1 -Configuration Release -Version 1.0.0
+```
+
+**Linux / macOS (cross-compile & test):**
+```bash
+dotnet build CS2M.sln -c Release -p:SkipUIBuild=true
+dotnet test CS2M.Test/CS2M.Test.csproj -c Release -f net8.0 --no-build
+./scripts/package-release.sh 1.0.0
+```
 
 ## License
 
-This mod and its source code is licensed under the MIT license.
+MIT License — see [LICENSE](LICENSE).

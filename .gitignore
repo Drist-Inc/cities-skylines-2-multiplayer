@@ -13,3 +13,6 @@ CS2M/Library
 *csproj.user
 Directory.Build.props.user
 *.drawio.bkp
+artifacts/
+dist/
+TestResults/
