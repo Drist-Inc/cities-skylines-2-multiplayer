@@ -24,7 +24,7 @@ namespace CS2M.Networking
         public delegate void OnPlayerJoined(Player player);
         public delegate void OnPlayerLeft(Player player);
 
-        private const int WorldTransferMaxQueuedPackets = 64;
+        private const int WorldTransferMaxQueuedPackets = 48;
 
         private static NetworkInterface _instance;
         private int _nextPlayerId = 1;
@@ -195,38 +195,46 @@ namespace CS2M.Networking
                     var watch = Stopwatch.StartNew();
 
                     Log.Info($"Sending world ({stream.Length} bytes, slice={maxPacketSize}) to '{player.Username}'...");
-                    foreach (byte[] slice in stream.GetSlices())
+                    await Task.Run(async () =>
                     {
-                        if (player.NetPeer == null || player.NetPeer.ConnectionState != ConnectionState.Connected)
+                        foreach (byte[] slice in stream.GetSlices())
                         {
-                            Log.Warn($"World transfer to '{player.Username}' aborted: peer disconnected.");
-                            return;
+                            if (player.NetPeer == null || player.NetPeer.ConnectionState != ConnectionState.Connected)
+                            {
+                                Log.Warn($"World transfer to '{player.Username}' aborted: peer disconnected.");
+                                return;
+                            }
+
+                            // Keep reliable queue below LiteNetLib's 64-packet window to avoid retransmits
+                            while (player.NetPeer.ConnectionState == ConnectionState.Connected &&
+                                   player.NetPeer.GetPacketsCountInReliableQueue((byte)DeliveryChannel.WorldTransfer, true)
+                                   >= WorldTransferMaxQueuedPackets)
+                            {
+                                await Task.Delay(1).ConfigureAwait(false);
+                            }
+
+                            if (player.NetPeer.ConnectionState != ConnectionState.Connected)
+                            {
+                                Log.Warn($"World transfer to '{player.Username}' aborted during backpressure.");
+                                return;
+                            }
+
+                            remainingBytes -= slice.Length;
+                            var cmd = new WorldTransferCommand
+                            {
+                                WorldSlice = slice,
+                                RemainingBytes = Math.Max(0, remainingBytes),
+                                NewTransfer = newTransfer,
+                            };
+
+                            LocalPlayer.SendToClient(player.NetPeer, cmd);
+                            newTransfer = false;
                         }
+                    }).ConfigureAwait(true);
 
-                        // Backpressure so LiteNetLib reliable queue does not grow unbounded on large saves
-                        while (player.NetPeer.ConnectionState == ConnectionState.Connected &&
-                               player.NetPeer.GetPacketsCountInReliableQueue((byte)DeliveryChannel.WorldTransfer, true)
-                               >= WorldTransferMaxQueuedPackets)
-                        {
-                            await Task.Delay(5);
-                        }
-
-                        if (player.NetPeer.ConnectionState != ConnectionState.Connected)
-                        {
-                            Log.Warn($"World transfer to '{player.Username}' aborted during backpressure.");
-                            return;
-                        }
-
-                        remainingBytes -= slice.Length;
-                        var cmd = new WorldTransferCommand
-                        {
-                            WorldSlice = slice,
-                            RemainingBytes = Math.Max(0, remainingBytes),
-                            NewTransfer = newTransfer,
-                        };
-
-                        LocalPlayer.SendToClient(player.NetPeer, cmd);
-                        newTransfer = false;
+                    if (player.NetPeer == null || player.NetPeer.ConnectionState != ConnectionState.Connected)
+                    {
+                        return;
                     }
 
                     player.SetStatus(PlayerStatus.LOADING_MAP);

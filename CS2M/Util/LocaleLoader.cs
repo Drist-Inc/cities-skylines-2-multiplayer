@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using Colossal.IO.AssetDatabase;
 using Colossal.Localization;
+using Colossal.PSI.Environment;
 using Game.SceneFlow;
 
 namespace CS2M.Util
@@ -14,13 +16,34 @@ namespace CS2M.Util
     /// </summary>
     public static class LocaleLoader
     {
+        private static string ResolveModDirectory()
+        {
+            if (Mod.Instance != null &&
+                GameManager.instance?.modManager != null &&
+                GameManager.instance.modManager.TryGetExecutableAsset(Mod.Instance, out ExecutableAsset asset) &&
+                !string.IsNullOrEmpty(asset?.path))
+            {
+                return Path.GetDirectoryName(asset.path);
+            }
+
+            string loc = Assembly.GetExecutingAssembly().Location;
+            if (!string.IsNullOrEmpty(loc))
+            {
+                return Path.GetDirectoryName(loc);
+            }
+
+            string fallback = Path.Combine(EnvPath.kUserDataPath, "Mods", Mod.Name);
+            return Directory.Exists(fallback) ? fallback : null;
+        }
+
         public static void LoadLocales()
         {
             try
             {
-                string assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                string assemblyDir = ResolveModDirectory();
                 if (string.IsNullOrEmpty(assemblyDir))
                 {
+                    Log.Warn("Could not resolve mod directory for native locale loading.");
                     return;
                 }
 

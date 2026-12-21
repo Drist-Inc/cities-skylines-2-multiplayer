@@ -6,6 +6,7 @@ using CS2M.API.Helpers;
 using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.Tools;
+using CS2M.Injections;
 using CS2M.Networking;
 using Game;
 using Game.Areas;
@@ -28,11 +29,13 @@ namespace CS2M.Systems
     {
         public static uint NextActionSeq = 1;
         public static ToolActionCommand PendingLocalAction;
+        public static Entity PendingServiceDistrictOwner;
         public static readonly Dictionary<uint, List<(Entity entity, string key)>> PendingClientCreated = new();
 
         public static void Reset()
         {
             PendingLocalAction = null;
+            PendingServiceDistrictOwner = Entity.Null;
             PendingClientCreated.Clear();
         }
     }
@@ -47,6 +50,7 @@ namespace CS2M.Systems
         private PrefabTableSystem _prefabTable;
         private NetworkEntityRegistrySystem _registry;
         private EntityQuery _definitionQuery;
+        private EntityQuery _tempBrushQuery;
 
         protected override void OnCreate()
         {
@@ -54,7 +58,12 @@ namespace CS2M.Systems
             _toolSystem = World.GetOrCreateSystemManaged<ToolSystem>();
             _prefabTable = World.GetOrCreateSystemManaged<PrefabTableSystem>();
             _registry = World.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-            _definitionQuery = GetEntityQuery(ComponentType.ReadOnly<CreationDefinition>());
+            _definitionQuery = GetEntityQuery(
+                ComponentType.ReadOnly<CreationDefinition>(),
+                ComponentType.Exclude<Deleted>());
+            _tempBrushQuery = GetEntityQuery(
+                ComponentType.ReadOnly<Brush>(),
+                ComponentType.ReadOnly<Temp>());
         }
 
         protected override void OnUpdate()
@@ -74,16 +83,29 @@ namespace CS2M.Systems
                 return;
             }
 
+            if (_toolSystem.activeTool is SelectionToolSystem selTool &&
+                selTool.selectionType == SelectionType.ServiceDistrict &&
+                selTool.selectionOwner != Entity.Null)
+            {
+                ToolSyncState.PendingServiceDistrictOwner = selTool.selectionOwner;
+            }
+
+            string toolName = _toolSystem.activeTool?.toolID ?? _toolSystem.activeTool?.GetType().Name ?? "Unknown";
+            CaptureDefinitionsNow(toolName);
+        }
+
+        internal int CaptureDefinitionsNow(string toolName)
+        {
             using NativeArray<Entity> entities = _definitionQuery.ToEntityArray(Allocator.Temp);
             if (entities.Length == 0)
             {
-                return;
+                return 0;
             }
 
             var cmd = new ToolActionCommand
             {
                 ActionSeq = ToolSyncState.NextActionSeq++,
-                ToolName = _toolSystem.activeTool?.toolID ?? _toolSystem.activeTool?.GetType().Name ?? "Unknown",
+                ToolName = toolName ?? "Unknown",
                 Definitions = new List<SerializedToolDefinition>(entities.Length)
             };
 
@@ -100,13 +122,20 @@ namespace CS2M.Systems
             if (cmd.Definitions.Count > 0)
             {
                 ToolSyncState.PendingLocalAction = cmd;
-                Log.Debug($"[ToolSync] Captured {cmd.Definitions.Count} definitions from {cmd.ToolName} (seq={cmd.ActionSeq}).");
+                SerializedToolDefinition first = cmd.Definitions[0];
+                Log.Info($"[ToolSync] Captured {cmd.Definitions.Count} definitions from {cmd.ToolName} (seq={cmd.ActionSeq}, firstPrefab={first.Prefab?.Name}, flags={first.Flags}, hasNet={first.NetCourse != null}, hasObj={first.ObjectDef != null}).");
             }
+
+            return cmd.Definitions.Count;
         }
 
         private SerializedToolDefinition SerializeDefinition(Entity e)
         {
             CreationDefinition cd = EntityManager.GetComponentData<CreationDefinition>(e);
+            if ((cd.m_Flags & CreationFlags.Permanent) != 0)
+            {
+                return null;
+            }
 
             _prefabTable.TryGetPrefabKey(cd.m_Prefab, out NetPrefabKey prefabKey);
             _prefabTable.TryGetPrefabKey(cd.m_SubPrefab, out NetPrefabKey subPrefabKey);
@@ -179,6 +208,16 @@ namespace CS2M.Systems
             if (EntityManager.HasComponent<BrushDefinition>(e))
             {
                 BrushDefinition bd = EntityManager.GetComponentData<BrushDefinition>(e);
+                float strength = bd.m_Strength;
+                // TerrainToolSystem.Cancel inverts Temp Brush.m_Strength without negating BrushDefinition
+                if (!_tempBrushQuery.IsEmptyIgnoreFilter)
+                {
+                    using NativeArray<Brush> tempBrushes = _tempBrushQuery.ToComponentDataArray<Brush>(Allocator.Temp);
+                    if (tempBrushes.Length > 0 && tempBrushes[0].m_Strength < 0f && strength > 0f)
+                    {
+                        strength = -strength;
+                    }
+                }
                 _prefabTable.TryGetPrefabKey(bd.m_Tool, out NetPrefabKey toolPrefab);
                 dto.BrushDef = new BrushDefinitionDto
                 {
@@ -187,7 +226,7 @@ namespace CS2M.Systems
                     LineBx = bd.m_Line.b.x, LineBy = bd.m_Line.b.y, LineBz = bd.m_Line.b.z,
                     Angle = bd.m_Angle,
                     Size = bd.m_Size,
-                    Strength = bd.m_Strength,
+                    Strength = strength,
                     Time = bd.m_Time,
                     TargetX = bd.m_Target.x, TargetY = bd.m_Target.y, TargetZ = bd.m_Target.z,
                     StartX = bd.m_Start.x, StartY = bd.m_Start.y, StartZ = bd.m_Start.z
@@ -290,6 +329,13 @@ namespace CS2M.Systems
 
         protected override void OnUpdate()
         {
+            if (ToolSyncState.PendingServiceDistrictOwner != Entity.Null)
+            {
+                Entity owner = ToolSyncState.PendingServiceDistrictOwner;
+                ToolSyncState.PendingServiceDistrictOwner = Entity.Null;
+                CityPatchGuard.BroadcastServiceDistricts(owner);
+            }
+
             ToolActionCommand pending = ToolSyncState.PendingLocalAction;
             if (pending == null)
             {
@@ -349,6 +395,8 @@ namespace CS2M.Systems
         private ToolSystem _toolSystem;
         private ToolOutputBarrier _toolOutputBarrier;
         private ModificationSystem _modificationSystem;
+        private PrepareCleanUpSystem _prepareCleanUpSystem;
+        private CleanUpSystem _cleanUpSystem;
         private PrefabTableSystem _prefabTable;
         private NetworkEntityRegistrySystem _registry;
         private EntityQuery _tempOrDefQuery;
@@ -360,17 +408,12 @@ namespace CS2M.Systems
             _toolSystem = World.GetOrCreateSystemManaged<ToolSystem>();
             _toolOutputBarrier = World.GetOrCreateSystemManaged<ToolOutputBarrier>();
             _modificationSystem = World.GetOrCreateSystemManaged<ModificationSystem>();
+            _prepareCleanUpSystem = World.GetOrCreateSystemManaged<PrepareCleanUpSystem>();
+            _cleanUpSystem = World.GetOrCreateSystemManaged<CleanUpSystem>();
             _prefabTable = World.GetOrCreateSystemManaged<PrefabTableSystem>();
             _registry = World.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
 
-            _tempOrDefQuery = GetEntityQuery(new EntityQueryDesc
-            {
-                Any = new[]
-                {
-                    ComponentType.ReadOnly<Temp>(),
-                    ComponentType.ReadOnly<CreationDefinition>(),
-                }
-            });
+            _tempOrDefQuery = GetEntityQuery(ComponentType.ReadOnly<Temp>());
         }
 
         public void EnqueueToolAction(ToolActionCommand cmd)
@@ -446,9 +489,11 @@ namespace CS2M.Systems
             // 1. Clear any active local hover preview so ApplyTool only commits remote definitions
             if (!_tempOrDefQuery.IsEmpty)
             {
+                _toolOutputBarrier.AllowUsage();
                 _updateSystem.Update(SystemUpdatePhase.ClearTool);
                 _toolOutputBarrier.Update();
                 _modificationSystem.Update();
+                FlushCleanUp();
             }
 
             // 2. Spawn remote CreationDefinition entities
@@ -467,10 +512,12 @@ namespace CS2M.Systems
                 return;
             }
 
-            // 3. Generate Temp entities via native Modification1..End
+            // 3. Generate Temp entities via native Modification1..End and clean up Created/Updated tags
             _modificationSystem.Update();
+            FlushCleanUp();
 
             // 4. Commit Temp entities via native ApplyTool + flush ToolOutputBarrier
+            _toolOutputBarrier.AllowUsage();
             _updateSystem.Update(SystemUpdatePhase.ApplyTool);
             _toolOutputBarrier.Update();
 
@@ -536,9 +583,17 @@ namespace CS2M.Systems
                 Log.Debug($"[ToolSync] Client replayed {cmd.ToolName} seq={cmd.ActionSeq}, bound {cmd.AssignedBindings?.Count ?? 0} NetIds.");
             }
 
-            // 7. Finish ModificationEnd and ask local ToolSystem to refresh its hover preview
+            // 7. Finish ModificationEnd, flush cleanup so MainLoop ModificationSystem won't re-add Created entities,
+            //    and ask local ToolSystem to refresh its hover preview
             _updateSystem.Update(SystemUpdatePhase.ModificationEnd);
+            FlushCleanUp();
             _toolSystem?.RequireFullUpdate();
+        }
+
+        private void FlushCleanUp()
+        {
+            _prepareCleanUpSystem.Update();
+            _cleanUpSystem.Update();
         }
 
         private void BindEntitiesToServerIds(List<(Entity entity, string key)> localCreated, List<EntityNetIdBinding> bindings)

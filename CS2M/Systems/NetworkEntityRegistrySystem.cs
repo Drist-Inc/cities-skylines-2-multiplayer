@@ -72,6 +72,7 @@ namespace CS2M.Systems
 
         private readonly Dictionary<Entity, ulong> _entityToNetId = new();
         private readonly Dictionary<ulong, Entity> _netIdToEntity = new();
+        private readonly Dictionary<Entity, ulong> _prefabHashCache = new();
         private ulong _nextNetId = 1;
 
         private PrefabTableSystem _prefabTable;
@@ -248,33 +249,21 @@ namespace CS2M.Systems
             int added = 0;
 
             using NativeArray<Entity> entities = _persistentQuery.ToEntityArray(Allocator.Temp);
-            var unregistered = new List<(Entity entity, string sortKey)>();
-
             for (int i = 0; i < entities.Length; i++)
             {
                 Entity e = entities[i];
-                if (_entityToNetId.ContainsKey(e))
+                if (!_entityToNetId.ContainsKey(e))
                 {
-                    continue;
+                    RegisterEntity(e);
+                    added++;
                 }
-
-                unregistered.Add((e, BuildCanonicalSortKey(e)));
             }
 
-            if (unregistered.Count == 0)
+            if (added > 0)
             {
-                return 0;
+                Log.Info($"[NetRegistry] Registered {added} persistent entities (total={_entityToNetId.Count}, nextId={_nextNetId}).");
             }
 
-            unregistered.Sort((a, b) => string.CompareOrdinal(a.sortKey, b.sortKey));
-
-            foreach ((Entity e, string _) in unregistered)
-            {
-                RegisterEntity(e);
-                added++;
-            }
-
-            Log.Info($"[NetRegistry] Registered {added} persistent entities (total={_entityToNetId.Count}, nextId={_nextNetId}).");
             return added;
         }
 
@@ -393,14 +382,26 @@ namespace CS2M.Systems
                 }
             }
 
-            void MixString(string s)
+            ulong GetCachedPrefabHash(Entity prefabEntity)
             {
-                if (string.IsNullOrEmpty(s)) return;
-                for (int i = 0; i < s.Length; i++)
+                if (prefabEntity == Entity.Null) return 0UL;
+                if (_prefabHashCache.TryGetValue(prefabEntity, out ulong cached))
                 {
-                    hash ^= s[i];
-                    hash *= fnvPrime;
+                    return cached;
                 }
+
+                string name = _prefabTable.GetPrefabDebugName(prefabEntity);
+                ulong h = fnvOffset;
+                if (!string.IsNullOrEmpty(name))
+                {
+                    for (int i = 0; i < name.Length; i++)
+                    {
+                        h ^= name[i];
+                        h *= fnvPrime;
+                    }
+                }
+                _prefabHashCache[prefabEntity] = h;
+                return h;
             }
 
             foreach ((ulong netId, Entity e) in entries)
@@ -416,7 +417,7 @@ namespace CS2M.Systems
                 MixUlong(netId);
                 if (EntityManager.HasComponent<PrefabRef>(e))
                 {
-                    MixString(_prefabTable.GetPrefabDebugName(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab));
+                    MixUlong(GetCachedPrefabHash(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab));
                 }
 
                 float3 pos = GetEntityPosition(e);
@@ -495,10 +496,29 @@ namespace CS2M.Systems
             Log.Info($"[NetRegistry] Deserialized {_entityToNetId.Count} entities (nextId={_nextNetId}).");
         }
 
+        public List<ulong> GetRecentEdgeNetIds(int max)
+        {
+            var ids = new List<ulong>();
+            foreach (KeyValuePair<ulong, Entity> kv in _netIdToEntity)
+            {
+                if (EntityManager.Exists(kv.Value) && EntityManager.HasComponent<Edge>(kv.Value))
+                {
+                    ids.Add(kv.Key);
+                }
+            }
+            ids.Sort((a, b) => b.CompareTo(a));
+            if (ids.Count > max)
+            {
+                ids.RemoveRange(max, ids.Count - max);
+            }
+            return ids;
+        }
+
         public void SetDefaults(Context context)
         {
             _entityToNetId.Clear();
             _netIdToEntity.Clear();
+            _prefabHashCache.Clear();
             _nextNetId = 1;
             _prefabTable?.ClearCache();
         }

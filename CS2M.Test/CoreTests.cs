@@ -171,6 +171,8 @@ namespace CS2M.Test
                 new CustomNameCommand { IsCityTarget = false, TargetNetId = 55, Name = "New Moscow" },
                 new RouteColorCommand { RouteNetId = 88, R = 10, G = 200, B = 50, A = 255 },
                 new EntityDeleteCommand { TargetNetId = 99 },
+                new ServiceDistrictSyncCommand { TargetNetId = 55, DistrictNetIds = new List<ulong> { 10, 20 }, OverlayDistrictNetIds = new List<ulong> { 30 } },
+                new VehicleModelSyncCommand { TargetNetId = 88, Models = new List<VehicleModelEntry> { new VehicleModelEntry { Primary = new NetPrefabKey("VehiclePrefab", "Bus01") } } },
                 new PlayerCursorCommand { Username = "Alice", ToolName = "Net Tool", PosX = 12f, PosY = 34f, PosZ = 56f },
                 new WorldChecksumCommand { RegisteredCount = 500, Hash = 0xDEADBEEFCAFEBABEUL, FrameIndex = 1234u, Money = 250000 },
                 new ResyncRequestCommand { SenderId = 1 }

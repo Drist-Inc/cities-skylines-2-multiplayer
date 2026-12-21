@@ -1,6 +1,7 @@
 using CS2M.API.Commands;
 using CS2M.Commands.Data.City;
 using CS2M.Systems;
+using Game.Areas;
 using Game.City;
 using Game.Common;
 using Game.Economy;
@@ -250,6 +251,91 @@ namespace CS2M.Commands.Handler.City
             {
                 em.AddComponent<Deleted>(entity);
             }
+        }
+    }
+
+    public class ServiceDistrictSyncHandler : CommandHandler<ServiceDistrictSyncCommand>
+    {
+        public ServiceDistrictSyncHandler() { TransactionCmd = false; RelayOnServer = true; }
+
+        protected override void Handle(ServiceDistrictSyncCommand cmd)
+        {
+            World world = World.DefaultGameObjectInjectionWorld;
+            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            if (registry == null || !registry.TryGetEntity(cmd.TargetNetId, out Entity target))
+            {
+                return;
+            }
+
+            EntityManager em = world.EntityManager;
+            if (!em.Exists(target)) return;
+
+            bool changed = false;
+            if (cmd.DistrictNetIds != null && em.HasBuffer<ServiceDistrict>(target))
+            {
+                DynamicBuffer<ServiceDistrict> buf = em.GetBuffer<ServiceDistrict>(target);
+                buf.Clear();
+                foreach (ulong dId in cmd.DistrictNetIds)
+                {
+                    if (registry.TryGetEntity(dId, out Entity dEnt) && em.Exists(dEnt))
+                    {
+                        buf.Add(new ServiceDistrict(dEnt));
+                    }
+                }
+                changed = true;
+            }
+
+            if (cmd.OverlayDistrictNetIds != null && em.HasBuffer<ServiceOverlayDistrict>(target))
+            {
+                DynamicBuffer<ServiceOverlayDistrict> buf = em.GetBuffer<ServiceOverlayDistrict>(target);
+                buf.Clear();
+                foreach (ulong dId in cmd.OverlayDistrictNetIds)
+                {
+                    if (registry.TryGetEntity(dId, out Entity dEnt) && em.Exists(dEnt))
+                    {
+                        buf.Add(new ServiceOverlayDistrict(dEnt));
+                    }
+                }
+                changed = true;
+            }
+
+            if (changed)
+            {
+                em.AddComponent<Updated>(target);
+            }
+        }
+    }
+
+    public class VehicleModelSyncHandler : CommandHandler<VehicleModelSyncCommand>
+    {
+        public VehicleModelSyncHandler() { TransactionCmd = false; RelayOnServer = true; }
+
+        protected override void Handle(VehicleModelSyncCommand cmd)
+        {
+            World world = World.DefaultGameObjectInjectionWorld;
+            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            var prefabs = world?.GetOrCreateSystemManaged<PrefabTableSystem>();
+            if (registry == null || prefabs == null || !registry.TryGetEntity(cmd.TargetNetId, out Entity target))
+            {
+                return;
+            }
+
+            EntityManager em = world.EntityManager;
+            if (!em.Exists(target) || !em.HasBuffer<VehicleModel>(target)) return;
+
+            DynamicBuffer<VehicleModel> buf = em.GetBuffer<VehicleModel>(target);
+            buf.Clear();
+            if (cmd.Models != null)
+            {
+                foreach (VehicleModelEntry entry in cmd.Models)
+                {
+                    prefabs.TryResolvePrefab(entry.Primary, out Entity p);
+                    prefabs.TryResolvePrefab(entry.Secondary, out Entity s);
+                    buf.Add(new VehicleModel { m_PrimaryPrefab = p, m_SecondaryPrefab = s });
+                }
+            }
+
+            em.AddComponent<Updated>(target);
         }
     }
 }

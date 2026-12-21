@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using CS2M.API.Commands;
 using CS2M.Systems;
 
@@ -75,5 +76,24 @@ namespace CS2M.Commands.Data.City
     public class EntityDeleteCommand : CommandBase
     {
         public ulong TargetNetId { get; set; }
+    }
+
+    public class ServiceDistrictSyncCommand : CommandBase
+    {
+        public ulong TargetNetId { get; set; }
+        public List<ulong> DistrictNetIds { get; set; }
+        public List<ulong> OverlayDistrictNetIds { get; set; }
+    }
+
+    public class VehicleModelEntry
+    {
+        public NetPrefabKey Primary { get; set; }
+        public NetPrefabKey Secondary { get; set; }
+    }
+
+    public class VehicleModelSyncCommand : CommandBase
+    {
+        public ulong TargetNetId { get; set; }
+        public List<VehicleModelEntry> Models { get; set; }
     }
 }

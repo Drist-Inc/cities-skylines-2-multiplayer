@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using CS2M.API.Commands;
 using CS2M.API.Helpers;
 using CS2M.API.Networking;
@@ -5,8 +6,10 @@ using CS2M.Commands;
 using CS2M.Commands.Data.City;
 using CS2M.Networking;
 using CS2M.Systems;
+using Game.Areas;
 using Game.City;
 using Game.Economy;
+using Game.Routes;
 using Game.Simulation;
 using Game.Tools;
 using Game.UI;
@@ -24,6 +27,82 @@ namespace CS2M.Injections
             return Command.IsMultiplayerActive &&
                    !IgnoreHelper.Instance.IsIgnored() &&
                    NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.PLAYING;
+        }
+
+        public static void BroadcastServiceDistricts(Entity owner)
+        {
+            if (!ShouldSend() || owner == Entity.Null) return;
+            World world = World.DefaultGameObjectInjectionWorld;
+            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            if (registry == null || !registry.TryGetNetId(owner, out ulong ownerNetId)) return;
+
+            EntityManager em = world.EntityManager;
+            if (!em.Exists(owner)) return;
+
+            List<ulong> districts = null;
+            if (em.HasBuffer<ServiceDistrict>(owner))
+            {
+                DynamicBuffer<ServiceDistrict> buf = em.GetBuffer<ServiceDistrict>(owner, true);
+                districts = new List<ulong>(buf.Length);
+                for (int i = 0; i < buf.Length; i++)
+                {
+                    if (registry.TryGetNetId(buf[i].m_District, out ulong dId))
+                    {
+                        districts.Add(dId);
+                    }
+                }
+            }
+
+            List<ulong> overlayDistricts = null;
+            if (em.HasBuffer<ServiceOverlayDistrict>(owner))
+            {
+                DynamicBuffer<ServiceOverlayDistrict> buf = em.GetBuffer<ServiceOverlayDistrict>(owner, true);
+                overlayDistricts = new List<ulong>(buf.Length);
+                for (int i = 0; i < buf.Length; i++)
+                {
+                    if (registry.TryGetNetId(buf[i].m_District, out ulong dId))
+                    {
+                        overlayDistricts.Add(dId);
+                    }
+                }
+            }
+
+            if (districts != null || overlayDistricts != null)
+            {
+                CommandInternal.Instance.SendToAll(new ServiceDistrictSyncCommand
+                {
+                    TargetNetId = ownerNetId,
+                    DistrictNetIds = districts,
+                    OverlayDistrictNetIds = overlayDistricts
+                });
+            }
+        }
+
+        public static void BroadcastVehicleModels(Entity route)
+        {
+            if (!ShouldSend() || route == Entity.Null) return;
+            World world = World.DefaultGameObjectInjectionWorld;
+            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            var prefabs = world?.GetOrCreateSystemManaged<PrefabTableSystem>();
+            if (registry == null || prefabs == null || !registry.TryGetNetId(route, out ulong routeNetId)) return;
+
+            EntityManager em = world.EntityManager;
+            if (!em.Exists(route) || !em.HasBuffer<VehicleModel>(route)) return;
+
+            DynamicBuffer<VehicleModel> buf = em.GetBuffer<VehicleModel>(route, true);
+            var models = new List<VehicleModelEntry>(buf.Length);
+            for (int i = 0; i < buf.Length; i++)
+            {
+                prefabs.TryGetPrefabKey(buf[i].m_PrimaryPrefab, out NetPrefabKey pKey);
+                prefabs.TryGetPrefabKey(buf[i].m_SecondaryPrefab, out NetPrefabKey sKey);
+                models.Add(new VehicleModelEntry { Primary = pKey, Secondary = sKey });
+            }
+
+            CommandInternal.Instance.SendToAll(new VehicleModelSyncCommand
+            {
+                TargetNetId = routeNetId,
+                Models = models
+            });
         }
     }
 
@@ -266,6 +345,39 @@ namespace CS2M.Injections
             {
                 CommandInternal.Instance.SendToAll(new EntityDeleteCommand { TargetNetId = netId });
             }
+        }
+    }
+
+    [HarmonyPatch(typeof(DistrictsSection), nameof(DistrictsSection.RemoveServiceDistrict))]
+    internal static class ServiceDistrictRemovePatch
+    {
+        public static void Postfix(DistrictsSection __instance)
+        {
+            if (!CityPatchGuard.ShouldSend()) return;
+            Entity selected = Traverse.Create(__instance).Property<Entity>("selectedEntity").Value;
+            CityPatchGuard.BroadcastServiceDistricts(selected);
+        }
+    }
+
+    [HarmonyPatch(typeof(SelectVehiclesSection), "SelectVehicleModel")]
+    internal static class SelectVehicleModelPatch
+    {
+        public static void Postfix(SelectVehiclesSection __instance)
+        {
+            if (!CityPatchGuard.ShouldSend()) return;
+            Entity selected = Traverse.Create(__instance).Property<Entity>("selectedEntity").Value;
+            CityPatchGuard.BroadcastVehicleModels(selected);
+        }
+    }
+
+    [HarmonyPatch(typeof(SelectVehiclesSection), "DeselectVehicleModel")]
+    internal static class DeselectVehicleModelPatch
+    {
+        public static void Postfix(SelectVehiclesSection __instance)
+        {
+            if (!CityPatchGuard.ShouldSend()) return;
+            Entity selected = Traverse.Create(__instance).Property<Entity>("selectedEntity").Value;
+            CityPatchGuard.BroadcastVehicleModels(selected);
         }
     }
 }

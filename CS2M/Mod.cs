@@ -84,7 +84,7 @@ namespace CS2M
             updateSystem.UpdateAfter<SimulationSyncSystem>(SystemUpdatePhase.PreSimulation);
             updateSystem.UpdateBefore<ToolSyncReplaySystem>(SystemUpdatePhase.PreTool);
             updateSystem.UpdateBefore<ToolSyncCaptureSystem>(SystemUpdatePhase.ApplyTool);
-            updateSystem.UpdateAfter<ToolSyncCommitSystem>(SystemUpdatePhase.ModificationEnd);
+            updateSystem.UpdateBefore<ToolSyncCommitSystem>(SystemUpdatePhase.ModificationEnd);
             updateSystem.UpdateAt<PlayerCursorSystem>(SystemUpdatePhase.Rendering);
             updateSystem.UpdateAt<UISystem>(SystemUpdatePhase.UIUpdate);
 
