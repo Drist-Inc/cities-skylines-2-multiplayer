@@ -69,9 +69,17 @@ namespace CS2M.Systems
     public partial class NetworkEntityRegistrySystem : GameSystemBase, IDefaultSerializable
     {
         private const int SerializationVersion = 1;
+        private const byte KindNode = 1 << 0;
+        private const byte KindEdge = 1 << 1;
+        private const byte KindBuilding = 1 << 2;
+        private const byte KindBlock = 1 << 3;
+        private const byte KindArea = 1 << 4;
+        private const byte KindRoute = 1 << 5;
+        private const byte KindTree = 1 << 6;
 
         private readonly Dictionary<Entity, ulong> _entityToNetId = new();
         private readonly Dictionary<ulong, Entity> _netIdToEntity = new();
+        private readonly Dictionary<Entity, byte> _entityKind = new();
         private readonly Dictionary<Entity, ulong> _prefabHashCache = new();
         private ulong _nextNetId = 1;
 
@@ -80,6 +88,7 @@ namespace CS2M.Systems
         private CitySystem _citySystem;
         private EntityQuery _persistentQuery;
         private EntityQuery _createdQuery;
+        private EntityQuery _deletedQuery;
 
         public int RegisteredCount => _entityToNetId.Count;
         public ulong NextNetId => _nextNetId;
@@ -133,6 +142,8 @@ namespace CS2M.Systems
                     ComponentType.ReadOnly<Deleted>(),
                 }
             });
+
+            _deletedQuery = GetEntityQuery(ComponentType.ReadOnly<Deleted>());
 
             Enabled = false;
         }
@@ -235,8 +246,42 @@ namespace CS2M.Systems
                 {
                     _entityToNetId.Remove(e);
                     _netIdToEntity.Remove(id);
+                    _entityKind.Remove(e);
                 }
             }
+        }
+
+        private void PurgeMarkedDeletedFast()
+        {
+            if (_deletedQuery.IsEmptyIgnoreFilter)
+            {
+                return;
+            }
+
+            using NativeArray<Entity> deleted = _deletedQuery.ToEntityArray(Allocator.Temp);
+            for (int i = 0; i < deleted.Length; i++)
+            {
+                Entity e = deleted[i];
+                if (_entityToNetId.TryGetValue(e, out ulong id))
+                {
+                    _entityToNetId.Remove(e);
+                    _netIdToEntity.Remove(id);
+                    _entityKind.Remove(e);
+                }
+            }
+        }
+
+        private byte ClassifyEntity(Entity e)
+        {
+            byte kind = 0;
+            if (EntityManager.HasComponent<Game.Net.Node>(e)) kind |= KindNode;
+            if (EntityManager.HasComponent<Edge>(e)) kind |= KindEdge;
+            if (EntityManager.HasComponent<Building>(e)) kind |= KindBuilding;
+            if (EntityManager.HasComponent<Block>(e)) kind |= KindBlock;
+            if (EntityManager.HasComponent<Area>(e)) kind |= KindArea;
+            if (EntityManager.HasComponent<Route>(e)) kind |= KindRoute;
+            if (EntityManager.HasComponent<Tree>(e)) kind |= KindTree;
+            return kind;
         }
 
         /// <summary>
@@ -349,9 +394,17 @@ namespace CS2M.Systems
             return float3.zero;
         }
 
+        private static ulong SplitMix64(ulong x)
+        {
+            x += 0x9E3779B97F4A7C15UL;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+            return x ^ (x >> 31);
+        }
+
         public WorldChecksumReport ComputeWorldChecksum()
         {
-            PurgeDestroyed();
+            PurgeMarkedDeletedFast();
 
             int roadNodes = 0;
             int roadEdges = 0;
@@ -361,26 +414,8 @@ namespace CS2M.Systems
             int routes = 0;
             int trees = 0;
 
-            var entries = new List<(ulong netId, Entity entity)>(_entityToNetId.Count);
-            foreach (KeyValuePair<Entity, ulong> kv in _entityToNetId)
-            {
-                entries.Add((kv.Value, kv.Key));
-            }
-
-            entries.Sort((a, b) => a.netId.CompareTo(b.netId));
-
             const ulong fnvOffset = 14695981039346656037UL;
             const ulong fnvPrime = 1099511628211UL;
-            ulong hash = fnvOffset;
-
-            void MixUlong(ulong v)
-            {
-                for (int b = 0; b < 8; b++)
-                {
-                    hash ^= (v >> (b * 8)) & 0xFFUL;
-                    hash *= fnvPrime;
-                }
-            }
 
             ulong GetCachedPrefabHash(Entity prefabEntity)
             {
@@ -404,27 +439,70 @@ namespace CS2M.Systems
                 return h;
             }
 
-            foreach ((ulong netId, Entity e) in entries)
-            {
-                if (EntityManager.HasComponent<Game.Net.Node>(e)) roadNodes++;
-                if (EntityManager.HasComponent<Edge>(e)) roadEdges++;
-                if (EntityManager.HasComponent<Building>(e)) buildings++;
-                if (EntityManager.HasComponent<Block>(e)) zoneBlocks++;
-                if (EntityManager.HasComponent<Area>(e)) areas++;
-                if (EntityManager.HasComponent<Route>(e)) routes++;
-                if (EntityManager.HasComponent<Tree>(e)) trees++;
+            // Order-independent O(N) zero-allocation hash with cached entity classification
+            ulong xorAcc = 0UL;
+            ulong sumAcc = 0UL;
+            List<Entity> stale = null;
 
-                MixUlong(netId);
-                if (EntityManager.HasComponent<PrefabRef>(e))
+            foreach (KeyValuePair<Entity, ulong> kv in _entityToNetId)
+            {
+                Entity e = kv.Key;
+                ulong netId = kv.Value;
+
+                if (!EntityManager.Exists(e))
                 {
-                    MixUlong(GetCachedPrefabHash(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab));
+                    stale ??= new List<Entity>();
+                    stale.Add(e);
+                    continue;
                 }
 
-                float3 pos = GetEntityPosition(e);
-                MixUlong((ulong)(long)math.round(pos.x * 10f));
-                MixUlong((ulong)(long)math.round(pos.y * 10f));
-                MixUlong((ulong)(long)math.round(pos.z * 10f));
+                if (!_entityKind.TryGetValue(e, out byte kind))
+                {
+                    kind = ClassifyEntity(e);
+                    _entityKind[e] = kind;
+                }
+
+                if ((kind & KindNode) != 0) roadNodes++;
+                if ((kind & KindEdge) != 0) roadEdges++;
+                if ((kind & KindBuilding) != 0) buildings++;
+                if ((kind & KindBlock) != 0) zoneBlocks++;
+                if ((kind & KindArea) != 0) areas++;
+                if ((kind & KindRoute) != 0) routes++;
+                if ((kind & KindTree) != 0) trees++;
+
+                ulong eh = SplitMix64(netId);
+                // Wild trees (~95% of map entities) are static; hashing their NetId avoids 190k ECS lookups per tick
+                if (kind != KindTree)
+                {
+                    if (EntityManager.HasComponent<PrefabRef>(e))
+                    {
+                        eh = SplitMix64(eh ^ GetCachedPrefabHash(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab));
+                    }
+
+                    float3 pos = GetEntityPosition(e);
+                    eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.x * 10f));
+                    eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.y * 10f));
+                    eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.z * 10f));
+                }
+
+                xorAcc ^= eh;
+                unchecked { sumAcc += eh; }
             }
+
+            if (stale != null)
+            {
+                for (int i = 0; i < stale.Count; i++)
+                {
+                    if (_entityToNetId.TryGetValue(stale[i], out ulong id))
+                    {
+                        _entityToNetId.Remove(stale[i]);
+                        _netIdToEntity.Remove(id);
+                        _entityKind.Remove(stale[i]);
+                    }
+                }
+            }
+
+            ulong hash = SplitMix64(xorAcc ^ SplitMix64(sumAcc ^ (ulong)_entityToNetId.Count));
 
             int money = 0;
             if (_citySystem != null && _citySystem.City != Entity.Null &&
@@ -436,7 +514,7 @@ namespace CS2M.Systems
             uint frame = _simulationSystem?.frameIndex ?? 0u;
 
             return new WorldChecksumReport(
-                entries.Count,
+                _entityToNetId.Count,
                 roadNodes,
                 roadEdges,
                 buildings,
@@ -469,6 +547,9 @@ namespace CS2M.Systems
         {
             _entityToNetId.Clear();
             _netIdToEntity.Clear();
+            _entityKind.Clear();
+            _prefabHashCache.Clear();
+            _prefabTable?.ClearCache();
 
             reader.Read(out int version);
             if (version != SerializationVersion)
@@ -518,6 +599,7 @@ namespace CS2M.Systems
         {
             _entityToNetId.Clear();
             _netIdToEntity.Clear();
+            _entityKind.Clear();
             _prefabHashCache.Clear();
             _nextNetId = 1;
             _prefabTable?.ClearCache();

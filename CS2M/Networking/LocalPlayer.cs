@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Linq;
 using Colossal;
 using Colossal.PSI.Common;
@@ -24,6 +25,7 @@ namespace CS2M.Networking
         private SaveLoadHelper _saveLoadHelper;
         private NetworkManager _networkManager;
         private UISystem _uiSystem;
+        private long _lastProgressUiTicks;
 
         public LocalPlayer()
         {
@@ -247,6 +249,7 @@ namespace CS2M.Networking
             if (cmd.NewTransfer)
             {
                 _packetStream = new SlicedPacketStream(cmd.WorldSlice.Length);
+                _lastProgressUiTicks = 0;
             }
             else if (_packetStream == null)
             {
@@ -256,8 +259,14 @@ namespace CS2M.Networking
                 return;
             }
 
-            _packetStream.AppendSlice(cmd.WorldSlice);
-            _uiSystem?.SetLoadProgress((int)_packetStream.Length, cmd.RemainingBytes);
+            _packetStream.AppendSlice(cmd.WorldSlice, takeOwnership: true);
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (cmd.RemainingBytes == 0 || cmd.NewTransfer || nowTicks - _lastProgressUiTicks >= TimeSpan.TicksPerMillisecond * 100)
+            {
+                _lastProgressUiTicks = nowTicks;
+                _uiSystem?.SetLoadProgress((int)_packetStream.Length, cmd.RemainingBytes);
+            }
 
             if (cmd.RemainingBytes == 0)
             {
@@ -419,6 +428,15 @@ namespace CS2M.Networking
             {
                 message.SenderId = PlayerId;
                 _networkManager?.SendToAllClients(message);
+            }
+        }
+
+        public void SendToOtherClients(CommandBase message, NetPeer excludePeer)
+        {
+            if (PlayerType == PlayerType.SERVER)
+            {
+                DeliveryChannel channel = CommandInternal.Instance.GetDeliveryChannel(message);
+                _networkManager?.RelayToOtherJoinedClients(message, excludePeer, channel);
             }
         }
 

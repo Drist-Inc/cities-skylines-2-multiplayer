@@ -21,6 +21,7 @@ namespace CS2M.Networking
         private const string ConnectionKey = "CSM";
         private const int ChannelCount = 3;
         private const int DefaultDisconnectTimeoutMs = 60000;
+        private const int FastUpdateTimeMs = 1;
 
         private readonly NetManager _netManager;
         private readonly ApiServer _apiServer;
@@ -45,6 +46,7 @@ namespace CS2M.Networking
                 MtuDiscovery = true,
                 ChannelsCount = ChannelCount,
                 DisconnectTimeout = DefaultDisconnectTimeoutMs,
+                UpdateTime = FastUpdateTimeMs,
             };
             _apiServer = new ApiServer(_netManager);
 
@@ -243,7 +245,7 @@ namespace CS2M.Networking
         {
             return channel switch
             {
-                DeliveryChannel.Transient => DeliveryMethod.ReliableSequenced,
+                DeliveryChannel.Transient => DeliveryMethod.Sequenced,
                 _ => DeliveryMethod.ReliableOrdered,
             };
         }
@@ -327,15 +329,34 @@ namespace CS2M.Networking
             }
         }
 
-        private void RelayToOtherJoinedClients(CommandBase command, NetPeer excludePeer, DeliveryChannel channel)
+        public void RelayToOtherJoinedClients(CommandBase command, NetPeer excludePeer, DeliveryChannel channel)
         {
+            List<Player> joined = NetworkInterface.Instance.PlayerListJoined;
+            bool hasRecipient = false;
+            for (int i = 0; i < joined.Count; i++)
+            {
+                if (joined[i] is RemotePlayer rp &&
+                    rp.NetPeer != null &&
+                    rp.NetPeer.ConnectionState == ConnectionState.Connected &&
+                    (excludePeer == null || rp.NetPeer.Id != excludePeer.Id))
+                {
+                    hasRecipient = true;
+                    break;
+                }
+            }
+
+            if (!hasRecipient)
+            {
+                return;
+            }
+
             byte[] serialized = CommandInternal.Instance.Serialize(command);
             DeliveryMethod method = GetDeliveryMethod(channel);
             byte channelByte = (byte)channel;
 
-            foreach (Player player in NetworkInterface.Instance.PlayerListJoined)
+            for (int i = 0; i < joined.Count; i++)
             {
-                if (player is not RemotePlayer remotePlayer || remotePlayer.NetPeer == null)
+                if (joined[i] is not RemotePlayer remotePlayer || remotePlayer.NetPeer == null)
                 {
                     continue;
                 }
@@ -446,21 +467,47 @@ namespace CS2M.Networking
 
         public void SendToAllClients(CommandBase message)
         {
-            DeliveryChannel channel = CommandInternal.Instance.GetDeliveryChannel(message);
+            CommandHandler handler = CommandInternal.Instance.GetCommandHandler(message.GetType());
+            bool allowBeforeJoined = handler != null && handler.AllowBeforeJoined;
+            List<Player> targets = allowBeforeJoined
+                ? NetworkInterface.Instance.PlayerListConnected
+                : NetworkInterface.Instance.PlayerListJoined;
+
+            bool hasRecipient = false;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (targets[i] is RemotePlayer rp &&
+                    rp.NetPeer != null &&
+                    rp.NetPeer.ConnectionState == ConnectionState.Connected)
+                {
+                    hasRecipient = true;
+                    break;
+                }
+            }
+
+            if (!hasRecipient)
+            {
+                return;
+            }
+
+            DeliveryChannel channel = handler?.Channel ?? DeliveryChannel.Gameplay;
             byte[] data = CommandInternal.Instance.Serialize(message);
             DeliveryMethod method = GetDeliveryMethod(channel);
             byte channelByte = (byte)channel;
 
-            List<NetPeer> peers = _netManager.ConnectedPeerList;
-            foreach (NetPeer peer in peers)
+            int sentCount = 0;
+            for (int i = 0; i < targets.Count; i++)
             {
-                if (peer.ConnectionState == ConnectionState.Connected)
+                if (targets[i] is RemotePlayer rp &&
+                    rp.NetPeer != null &&
+                    rp.NetPeer.ConnectionState == ConnectionState.Connected)
                 {
-                    peer.Send(data, channelByte, method);
+                    rp.NetPeer.Send(data, channelByte, method);
+                    sentCount++;
                 }
             }
 
-            Log.Debug($"Sending {message.GetType().Name} to {peers.Count} clients");
+            Log.Debug($"Sending {message.GetType().Name} to {sentCount} clients");
         }
 
         public void SendToClient(NetPeer peer, CommandBase message)

@@ -24,7 +24,8 @@ namespace CS2M.Networking
         public delegate void OnPlayerJoined(Player player);
         public delegate void OnPlayerLeft(Player player);
 
-        private const int WorldTransferMaxQueuedPackets = 48;
+        private const int WorldTransferChunkSize = 32768;
+        private const int WorldTransferMaxQueuedPackets = 36;
 
         private static NetworkInterface _instance;
         private int _nextPlayerId = 1;
@@ -126,6 +127,12 @@ namespace CS2M.Networking
             LocalPlayer.SendToClients(message);
         }
 
+        public void SendToOtherClients(CommandBase message, Player exclude)
+        {
+            NetPeer excludePeer = (exclude as RemotePlayer)?.NetPeer;
+            LocalPlayer.SendToOtherClients(message, excludePeer);
+        }
+
         public RemotePlayer GetPlayerByPeer(NetPeer peer)
         {
             if (peer == null) return null;
@@ -176,8 +183,7 @@ namespace CS2M.Networking
             }
 
             player.SetStatus(PlayerStatus.DOWNLOADING_MAP);
-            int maxPacketSize = player.NetPeer.GetMaxSinglePacketSize(DeliveryMethod.ReliableOrdered);
-            maxPacketSize = Math.Max(512, maxPacketSize - 32);
+            int chunkSize = WorldTransferChunkSize;
 
             TaskManager.instance.EnqueueTask("CS2M_WorldTransfer", async () =>
             {
@@ -188,13 +194,13 @@ namespace CS2M.Networking
                         .EnsureAllPersistentEntitiesRegistered();
                     SaveLoadHelper saveLoadHelper =
                         World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<SaveLoadHelper>();
-                    SlicedPacketStream stream = await saveLoadHelper.SaveGame(maxPacketSize);
+                    SlicedPacketStream stream = await saveLoadHelper.SaveGame(chunkSize);
 
                     int remainingBytes = (int)stream.Length;
                     bool newTransfer = true;
                     var watch = Stopwatch.StartNew();
 
-                    Log.Info($"Sending world ({stream.Length} bytes, slice={maxPacketSize}) to '{player.Username}'...");
+                    Log.Info($"Sending world ({stream.Length} bytes, chunk={chunkSize}, chunks={stream.GetSlices().Count}) to '{player.Username}'...");
                     await Task.Run(async () =>
                     {
                         foreach (byte[] slice in stream.GetSlices())

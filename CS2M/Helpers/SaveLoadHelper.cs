@@ -102,11 +102,7 @@ namespace CS2M.Helpers
 
                 fixed (byte* pSource = slice)
                 {
-                    // Copy the specified number of bytes from source to target.
-                    for (int i = 0; i < toRead; i++)
-                    {
-                        pTarget[readBytes + i] = pSource[offset + i];
-                    }
+                    Buffer.MemoryCopy(pSource + offset, pTarget + readBytes, bytes - readBytes, toRead);
                 }
 
                 _sliceReadOffset += toRead;
@@ -146,7 +142,7 @@ namespace CS2M.Helpers
             return _slices;
         }
 
-        public bool AppendSlice(byte[] slice)
+        public bool AppendSlice(byte[] slice, bool takeOwnership = false)
         {
             if (slice == null || slice.Length > _sliceLength)
             {
@@ -158,9 +154,17 @@ namespace CS2M.Helpers
                 return true;
             }
 
-            byte[] copy = new byte[slice.Length];
-            Array.Copy(slice, 0, copy, 0, slice.Length);
-            _slices.Add(copy);
+            if (takeOwnership)
+            {
+                _slices.Add(slice);
+            }
+            else
+            {
+                byte[] copy = new byte[slice.Length];
+                Buffer.BlockCopy(slice, 0, copy, 0, slice.Length);
+                _slices.Add(copy);
+            }
+
             _streamLength += slice.Length;
             return true;
         }
@@ -216,21 +220,14 @@ namespace CS2M.Helpers
             bool autoSaveEnabled = SharedSettings.instance.general.autoSave;
             SharedSettings.instance.general.autoSave = false;
 
-            // Cleanup memory
-            Resources.UnloadUnusedAssets();
-            GC.Collect();
-
-            Log.Debug($"[SaveGame] GC took {watch.ElapsedMilliseconds}ms");
-            watch.Restart();
-
-            // Save game to packet stream
+            // Save game to packet stream (avoid forced GC/UnloadUnusedAssets stall before transfer)
             var stream = new SlicedPacketStream(sliceLength);
             _saveGameSystem.stream = stream;
             _saveGameSystem.context = new Context(Purpose.SaveGame, Version.current, Hash128.Empty);
             await _saveGameSystem.RunOnce();
             stream.Flush();
 
-            Log.Debug($"[SaveGame] Save took {watch.ElapsedMilliseconds}ms");
+            Log.Info($"[SaveGame] Save ({stream.Length} bytes) took {watch.ElapsedMilliseconds}ms");
 
             // Re-enable autosave if needed
             SharedSettings.instance.general.autoSave = autoSaveEnabled;

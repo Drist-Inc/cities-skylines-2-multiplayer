@@ -47,20 +47,7 @@ namespace CS2M.Commands
 
         public void SendToOtherClients(CommandBase command, Player exclude)
         {
-            foreach (Player player in NetworkInterface.Instance.PlayerListJoined.ToList())
-            {
-                if (player is not RemotePlayer remotePlayer)
-                {
-                    continue;
-                }
-
-                if (exclude != null && remotePlayer.PlayerId == exclude.PlayerId)
-                {
-                    continue;
-                }
-
-                NetworkInterface.Instance.SendToClient(remotePlayer, command);
-            }
+            NetworkInterface.Instance.SendToOtherClients(command, exclude);
         }
 
         public void SendToServer(CommandBase command)

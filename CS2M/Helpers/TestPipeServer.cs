@@ -259,8 +259,10 @@ namespace CS2M.Helpers
                 {
                     var reg = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
                     if (reg == null) return "{\"ok\":false,\"error\":\"no NetworkEntityRegistrySystem\"}";
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
                     WorldChecksumReport r = reg.ComputeWorldChecksum();
-                    return $"{{\"ok\":true,\"registered\":{r.RegisteredCount},\"roadNodes\":{r.RoadNodeCount},\"roadEdges\":{r.RoadEdgeCount},\"buildings\":{r.BuildingCount},\"zoneBlocks\":{r.ZoneBlockCount},\"areas\":{r.AreaCount},\"routes\":{r.RouteCount},\"trees\":{r.TreeCount},\"money\":{r.Money},\"frameIndex\":{r.FrameIndex},\"hash\":\"{r.Hash:x16}\"}}";
+                    sw.Stop();
+                    return $"{{\"ok\":true,\"registered\":{r.RegisteredCount},\"roadNodes\":{r.RoadNodeCount},\"roadEdges\":{r.RoadEdgeCount},\"buildings\":{r.BuildingCount},\"zoneBlocks\":{r.ZoneBlockCount},\"areas\":{r.AreaCount},\"routes\":{r.RouteCount},\"trees\":{r.TreeCount},\"money\":{r.Money},\"frameIndex\":{r.FrameIndex},\"hash\":\"{r.Hash:x16}\",\"elapsedMs\":{sw.ElapsedMilliseconds}}}";
                 }
 
                 case "resync":
