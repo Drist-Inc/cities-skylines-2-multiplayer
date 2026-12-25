@@ -84,6 +84,7 @@ namespace CS2M.UI
         }
 
         internal void RequestResync() => RequestResync("toolbar");
+        internal void RecoverConstruction() => RequestResync("confirmed construction mismatch");
 
         private void RequestResync(string source)
         {

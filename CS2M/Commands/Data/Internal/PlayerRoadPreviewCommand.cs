@@ -16,6 +16,7 @@ namespace CS2M.Commands.Data.Internal
         private float[] _decoded;
 
         public uint Sequence { get; set; }
+        public bool Utility { get; set; }
 
         // Even a full snapshot is just 504 bytes before the command envelope.
         public byte[] Payload
@@ -28,7 +29,7 @@ namespace CS2M.Commands.Data.Internal
             }
         }
 
-        // Only the packed bytes and sequence are public for the wire serializer.
+        // Decoded coordinates stay local.
         internal float[] Curves
         {
             get => _decoded ??= Decode(Payload);

@@ -9,7 +9,8 @@ namespace CS2M.Helpers
         private const int MaxBytesPerLog = 8 * 1024 * 1024;
         private static readonly string[] LogNames =
         {
-            "Logs/CS2M.log", "Logs/CS2M-prev.log", "Player.log", "Player-prev.log"
+            "Logs/CS2M.log", "Logs/CS2M-prev.log", "Player.log", "Player-prev.log",
+            "Logs/CS2M-Desync.txt"
         };
 
         internal static void Save(string profileDirectory, string zipPath)

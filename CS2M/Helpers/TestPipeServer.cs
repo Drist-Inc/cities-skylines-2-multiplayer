@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -13,6 +14,8 @@ using Colossal.IO.AssetDatabase;
 using Colossal.Mathematics;
 using Colossal.Serialization.Entities;
 using CS2M.API;
+using CS2M.API.Helpers;
+using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.Internal;
 using CS2M.Networking;
@@ -140,10 +143,9 @@ namespace CS2M.Helpers
                     _queue.Enqueue(req);
 
                     Task completed = await Task.WhenAny(req.Response.Task, Task.Delay(30000, ct));
-                    string reply = completed == req.Response.Task
-                        ? await req.Response.Task
-                        : "{\"ok\":false,\"error\":\"timeout\"}";
-                    await writer.WriteLineAsync(reply);
+                    if (completed != req.Response.Task)
+                        req.Response.TrySetResult("{\"ok\":false,\"error\":\"timeout\"}");
+                    await writer.WriteLineAsync(await req.Response.Task);
                 }
             }
         }
@@ -155,6 +157,9 @@ namespace CS2M.Helpers
         {
             while (_queue.TryDequeue(out PendingRequest req))
             {
+                // A request which timed out while the game was loading must not
+                // suddenly place an object after the caller has retried it.
+                if (req.Response.Task.IsCompleted) continue;
                 try
                 {
                     string result = ExecuteOnMainThread(req.CommandLine);
@@ -178,10 +183,57 @@ namespace CS2M.Helpers
             string verb = parts[0].ToLowerInvariant();
             NetworkInterface net = NetworkInterface.Instance;
 
+            if (verb is "place_tree" or "place_object" or "place_road" or "bulldoze_net")
+            {
+                if (GameManager.instance?.gameMode != GameMode.Game)
+                    return "{\"ok\":false,\"error\":\"no city\"}";
+                if (ToolBusy(net)) return "{\"ok\":false,\"error\":\"busy\"}";
+            }
+
             switch (verb)
             {
                 case "ping":
                     return "{\"ok\":true,\"pong\":true}";
+
+                case "inspect_net":
+                {
+                    if (GameManager.instance.gameMode != GameMode.Game || GameManager.instance.isGameLoading)
+                        return "{\"ok\":false,\"error\":\"no city\"}";
+                    var world = World.DefaultGameObjectInjectionWorld;
+                    var reg = world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+                    var em = world.EntityManager;
+                    var rows = new List<string>();
+                    foreach (var s in parts.Skip(1).Take(100))
+                    {
+                        if (!ulong.TryParse(s, out var id) || !reg.TryGetEntity(id, out var e)) continue;
+                        var r = reg.ReadSectorRecord(id, 1);
+                        if (r == null) continue;
+                        string links = r.Links == null ? "?" : string.Join(",", r.Links);
+                        string geometry = r.Curve == null ? "" : string.Join(",", r.Curve.Select(p => p.ToString("R", CultureInfo.InvariantCulture)));
+                        var proof = em.HasComponent<Edge>(e) || em.HasComponent<Game.Net.Node>(e) ? RoadWitness.Capture(reg, e) : null;
+                        string witness = proof == null ? "" : Convert.ToBase64String(proof.Context);
+                        using var componentTypes = em.GetComponentTypes(e, Allocator.Temp);
+                        var types = new List<string>();
+                        foreach (var type in componentTypes) types.Add(type.GetManagedType()?.Name);
+                        rows.Add($"{{\"id\":{id},\"key\":\"{Escape(r.Key)}\",\"detail\":\"{Escape(r.Detail)}\",\"links\":\"{links}\",\"witness\":\"{witness}\",\"curve\":[{geometry}],\"types\":\"{Escape(string.Join(",",types))}\"}}");
+                    }
+                    return $"{{\"ok\":true,\"items\":[{string.Join(",",rows)}]}}";
+                }
+
+                case "nearby":
+                    return Nearby(parts);
+
+                case "sync_status":
+                {
+                    var stream = net.LocalPlayer.Construction;
+                    var sync = World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<SimulationSyncSystem>();
+                    bool host = net.LocalPlayer.PlayerType == PlayerType.SERVER;
+                    long received = host ? net.Journal.Revision : stream.ReceivedThrough;
+                    long applied = host ? net.Journal.Revision : stream.AppliedThrough;
+                    return $"{{\"ok\":true,\"busy\":{Bool(ToolBusy(net))},\"incoming\":{ToolSyncState.Incoming.Count}," +
+                        $"\"throttles\":{sync?.ThrottleCount ?? 0},\"outbox\":{ToolSyncState.Outbox.Count},\"received\":{received},\"applied\":{applied},\"revision\":{received}," +
+                        $"\"failedRevision\":{stream.FailedRevision},\"hasGap\":{Bool(stream.HasGap)},\"failure\":\"{Escape(stream.FailureReason)}\"}}";
+                }
 
                 case "status":
                 {
@@ -268,6 +320,34 @@ namespace CS2M.Helpers
                 case "resync":
                 {
                     CommandInternal.Instance.SendToServer(new ResyncRequestCommand());
+                    return "{\"ok\":true}";
+                }
+
+                case "save_client":
+                    UI.ClientCitySave.Request();
+                    goto case "client_save_status";
+                case "client_save_status":
+                    return $"{{\"ok\":true,\"save\":\"{Escape(UI.ClientCitySave.Status)}\"}}";
+
+                case "test_save":
+                {
+                    // Only the operator starting this local test process can choose
+                    // the profile save. The pipe accepts no path or remote data.
+                    string file = Environment.GetEnvironmentVariable("CS2M_TEST_SAVE");
+                    if (GameManager.instance.gameMode != GameMode.MainMenu || GameManager.instance.isGameLoading ||
+                        net.LocalPlayer.PlayerStatus != PlayerStatus.INACTIVE || string.IsNullOrEmpty(file) ||
+                        Path.GetFileName(file) != file || !file.EndsWith(".cok", StringComparison.OrdinalIgnoreCase))
+                        return "{\"ok\":false,\"error\":\"no test save enabled\"}";
+                    string label = Path.GetFileNameWithoutExtension(file);
+                    var candidates = AssetDatabase.global.GetAssets(default(SearchFilter<SaveGameMetadata>))
+                        .Where(s => s != null && (string.Equals(s.name, label, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(Path.GetFileName(s.path), file, StringComparison.OrdinalIgnoreCase))).ToArray();
+                    if (candidates.Length != 1)
+                        return $"{{\"ok\":false,\"error\":\"expected one matching save, got {candidates.Length}\"}}";
+                    TaskManager.instance.EnqueueTask("CS2M_TestSave", async () =>
+                    {
+                        await GameManager.instance.Load(GameMode.Game, Purpose.LoadGame, candidates[0]);
+                    });
                     return "{\"ok\":true}";
                 }
 
@@ -446,16 +526,14 @@ namespace CS2M.Helpers
                         return "{\"ok\":false,\"error\":\"usage: place_road <x1> <z1> <x2> <z2> [prefabFilter]\"}";
                     }
 
+                    if (!math.all(math.isfinite(new float4(x1, z1, x2, z2))) ||
+                        math.distancesq(new float2(x1, z1), new float2(x2, z2)) < 0.01f)
+                        return "{\"ok\":false,\"error\":\"invalid endpoints\"}";
                     string filter = parts.Length > 5 ? parts[5] : "Alley";
                     World world = World.DefaultGameObjectInjectionWorld;
                     var em = world.EntityManager;
                     var prefabSys = world.GetOrCreateSystemManaged<PrefabSystem>();
-                    var updateSys = world.GetOrCreateSystemManaged<UpdateSystem>();
-                    var modSys = world.GetOrCreateSystemManaged<ModificationSystem>();
-                    var barrier = world.GetOrCreateSystemManaged<ToolOutputBarrier>();
-                    var capture = world.GetOrCreateSystemManaged<ToolSyncCaptureSystem>();
                     var terrain = world.GetOrCreateSystemManaged<TerrainSystem>();
-                    var reg = world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
 
                     // Find matching RoadPrefab entity
                     Entity roadPrefabEntity = Entity.Null;
@@ -522,37 +600,7 @@ namespace CS2M.Helpers
                         m_Length = len,
                         m_FixedIndex = -1
                     });
-                    em.AddComponentData(def, default(Updated));
-
-                    // Run exact native Temp -> CleanUp -> Capture -> ApplyTool -> Modification -> CleanUp pipeline
-                    var prepClean = world.GetOrCreateSystemManaged<PrepareCleanUpSystem>();
-                    var clean = world.GetOrCreateSystemManaged<CleanUpSystem>();
-
-                    modSys.Update();
-                    prepClean.Update();
-                    clean.Update();
-
-                    int tempCount;
-                    int errorCount;
-                    using (EntityQuery tq = em.CreateEntityQuery(ComponentType.ReadOnly<Temp>()))
-                    {
-                        tempCount = tq.CalculateEntityCount();
-                    }
-                    using (EntityQuery eq = em.CreateEntityQuery(ComponentType.ReadOnly<Error>()))
-                    {
-                        errorCount = eq.CalculateEntityCount();
-                    }
-
-                    int captured = capture.CaptureDefinitionsNow("NetTool");
-                    barrier.AllowUsage();
-                    updateSys.Update(SystemUpdatePhase.ApplyTool);
-                    barrier.Update();
-                    if (em.Exists(def)) em.DestroyEntity(def);
-                    modSys.Update();
-                    prepClean.Update();
-                    clean.Update();
-
-                    return $"{{\"ok\":true,\"prefab\":\"{Escape(chosenName)}\",\"tempCount\":{tempCount},\"errorCount\":{errorCount},\"captured\":{captured},\"registered\":{reg.RegisteredCount}}}";
+                    return RunTestTool(world, def, "NetTool", chosenName);
                 }
 
                 case "bulldoze_net":
@@ -564,13 +612,10 @@ namespace CS2M.Helpers
 
                     World world = World.DefaultGameObjectInjectionWorld;
                     var em = world.EntityManager;
-                    var updateSys = world.GetOrCreateSystemManaged<UpdateSystem>();
-                    var modSys = world.GetOrCreateSystemManaged<ModificationSystem>();
-                    var barrier = world.GetOrCreateSystemManaged<ToolOutputBarrier>();
-                    var capture = world.GetOrCreateSystemManaged<ToolSyncCaptureSystem>();
-                    var reg = world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
 
-                    if (!reg.TryGetEntity(netId, out Entity target) || !em.Exists(target))
+                    var reg = world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+                    if (!reg.TryGetEntity(netId, out Entity target) || em.HasComponent<Temp>(target) ||
+                        em.HasComponent<Deleted>(target) || !reg.TryGetNetId(target, out ulong back) || back != netId)
                     {
                         return $"{{\"ok\":false,\"error\":\"netId {netId} not found\"}}";
                     }
@@ -589,7 +634,8 @@ namespace CS2M.Helpers
                         {
                             m_Curve = bez,
                             m_Length = MathUtils.Length(bez),
-                            m_FixedIndex = -1,
+                            m_FixedIndex = em.HasComponent<Game.Net.Fixed>(target)
+                                ? em.GetComponentData<Game.Net.Fixed>(target).m_Index : -1,
                             m_StartPosition = new CoursePos
                             {
                                 m_Entity = edge.m_Start,
@@ -607,25 +653,25 @@ namespace CS2M.Helpers
                         };
                         em.AddComponentData(def, nc);
                     }
-                    em.AddComponentData(def, default(Updated));
-
-                    var prepClean = world.GetOrCreateSystemManaged<PrepareCleanUpSystem>();
-                    var clean = world.GetOrCreateSystemManaged<CleanUpSystem>();
-
-                    modSys.Update();
-                    prepClean.Update();
-                    clean.Update();
-
-                    int captured = capture.CaptureDefinitionsNow("BulldozeTool");
-                    barrier.AllowUsage();
-                    updateSys.Update(SystemUpdatePhase.ApplyTool);
-                    barrier.Update();
-                    if (em.Exists(def)) em.DestroyEntity(def);
-                    modSys.Update();
-                    prepClean.Update();
-                    clean.Update();
-
-                    return $"{{\"ok\":true,\"deletedNetId\":{netId},\"captured\":{captured},\"registered\":{reg.RegisteredCount}}}";
+                    else if (em.HasComponent<Game.Objects.Transform>(target))
+                    {
+                        // GenerateObjectsSystem requires the same component as the native bulldozer.
+                        var t = em.GetComponentData<Game.Objects.Transform>(target);
+                        var obj = new ObjectDefinition
+                        {
+                            m_Position = t.m_Position, m_LocalPosition = t.m_Position,
+                            m_Rotation = t.m_Rotation, m_LocalRotation = t.m_Rotation,
+                            m_ParentMesh = -1, m_Probability = 100, m_PrefabSubIndex = -1
+                        };
+                        if (em.HasComponent<Game.Objects.Elevation>(target))
+                        {
+                            var elevation = em.GetComponentData<Game.Objects.Elevation>(target);
+                            obj.m_Elevation = elevation.m_Elevation;
+                            obj.m_ParentMesh = Game.Objects.ObjectUtils.GetSubParentMesh(elevation.m_Flags);
+                        }
+                        em.AddComponentData(def, obj);
+                    }
+                    return RunTestTool(world, def, "BulldozeTool", null, netId);
                 }
 
                 case "recent_edges":
@@ -636,6 +682,7 @@ namespace CS2M.Helpers
                     return $"{{\"ok\":true,\"edges\":[{string.Join(",", ids)}]}}";
                 }
 
+                case "place_tree":
                 case "place_object":
                 {
                     var inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -643,21 +690,15 @@ namespace CS2M.Helpers
                         !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, inv, out float x) ||
                         !float.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out float z))
                     {
-                        return "{\"ok\":false,\"error\":\"usage: place_object <x> <z>\"}";
+                        return "{\"ok\":false,\"error\":\"usage: place_tree <x> <z>\"}";
                     }
 
                     World world = World.DefaultGameObjectInjectionWorld;
                     var em = world.EntityManager;
                     var prefabSys = world.GetOrCreateSystemManaged<PrefabSystem>();
-                    var updateSys = world.GetOrCreateSystemManaged<UpdateSystem>();
-                    var modSys = world.GetOrCreateSystemManaged<ModificationSystem>();
-                    var barrier = world.GetOrCreateSystemManaged<ToolOutputBarrier>();
-                    var capture = world.GetOrCreateSystemManaged<ToolSyncCaptureSystem>();
                     var terrain = world.GetOrCreateSystemManaged<TerrainSystem>();
-                    var reg = world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-                    var prepClean = world.GetOrCreateSystemManaged<PrepareCleanUpSystem>();
-                    var clean = world.GetOrCreateSystemManaged<CleanUpSystem>();
 
+                    if (!math.isfinite(x) || !math.isfinite(z)) return "{\"ok\":false,\"error\":\"invalid coordinates\"}";
                     Entity treePrefab = Entity.Null;
                     string chosen = "";
                     using (EntityQuery q = em.CreateEntityQuery(ComponentType.ReadOnly<TreeData>(), ComponentType.ReadOnly<PrefabData>()))
@@ -693,24 +734,10 @@ namespace CS2M.Helpers
                         m_Intensity = 1f,
                         m_Age = 0.5f,
                         m_ParentMesh = -1,
+                        m_PrefabSubIndex = -1,
                         m_Probability = 100
                     });
-                    em.AddComponentData(def, default(Updated));
-
-                    modSys.Update();
-                    prepClean.Update();
-                    clean.Update();
-
-                    int captured = capture.CaptureDefinitionsNow("ObjectTool");
-                    barrier.AllowUsage();
-                    updateSys.Update(SystemUpdatePhase.ApplyTool);
-                    barrier.Update();
-                    if (em.Exists(def)) em.DestroyEntity(def);
-                    modSys.Update();
-                    prepClean.Update();
-                    clean.Update();
-
-                    return $"{{\"ok\":true,\"prefab\":\"{Escape(chosen)}\",\"captured\":{captured},\"registered\":{reg.RegisteredCount}}}";
+                    return RunTestTool(world, def, "ObjectTool", chosen);
                 }
 
                 case "city_policy":
@@ -778,6 +805,123 @@ namespace CS2M.Helpers
                 default:
                     return $"{{\"ok\":false,\"error\":\"unknown command: {Escape(verb)}\"}}";
             }
+        }
+
+        private static string Bool(bool value) => value ? "true" : "false";
+
+        private static bool ToolBusy(NetworkInterface net)
+        {
+            if (!ToolSyncState.CanCompareWorld || ToolSyncState.RemoteFrame || ToolSyncState.PendingLocalAction != null ||
+                IgnoreHelper.Instance.IsIgnored() ||
+                (net.LocalPlayer.PlayerType != PlayerType.NONE && net.LocalPlayer.PlayerStatus != PlayerStatus.PLAYING))
+                return true;
+            World world = World.DefaultGameObjectInjectionWorld;
+            if (world == null || !world.IsCreated || GameManager.instance?.gameMode != GameMode.Game ||
+                GameManager.instance.isGameLoading) return true;
+            var em = world.EntityManager;
+            // ApplyTool and ClearTool act on the shared preview. Never consume a human's
+            // uncommitted placement or mix a synthetic action with a replay.
+            using var temps = em.CreateEntityQuery(ComponentType.ReadOnly<Temp>(), ComponentType.Exclude<Deleted>());
+            if (!temps.IsEmptyIgnoreFilter) return true;
+            using var defs = em.CreateEntityQuery(ComponentType.ReadOnly<CreationDefinition>(), ComponentType.Exclude<Deleted>());
+            using var active = defs.ToComponentDataArray<CreationDefinition>(Allocator.Temp);
+            foreach (var def in active)
+                if ((def.m_Flags & CreationFlags.Permanent) == 0) return true;
+            return false;
+        }
+
+        private static string RunTestTool(World world, Entity def, string tool, string prefab, ulong netId = 0)
+        {
+            // This hook runs in PreSimulation. Do not nest the game's Modification,
+            // ApplyTool and cleanup systems inside it. Let PostTool consume the
+            // serialized batch and validate the generated preview on the next frame.
+            var em = world.EntityManager;
+            int captured;
+            uint seq = ToolSyncState.NextActionSeq;
+            try
+            {
+                var capture = world.GetOrCreateSystemManaged<ToolSyncCaptureSystem>();
+                captured = capture.RequestAuthoritative(tool);
+            }
+            finally
+            {
+                if (em.Exists(def)) em.DestroyEntity(def);
+            }
+            var detail = netId == 0 ? $"\"prefab\":\"{Escape(prefab)}\"" : $"\"requestedNetId\":{netId}";
+            if (captured <= 0) return "{\"ok\":false,\"error\":\"capture rejected\"}";
+            return $"{{\"ok\":true,{detail},\"deferred\":true,\"seq\":{seq},\"captured\":{captured}}}";
+        }
+
+        private static string Nearby(string[] parts)
+        {
+            string kind = parts.Length > 4 ? parts[4].ToLowerInvariant() : "all";
+            if (parts.Length < 4 || parts.Length > 5 || kind is not ("tree" or "road" or "all") ||
+                !float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float x) ||
+                !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float z) ||
+                !float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out float radius) ||
+                !math.all(math.isfinite(new float3(x, z, radius))) || radius < 0)
+                return "{\"ok\":false,\"error\":\"usage: nearby <x> <z> <radius> [tree|road|all]\"}";
+            World world = World.DefaultGameObjectInjectionWorld;
+            if (world == null || !world.IsCreated || GameManager.instance?.gameMode != GameMode.Game)
+                return "{\"ok\":false,\"error\":\"no city\"}";
+            var em = world.EntityManager;
+            var reg = world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            var center = new float2(x, z);
+            var results = new List<(float distance, ulong id, Entity entity, string type, float2 position)>();
+
+            // Scan component chunks, including unbound objects. Registering them for
+            // this query would hide the very mismatch the test is trying to detect.
+            if (kind != "road")
+            {
+                using var trees = em.CreateEntityQuery(ComponentType.ReadOnly<Game.Objects.Tree>(),
+                    ComponentType.ReadOnly<Game.Objects.Transform>(), ComponentType.Exclude<Temp>(),
+                    ComponentType.Exclude<Deleted>(), ComponentType.Exclude<Owner>());
+                trees.CompleteDependency();
+                var ids = em.GetEntityTypeHandle();
+                var type = em.GetComponentTypeHandle<Game.Objects.Transform>(true);
+                using var chunks = trees.ToArchetypeChunkArray(Allocator.Temp);
+                foreach (var chunk in chunks)
+                {
+                    var entities = chunk.GetNativeArray(ids);
+                    var transforms = chunk.GetNativeArray(ref type);
+                    for (int i = 0; i < entities.Length; ++i)
+                    {
+                        float2 p = transforms[i].m_Position.xz;
+                        float d = math.distancesq(p, center);
+                        if (d > radius * radius) continue;
+                        reg.TryGetNetId(entities[i], out ulong id);
+                        results.Add((d, id, entities[i], "tree", p));
+                    }
+                }
+            }
+            if (kind != "tree")
+            {
+                using var roads = em.CreateEntityQuery(ComponentType.ReadOnly<Edge>(), ComponentType.ReadOnly<Road>(),
+                    ComponentType.ReadOnly<Curve>(), ComponentType.Exclude<Temp>(), ComponentType.Exclude<Deleted>(),
+                    ComponentType.Exclude<Owner>());
+                roads.CompleteDependency();
+                var ids = em.GetEntityTypeHandle();
+                var type = em.GetComponentTypeHandle<Curve>(true);
+                using var chunks = roads.ToArchetypeChunkArray(Allocator.Temp);
+                foreach (var chunk in chunks)
+                {
+                    var entities = chunk.GetNativeArray(ids);
+                    var curves = chunk.GetNativeArray(ref type);
+                    for (int i = 0; i < entities.Length; ++i)
+                    {
+                        var curve = curves[i].m_Bezier.xz;
+                        float d = MathUtils.Distance(curve, center, out float t);
+                        if (d > radius) continue;
+                        reg.TryGetNetId(entities[i], out ulong id);
+                        results.Add((d * d, id, entities[i], "road", MathUtils.Position(curve, t)));
+                    }
+                }
+            }
+
+            const int limit = 512;
+            var items = results.OrderBy(item => item.distance).ThenBy(item => item.id).Take(limit).Select(item =>
+                FormattableString.Invariant($"{{\"netId\":{item.id},\"type\":\"{item.type}\",\"x\":{item.position.x:R},\"z\":{item.position.y:R},\"key\":\"{Escape(reg.GetCanonicalKey(item.entity))}\"}}"));
+            return $"{{\"ok\":true,\"count\":{results.Count},\"truncated\":{Bool(results.Count > limit)},\"items\":[{string.Join(",", items)}]}}";
         }
 
         private static string Escape(string s)

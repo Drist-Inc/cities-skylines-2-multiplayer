@@ -16,6 +16,7 @@ using Game.Zones;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace CS2M.Systems
 {
@@ -79,7 +80,12 @@ namespace CS2M.Systems
 
         private readonly Dictionary<Entity, ulong> _entityToNetId = new();
         private readonly Dictionary<ulong, Entity> _netIdToEntity = new();
+        // Only non-tree entries need to be rehashed from ECS every sample.
         private readonly Dictionary<Entity, byte> _entityKind = new();
+        private readonly List<Entity> _pendingKinds = new();
+        private TreeChecksums<Entity> _trees;
+        private readonly EntityKindWarmup _kindWarmup = new();
+        internal bool WarmingKinds => _kindWarmup.Count != 0;
         private readonly Dictionary<Entity, ulong> _prefabHashCache = new();
         private ulong _nextNetId = 1;
 
@@ -97,9 +103,13 @@ namespace CS2M.Systems
         protected override void OnCreate()
         {
             base.OnCreate();
+            _trees = new TreeChecksums<Entity>(Sectors);
             _prefabTable = World.GetOrCreateSystemManaged<PrefabTableSystem>();
             _simulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
             _citySystem = World.GetOrCreateSystemManaged<CitySystem>();
+            _changedDecorations = GetEntityQuery(ComponentType.ReadOnly<Updated>(),
+                ComponentType.ReadOnly<Secondary>(), ComponentType.ReadOnly<Owner>(),
+                ComponentType.ReadOnly<Static>(), ComponentType.Exclude<Deleted>(), ComponentType.Exclude<Temp>());
 
             _persistentQuery = GetEntityQuery(new EntityQueryDesc
             {
@@ -181,7 +191,9 @@ namespace CS2M.Systems
             return false;
         }
 
-        public ulong RegisterEntity(Entity entity)
+        public ulong RegisterEntity(Entity entity) => RegisterEntity(entity, false);
+
+        private ulong RegisterEntity(Entity entity, bool bulk)
         {
             if (entity == Entity.Null || !EntityManager.Exists(entity))
             {
@@ -196,6 +208,8 @@ namespace CS2M.Systems
             ulong id = _nextNetId++;
             _entityToNetId[entity] = id;
             _netIdToEntity[id] = entity;
+            if (bulk) _kindWarmup.Add(entity);
+            else _pendingKinds.Add(entity);
             return id;
         }
 
@@ -206,6 +220,9 @@ namespace CS2M.Systems
                 return;
             }
 
+            // A decoration permutation can detach all previous bindings first.
+            // The cached tree entry still knows the ID that must be subtracted.
+            ForgetKind(entity);
             if (_entityToNetId.TryGetValue(entity, out ulong oldId))
             {
                 _netIdToEntity.Remove(oldId);
@@ -214,10 +231,12 @@ namespace CS2M.Systems
             if (_netIdToEntity.TryGetValue(netId, out Entity oldEntity))
             {
                 _entityToNetId.Remove(oldEntity);
+                ForgetKind(oldEntity);
             }
 
             _entityToNetId[entity] = netId;
             _netIdToEntity[netId] = entity;
+            _pendingKinds.Add(entity);
             if (netId >= _nextNetId)
             {
                 _nextNetId = netId + 1;
@@ -241,15 +260,20 @@ namespace CS2M.Systems
                 return;
             }
 
-            foreach (Entity e in stale)
-            {
-                if (_entityToNetId.TryGetValue(e, out ulong id))
-                {
-                    _entityToNetId.Remove(e);
-                    _netIdToEntity.Remove(id);
-                    _entityKind.Remove(e);
-                }
-            }
+            foreach (Entity e in stale) RemoveBinding(e);
+        }
+
+        private void ForgetKind(Entity e)
+        {
+            if (!_entityKind.Remove(e)) _trees.Remove(e);
+        }
+
+        private void RemoveBinding(Entity e)
+        {
+            if (!_entityToNetId.TryGetValue(e, out ulong id)) return;
+            _entityToNetId.Remove(e);
+            _netIdToEntity.Remove(id);
+            ForgetKind(e);
         }
 
         private void PurgeMarkedDeletedFast()
@@ -260,16 +284,7 @@ namespace CS2M.Systems
             }
 
             using NativeArray<Entity> deleted = _deletedQuery.ToEntityArray(Allocator.Temp);
-            for (int i = 0; i < deleted.Length; i++)
-            {
-                Entity e = deleted[i];
-                if (_entityToNetId.TryGetValue(e, out ulong id))
-                {
-                    _entityToNetId.Remove(e);
-                    _netIdToEntity.Remove(id);
-                    _entityKind.Remove(e);
-                }
-            }
+            for (int i = 0; i < deleted.Length; i++) RemoveBinding(deleted[i]);
         }
 
         private byte ClassifyEntity(Entity e)
@@ -283,6 +298,53 @@ namespace CS2M.Systems
             if (EntityManager.HasComponent<Route>(e)) kind |= KindRoute;
             if (EntityManager.HasComponent<Tree>(e)) kind |= KindTree;
             return kind;
+        }
+
+        private void ReserveKindCache()
+        {
+            // Pay for the dictionary we already need during initial loading, rather
+            // than repeatedly copying it as it doubles during interactive frames.
+            if (WarmingKinds) _trees.Reserve(Math.Min(RegisteredCount, EntityKindWarmup.Limit));
+        }
+
+        private void CacheKind(Entity e, ulong id, byte kind)
+        {
+            if (kind != KindTree)
+            {
+                _entityKind.Add(e, kind);
+                return;
+            }
+            if (_trees.Count == 0) _trees.Checked(EntityManager.GetComponentOrderVersion<Tree>());
+            _trees.Add(e, id);
+        }
+
+        internal void WarmEntityKinds(int frame)
+        {
+            if (!_kindWarmup.BeginFrame(frame)) return;
+            long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 2000;
+            EntityArchetype previous = default;
+            bool haveKind = false;
+            byte kind = 0;
+            // The simulation may tick several times per rendered frame. Never carry
+            // chunk handles between ticks, and only inspect live registered entities.
+            for (int i = 0; i < 8192 && WarmingKinds; i++)
+            {
+                if ((i & 31) == 0 && Stopwatch.GetTimestamp() >= deadline) break;
+                Entity e = _kindWarmup.Take();
+                if (!_entityToNetId.TryGetValue(e, out var id) || _entityKind.ContainsKey(e) || _trees.Contains(e) ||
+                    !EntityManager.Exists(e) || EntityManager.HasComponent<Deleted>(e) ||
+                    EntityManager.HasComponent<Temp>(e)) continue;
+                // Classification depends solely on component presence. Adjacent trees
+                // typically share the same archetype, including all seven tests.
+                EntityArchetype archetype = EntityManager.GetChunk(e).Archetype;
+                if (!haveKind || !archetype.Equals(previous))
+                {
+                    kind = ClassifyEntity(e);
+                    previous = archetype;
+                    haveKind = true;
+                }
+                CacheKind(e, id, kind);
+            }
         }
 
         /// <summary>
@@ -300,13 +362,14 @@ namespace CS2M.Systems
                 Entity e = entities[i];
                 if (!_entityToNetId.ContainsKey(e))
                 {
-                    RegisterEntity(e);
+                    RegisterEntity(e, entities.Length >= EntityKindWarmup.Threshold);
                     added++;
                 }
             }
 
             if (added > 0)
             {
+                ReserveKindCache();
                 Log.Info($"[NetRegistry] Registered {added} persistent entities (total={_entityToNetId.Count}, nextId={_nextNetId}).");
             }
 
@@ -420,17 +483,78 @@ namespace CS2M.Systems
             return float3.zero;
         }
 
-        private static ulong SplitMix64(ulong x)
+        private static ulong SplitMix64(ulong x) => SectorPrecision.Mix(x);
+
+        private int _lastChecksumSession = -1;
+
+        private int PrepareChecksum(out int checkedTrees)
         {
-            x += 0x9E3779B97F4A7C15UL;
-            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
-            x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
-            return x ^ (x >> 31);
+            checkedTrees = 0;
+            _kindWarmup.Reset();
+            PurgeMarkedDeletedFast();
+            int classified = 0;
+            foreach (var e in _pendingKinds)
+            {
+                if (!_entityToNetId.TryGetValue(e, out var id) || _entityKind.ContainsKey(e) || _trees.Contains(e))
+                    continue;
+                if (!EntityManager.Exists(e)) { RemoveBinding(e); continue; }
+                CacheKind(e, id, ClassifyEntity(e));
+                ++classified;
+            }
+            _pendingKinds.Clear();
+
+            // An early sample can interrupt warmup, and very large registries can
+            // exceed its limit. Classify every remaining binding before publishing.
+            if (_entityKind.Count + _trees.Count != RegisteredCount)
+            {
+                List<Entity> stale = null;
+                foreach (var pair in _entityToNetId)
+                {
+                    if (_entityKind.ContainsKey(pair.Key) || _trees.Contains(pair.Key)) continue;
+                    if (!EntityManager.Exists(pair.Key))
+                    {
+                        (stale ??= new List<Entity>()).Add(pair.Key);
+                        continue;
+                    }
+                    CacheKind(pair.Key, pair.Value, ClassifyEntity(pair.Key));
+                    ++classified;
+                }
+                if (stale != null) foreach (var e in stale) RemoveBinding(e);
+            }
+
+            // Unity advances this version when an entity enters or leaves a
+            // Tree archetype, including destruction without a visible Deleted
+            // frame. On a change, check the exact entity handles (index+version).
+            int version = EntityManager.GetComponentOrderVersion<Tree>();
+            if (_trees.Count != 0 && _trees.NeedsCheck(version))
+            {
+                checkedTrees = _trees.Count;
+                var lookup = GetComponentLookup<Tree>(true);
+                for (int i = _trees.Count - 1; i >= 0; --i)
+                {
+                    Entity e = _trees[i];
+                    if (lookup.HasComponent(e, out bool exists)) continue;
+                    if (!exists) { RemoveBinding(e); continue; }
+                    _trees.Remove(e);
+                    CacheKind(e, _entityToNetId[e], ClassifyEntity(e));
+                    ++classified;
+                }
+                _trees.Checked(version);
+            }
+            return classified;
         }
 
         public WorldChecksumReport ComputeWorldChecksum()
         {
-            PurgeMarkedDeletedFast();
+            bool first = _lastChecksumSession != ToolSyncState.Session;
+            if (first)
+            {
+                _lastChecksumSession = ToolSyncState.Session;
+                Log.Info($"[SyncPerf] Starting first world checksum, entities={RegisteredCount}.");
+            }
+            long started = Stopwatch.GetTimestamp();
+            int classified = PrepareChecksum(out int checkedTrees);
+            Sectors.Begin();
 
             int roadNodes = 0;
             int roadEdges = 0;
@@ -438,7 +562,7 @@ namespace CS2M.Systems
             int zoneBlocks = 0;
             int areas = 0;
             int routes = 0;
-            int trees = 0;
+            int trees = _trees.Count;
 
             const ulong fnvOffset = 14695981039346656037UL;
             const ulong fnvPrime = 1099511628211UL;
@@ -465,15 +589,14 @@ namespace CS2M.Systems
                 return h;
             }
 
-            // Order-independent O(N) zero-allocation hash with cached entity classification
-            ulong xorAcc = 0UL;
-            ulong sumAcc = 0UL;
+            ulong xorAcc = _trees.Xor;
+            ulong sumAcc = _trees.Sum;
             List<Entity> stale = null;
 
-            foreach (KeyValuePair<Entity, ulong> kv in _entityToNetId)
+            foreach (var kv in _entityKind)
             {
                 Entity e = kv.Key;
-                ulong netId = kv.Value;
+                byte kind = kv.Value;
 
                 if (!EntityManager.Exists(e))
                 {
@@ -482,11 +605,7 @@ namespace CS2M.Systems
                     continue;
                 }
 
-                if (!_entityKind.TryGetValue(e, out byte kind))
-                {
-                    kind = ClassifyEntity(e);
-                    _entityKind[e] = kind;
-                }
+                ulong netId = _entityToNetId[e];
 
                 if ((kind & KindNode) != 0) roadNodes++;
                 if ((kind & KindEdge) != 0) roadEdges++;
@@ -497,36 +616,22 @@ namespace CS2M.Systems
                 if ((kind & KindTree) != 0) trees++;
 
                 ulong eh = SplitMix64(netId);
-                // Wild trees (~95% of map entities) are static; hashing their NetId avoids 190k ECS lookups per tick
-                if (kind != KindTree)
+                if (EntityManager.HasComponent<PrefabRef>(e))
                 {
-                    if (EntityManager.HasComponent<PrefabRef>(e))
-                    {
-                        eh = SplitMix64(eh ^ GetCachedPrefabHash(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab));
-                    }
-
-                    float3 pos = GetEntityPosition(e);
-                    eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.x * 10f));
-                    eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.y * 10f));
-                    eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.z * 10f));
+                    eh = SplitMix64(eh ^ GetCachedPrefabHash(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab));
                 }
+                float3 pos = GetEntityPosition(e);
+                eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.x * 10f));
+                eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.y * 10f));
+                eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.z * 10f));
+                eh = HashRoad(e, kind, eh);
 
+                Sectors.Put(netId, eh);
                 xorAcc ^= eh;
                 unchecked { sumAcc += eh; }
             }
 
-            if (stale != null)
-            {
-                for (int i = 0; i < stale.Count; i++)
-                {
-                    if (_entityToNetId.TryGetValue(stale[i], out ulong id))
-                    {
-                        _entityToNetId.Remove(stale[i]);
-                        _netIdToEntity.Remove(id);
-                        _entityKind.Remove(stale[i]);
-                    }
-                }
-            }
+            if (stale != null) foreach (var e in stale) RemoveBinding(e);
 
             ulong hash = SplitMix64(xorAcc ^ SplitMix64(sumAcc ^ (ulong)_entityToNetId.Count));
 
@@ -538,6 +643,10 @@ namespace CS2M.Systems
             }
 
             uint frame = _simulationSystem?.frameIndex ?? 0u;
+
+            double elapsed = (Stopwatch.GetTimestamp() - started) * 1000d / Stopwatch.Frequency;
+            if (first || elapsed > 15d)
+                Log.Info($"[SyncPerf] ComputeWorldChecksum entities={RegisteredCount} cachedTrees={_trees.Count} checkedTrees={checkedTrees} classified={classified} elapsed={elapsed:F1}ms");
 
             return new WorldChecksumReport(
                 _entityToNetId.Count,
@@ -572,6 +681,9 @@ namespace CS2M.Systems
 
         public void Deserialize<TReader>(TReader reader) where TReader : IReader
         {
+            _kindWarmup.Reset();
+            _pendingKinds.Clear();
+            _trees.Reset();
             _entityToNetId.Clear();
             _netIdToEntity.Clear();
             _entityKind.Clear();
@@ -598,9 +710,11 @@ namespace CS2M.Systems
                 {
                     _entityToNetId[entity] = netId;
                     _netIdToEntity[netId] = entity;
+                    if (count >= EntityKindWarmup.Threshold) _kindWarmup.Add(entity);
                 }
             }
 
+            ReserveKindCache();
             Log.Info($"[NetRegistry] Deserialized {_entityToNetId.Count}/{count} entities (nextId={_nextNetId}).");
         }
 
@@ -624,6 +738,9 @@ namespace CS2M.Systems
 
         public void SetDefaults(Context context)
         {
+            _kindWarmup.Reset();
+            _pendingKinds.Clear();
+            _trees.Reset();
             _entityToNetId.Clear();
             _netIdToEntity.Clear();
             _entityKind.Clear();

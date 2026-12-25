@@ -10,6 +10,7 @@ namespace CS2M.Commands.Handler.Internal
 {
     public class WorldChecksumHandler : CommandHandler<WorldChecksumCommand>
     {
+        private int _deferredSession = -1;
         public WorldChecksumHandler()
         {
             TransactionCmd = false;
@@ -29,23 +30,35 @@ namespace CS2M.Commands.Handler.Internal
             stream.Observe(cmd.Revision);
             // Only compare like-for-like snapshots. A receipt can still be in flight.
             if (stream.ReceivedThrough != cmd.Revision || stream.HasGap || !ToolSyncState.CanCompareWorld ||
+                ToolSyncState.Outbox.Count != 0 || ToolSyncState.PendingLocalAction != null ||
                 ToolSyncState.PendingClientCreated.Count != 0) return;
 
             var registry = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
             if (registry == null) return;
+            // A paused host can send its first sample on the same frame the
+            // client joins. Give the client one interval to finish its warm-up.
+            if (registry.WarmingKinds && _deferredSession != ToolSyncState.Session)
+            {
+                _deferredSession = ToolSyncState.Session;
+                Log.Info("[SyncPerf] Deferring first comparison while the client warms the registry.");
+                return;
+            }
 
             WorldChecksumReport local = registry.ComputeWorldChecksum();
             var guard = ToolSyncState.Guard;
             bool matches = local.RegisteredCount == cmd.RegisteredCount && local.Hash == cmd.Hash;
-            World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<ToolSyncReplaySystem>()?.CheckInventory(matches);
             if (matches && guard.ConsecutiveMismatches > 0)
                 Log.Info($"[DesyncCheck] Registry matches host again at revision {cmd.Revision}.");
             guard.ObserveChecksum(matches);
+            registry.Sectors.Finish(cmd.Revision, local.Hash);
+            SectorRepair.Observe(registry, cmd, matches, guard.ConsecutiveMismatches);
+            if (SectorRepair.Equivalent) guard.ObserveChecksum(true);
+            World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<ToolSyncReplaySystem>()?.CheckInventory(matches || SectorRepair.Equivalent);
             if (guard.ConsecutiveMismatches == 0) return;
 
             if (guard.ConsecutiveMismatches <= 3 || guard.ConsecutiveMismatches % 12 == 0)
                 Log.Warn($"[DesyncCheck] Mismatch #{guard.ConsecutiveMismatches}: local=(cnt={local.RegisteredCount}, hash={local.Hash:x16}) server=(cnt={cmd.RegisteredCount}, hash={cmd.Hash:x16})");
-            if (guard.ConsecutiveMismatches == 4 && guard.ShouldWarn())
+            if (guard.ConsecutiveMismatches >= 6 && SectorRepair.NeedsAttention && guard.ShouldWarn())
             {
                 Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
                     "City still differs from the host. Use the resync button if any changes are missing.");

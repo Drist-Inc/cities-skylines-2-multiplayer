@@ -46,10 +46,12 @@ namespace CS2M.Test
             {
                 blocks[i] = new byte[i == count - 1 ? 19 : WorldDownload.BlockSize];
                 if (i % 2 == 0) random.NextBytes(blocks[i]);
+                else blocks[i][0] = (byte)i; // compressible but unique, not a city of identical blocks
             }
             var previous = new WorldDownload(length, WorldDownload.BuildManifest(blocks, length));
             for (int i = 0; i < 13; i++) previous.Add(i, blocks[i]);
             blocks[2] = new byte[WorldDownload.BlockSize];
+            (blocks[0], blocks[17]) = (blocks[17], blocks[0]); // only old index 0 was cached
 
             var model = MessagePackSerializerOptions.Standard.Configure()
                 .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(WorldTransferCommand).Assembly)
@@ -110,6 +112,8 @@ namespace CS2M.Test
 
                 Assert.That(download?.Complete, Is.True);
                 TestContext.Out.WriteLine(await sending);
+                Assert.That(download.MemoryHits, Is.EqualTo(12));
+                Assert.That(download.RelocatedHits, Is.EqualTo(1));
                 Assert.That(sent, Is.EqualTo(count - 12));
                 Assert.That(compressed, Is.InRange(1, sent - 1));
                 using var result = download.ToStream();

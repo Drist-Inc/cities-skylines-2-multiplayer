@@ -25,7 +25,8 @@ namespace CS2M.Systems
         private static string Orientation(quaternion rotation) =>
             Vector(math.forward(rotation), 100) + "/" + Vector(math.mul(rotation, new float3(0, 1, 0)), 100);
 
-        internal static string Describe(EntityManager em, Entity entity, PrefabTableSystem prefabs)
+        internal static string Describe(EntityManager em, Entity entity, PrefabTableSystem prefabs,
+            Func<Entity, string> witnessAnchor = null)
         {
             bool Live(Entity e) => e != Entity.Null && em.Exists(e) &&
                 !em.HasComponent<Deleted>(e) && !em.HasComponent<Temp>(e);
@@ -58,6 +59,13 @@ namespace CS2M.Systems
                 string name = em.HasComponent<PrefabRef>(e)
                     ? prefabs.GetPrefabDebugName(em.GetComponentData<PrefabRef>(e).m_Prefab) : string.Empty;
                 string key = FormattableString.Invariant($"{name.Length}:{name}/{Slots(e)}");
+                if (witnessAnchor != null)
+                {
+                    // Only the witness path moves network coordinates out of the
+                    // digest. Keep roles, slots, ownership and every child in it.
+                    key += "/bound:" + witnessAnchor(e);
+                    if (em.HasComponent<Edge>(e) || em.HasComponent<Node>(e)) return key;
+                }
                 if (em.HasComponent<Edge>(e))
                 {
                     var edge = em.GetComponentData<Edge>(e);
@@ -88,12 +96,14 @@ namespace CS2M.Systems
             {
                 Entity owner = em.GetComponentData<Owner>(entity).m_Owner;
                 if (Live(owner)) parts.Add("owner:" + Anchor(owner));
+                else if (witnessAnchor != null) return string.Empty;
             }
             if (em.HasComponent<Attached>(entity))
             {
                 var attachment = em.GetComponentData<Attached>(entity);
                 if (Live(attachment.m_Parent))
                     parts.Add(FormattableString.Invariant($"attached:{Quantize(attachment.m_CurvePosition, 1000)}:{Anchor(attachment.m_Parent)}"));
+                else if (witnessAnchor != null) return string.Empty;
             }
             if (em.HasComponent<Relative>(entity))
             {
@@ -111,6 +121,7 @@ namespace CS2M.Systems
                 {
                     Entity child = children[i].m_SubObject;
                     if (Live(child)) parts.Add("object:" + Anchor(child));
+                    else if (witnessAnchor != null) return string.Empty;
                 }
             }
             if (em.HasBuffer<SubNet>(entity))
@@ -120,6 +131,7 @@ namespace CS2M.Systems
                 {
                     Entity child = children[i].m_SubNet;
                     if (Live(child)) parts.Add("network:" + Anchor(child));
+                    else if (witnessAnchor != null) return string.Empty;
                 }
             }
             if (em.HasComponent<Edge>(entity)) parts.Add("segment:" + Anchor(entity));
@@ -130,7 +142,11 @@ namespace CS2M.Systems
                 for (int i = 0; i < edges.Length; i++)
                 {
                     Entity neighbor = edges[i].m_Edge;
-                    if (!Live(neighbor) || !em.HasComponent<Edge>(neighbor)) continue;
+                    if (!Live(neighbor) || !em.HasComponent<Edge>(neighbor))
+                    {
+                        if (witnessAnchor != null) return string.Empty;
+                        continue;
+                    }
                     var edge = em.GetComponentData<Edge>(neighbor);
                     string end = edge.m_Start == entity ? "start:" : edge.m_End == entity ? "end:" : "middle:";
                     parts.Add(end + Anchor(neighbor));

@@ -38,27 +38,39 @@ namespace CS2M.Systems
         public static uint NextActionSeq = 1;
         public static int Session { get; private set; }
         public static readonly ConstructionOutbox Outbox = new();
+        public static readonly ConstructionHistory History = new();
         public static ToolActionCommand PendingLocalAction;
         public static Entity PendingServiceDistrictOwner;
-        public static readonly Dictionary<uint, List<(Entity entity, string key)>> PendingClientCreated = new();
+        public static readonly LocalConstructionBatches<(Entity entity, string key)> PendingClientCreated = new();
 
         public static bool CanCompareWorld => Incoming.Count == 0 && PendingRemoteAction == null && RemotePreview == null;
 
-        public static bool ReserveRemoteFrame(bool playing)
+        private static bool _offerInput;
+        internal static void OfferInputAfterCommit() => _offerInput = Incoming.Count > 0;
+
+        public static bool ReserveRemoteFrame(bool playing, bool editing = false)
         {
+            // A busy peer must not monopolize ToolUpdate for an entire burst.
+            // Never interrupt a preview, its cleanup, or a pending commit.
+            bool yield = _offerInput && editing && playing && RemotePreview == null && PendingRemoteAction == null;
+            _offerInput = false;
+            if (yield) return RemoteFrame = false;
             RemoteFrame = RemotePreview != null || (playing && Incoming.Count > 0 && Incoming.Peek() is ToolActionCommand);
             return RemoteFrame;
         }
 
-        public static void Reset()
+        public static void Reset(bool preserveHistory = false)
         {
             // Keep RemotePreview until PostTool clears the Temp objects or the map unloads.
             Session++;
             Outbox.Reset();
+            if (preserveHistory) History.OnResync();
+            else History.Clear();
             Guard.Reset();
             Incoming.Clear();
             PendingRemoteAction = null;
             RemoteFrame = false;
+            _offerInput = false;
             PendingLocalAction = null;
             PendingServiceDistrictOwner = Entity.Null;
             PendingClientCreated.Clear();
@@ -121,14 +133,101 @@ namespace CS2M.Systems
 
         internal int CaptureDefinitionsNow(string toolName)
         {
+            var cmd = Capture(toolName);
+            if (cmd == null) return 0;
+            ToolSyncState.PendingLocalAction = cmd;
+            return cmd.Definitions.Count;
+        }
+
+        internal bool DeferConstruction()
+        {
+            if (_toolSystem.applyMode != ApplyMode.Apply || _toolSystem.activeTool == null)
+                return false;
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT && !ToolSyncState.Outbox.CanQueue)
+            {
+                if (ToolSyncState.Guard.ShouldWarn())
+                    Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, "Construction queue full. Wait for the host before retrying.");
+            }
+            else if (RequestAuthoritative(_toolSystem.activeTool.toolID) == 0) return false;
+            // Same phase and barrier as ToolOutputSystem's ApplyMode.Clear branch.
+            World.GetExistingSystemManaged<UpdateSystem>().Update(SystemUpdatePhase.ClearTool);
+            _toolSystem.RequireFullUpdate();
+            return true;
+        }
+
+        // Zero delegates non-construction modes to the game. A negative result must
+        // still clear the preview, but has not queued an additional request.
+        internal int RequestAuthoritative(string toolName)
+        {
+            try
+            {
+                var local = NetworkInterface.Instance.LocalPlayer;
+                if (local.PlayerType == PlayerType.NONE || local.PlayerStatus != PlayerStatus.PLAYING) return -1;
+                var cmd = Capture(toolName, constructionOnly: true);
+                if (cmd == null) return 0;
+                cmd.AwaitHost = true;
+                string reason = ToolSyncState.Guard.GetRejection(cmd);
+                if (reason != null)
+                {
+                    ToolSyncState.History.Record(cmd, "rejected", reason);
+                    Log.Warn($"[ToolSync] Cancelled local {toolName} #{cmd.ActionSeq}: {reason}.");
+                    if (ToolSyncState.Guard.ShouldWarn())
+                        Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, "Construction cancelled. A target could not be verified.");
+                }
+                else if (local.PlayerType == PlayerType.SERVER)
+                {
+                    // Serialize both directions through the same preview and commit
+                    // phases. The host cannot overtake an already queued client edit.
+                    ToolSyncState.History.Record(cmd, "pending");
+                    ToolSyncState.Incoming.Enqueue(cmd);
+                    return cmd.Definitions.Count;
+                }
+                else if (!ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs))
+                {
+                    ToolSyncState.History.Record(cmd, "pending");
+                    if (!ToolSyncState.Outbox.Enqueue(cmd, local.NowMs)) return -1;
+                    ToolSyncState.Outbox.Pump(local.NowMs, local.SendToServer);
+                    Log.Info($"[ToolSync] Awaiting host before {toolName} #{cmd.ActionSeq}.");
+                    return cmd.Definitions.Count;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[ToolSync] Could not request construction. Cancelling local preview.", ex);
+            }
+            return -1;
+        }
+
+        private ToolActionCommand Capture(string toolName, bool constructionOnly = false)
+        {
             using NativeArray<Entity> entities = _definitionQuery.ToEntityArray(Allocator.Temp);
             if (entities.Length == 0)
             {
-                return 0;
+                return null;
             }
 
+            if (constructionOnly)
+            {
+                bool construction = false;
+                foreach (var e in entities)
+                {
+                    if ((EntityManager.GetComponentData<CreationDefinition>(e).m_Flags & CreationFlags.Delete) != 0 ||
+                        EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e) ||
+                        EntityManager.HasComponent<Upgraded>(e))
+                    {
+                        construction = true;
+                        break;
+                    }
+                }
+                if (!construction) return null;
+            }
+
+            var network = NetworkInterface.Instance;
+            var local = network.LocalPlayer;
             var cmd = new ToolActionCommand
             {
+                SenderId = local.PlayerId,
+                BaseRevision = local.PlayerType == PlayerType.CLIENT ? local.Construction.AppliedThrough : network.Journal.Revision,
                 ActionSeq = ToolSyncState.NextActionSeq++,
                 ToolName = toolName ?? "Unknown",
                 Definitions = new List<SerializedToolDefinition>(entities.Length)
@@ -147,10 +246,28 @@ namespace CS2M.Systems
             if (cmd.Definitions.Count > 0)
             {
                 var referenced = new HashSet<ulong>();
-                void Remember(ulong id)
+                void Remember(ulong id, bool includeEndpoints = true)
                 {
                     if (id != 0 && referenced.Add(id) && _registry.TryGetEntity(id, out var item))
-                        cmd.References.Add(new EntityNetIdBinding { NetId = id, CanonicalKey = _registry.GetCanonicalKey(item) });
+                    {
+                        bool edge = EntityManager.HasComponent<Edge>(item);
+                        cmd.References.Add(new EntityNetIdBinding
+                        {
+                            NetId = id,
+                            CanonicalKey = _registry.GetCanonicalKey(item),
+                            Detail = edge || EntityManager.HasComponent<Game.Net.Node>(item) ? _registry.Describe(item) : null,
+                            Witness = edge || EntityManager.HasComponent<Game.Net.Node>(item)
+                                ? RoadWitness.Capture(_registry, item) : null
+                        });
+                        // A bulldozer definition often has no NetCourse. Include both
+                        // junctions so splitting a neighbouring edge invalidates the click.
+                        if (edge && includeEndpoints)
+                        {
+                            var segment = EntityManager.GetComponentData<Edge>(item);
+                            if (_registry.TryGetNetId(segment.m_Start, out ulong start)) Remember(start, false);
+                            if (_registry.TryGetNetId(segment.m_End, out ulong end)) Remember(end, false);
+                        }
+                    }
                 }
                 foreach (var def in cmd.Definitions)
                 {
@@ -166,12 +283,11 @@ namespace CS2M.Systems
                 int missing = cmd.Definitions.FindAll(d => d.MissingDeleteDependency).Count;
                 if (missing > 0)
                     Log.Warn($"[ToolSync] {cmd.ToolName} seq={cmd.ActionSeq} has {missing} unresolved deletion dependencies.");
-                ToolSyncState.PendingLocalAction = cmd;
                 SerializedToolDefinition first = cmd.Definitions[0];
                 Log.Info($"[ToolSync] Captured {cmd.Definitions.Count} definitions from {cmd.ToolName} (seq={cmd.ActionSeq}, firstPrefab={first.Prefab?.Name}, flags={first.Flags}, hasNet={first.NetCourse != null}, hasObj={first.ObjectDef != null}).");
             }
 
-            return cmd.Definitions.Count;
+            return cmd.Definitions.Count == 0 ? null : cmd;
         }
 
         private SerializedToolDefinition SerializeDefinition(Entity e)
@@ -187,6 +303,9 @@ namespace CS2M.Systems
             _registry.TryGetNetId(cd.m_Original, out ulong originalNetId);
             _registry.TryGetNetId(cd.m_Owner, out ulong ownerNetId);
             _registry.TryGetNetId(cd.m_Attached, out ulong attachedNetId);
+            NetPrefabKey attachedPrefab = null;
+            if (cd.m_Attached != Entity.Null && attachedNetId == 0)
+                _prefabTable.TryGetPrefabKey(cd.m_Attached, out attachedPrefab);
 
             var dto = new SerializedToolDefinition
             {
@@ -195,16 +314,18 @@ namespace CS2M.Systems
                 OriginalNetId = originalNetId,
                 OwnerNetId = ownerNetId,
                 AttachedNetId = attachedNetId,
+                AttachedPrefab = attachedPrefab,
                 Flags = (uint)cd.m_Flags,
                 RandomSeed = cd.m_RandomSeed
             };
 
             bool deleting = (cd.m_Flags & CreationFlags.Delete) != 0;
-            if (deleting)
+            if (deleting || EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e))
             {
-                dto.MissingDeleteDependency = originalNetId == 0 ||
+                dto.MissingDependency = (cd.m_Original != Entity.Null && originalNetId == 0) ||
                     (cd.m_Owner != Entity.Null && ownerNetId == 0) ||
-                    (cd.m_Attached != Entity.Null && attachedNetId == 0);
+                    (cd.m_Attached != Entity.Null && attachedNetId == 0 && attachedPrefab == null);
+                if (deleting) dto.MissingDeleteDependency = originalNetId == 0 || dto.MissingDependency;
             }
 
             if (EntityManager.HasComponent<NetCourse>(e))
@@ -222,10 +343,9 @@ namespace CS2M.Systems
                     Length = nc.m_Length,
                     FixedIndex = nc.m_FixedIndex
                 };
-                if (deleting)
-                    dto.MissingDeleteDependency |=
-                        (nc.m_StartPosition.m_Entity != Entity.Null && dto.NetCourse.Start.EntityNetId == 0) ||
-                        (nc.m_EndPosition.m_Entity != Entity.Null && dto.NetCourse.End.EntityNetId == 0);
+                dto.MissingDependency |=
+                    (nc.m_StartPosition.m_Entity != Entity.Null && dto.NetCourse.Start.EntityNetId == 0) ||
+                    (nc.m_EndPosition.m_Entity != Entity.Null && dto.NetCourse.End.EntityNetId == 0);
             }
 
             if (EntityManager.HasComponent<ObjectDefinition>(e))
@@ -369,6 +489,22 @@ namespace CS2M.Systems
         }
     }
 
+    // Queue the edit before the host or client creates or removes any entities.
+    // A refusal leaves no speculative objects. Remote replay invokes
+    // ApplyTool directly and cannot produce another request.
+    [HarmonyPatch(typeof(ToolOutputSystem), "OnUpdate")]
+    internal static class DeferredConstructionPatch
+    {
+        private static bool Prefix(ToolOutputSystem __instance)
+        {
+            if (!Command.IsMultiplayerActive || IgnoreHelper.Instance.IsIgnored()) return true;
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (local.PlayerType == PlayerType.NONE || local.PlayerStatus != PlayerStatus.PLAYING) return true;
+            var capture = __instance.World.GetExistingSystemManaged<ToolSyncCaptureSystem>();
+            return capture == null || !capture.DeferConstruction();
+        }
+    }
+
     /// <summary>
     ///     Runs after ModificationEnd when a local ToolActionCommand has finished applying:
     ///     registers newly Created entities (authoritatively on server, provisionally on client)
@@ -401,6 +537,11 @@ namespace CS2M.Systems
                     catch (Exception ex)
                     {
                         Log.Error($"[ToolSync] Could not bind {remote.ToolName} seq={remote.ActionSeq}", ex);
+                        World.GetExistingSystemManaged<ToolSyncReplaySystem>().FailCommit(remote);
+                    }
+                    finally
+                    {
+                        ToolSyncState.OfferInputAfterCommit();
                     }
                 }
                 return;
@@ -441,13 +582,22 @@ namespace CS2M.Systems
                 }
 
                 CommandInternal.Instance.SendToClients(pending);
+                NetworkInterface.Instance.Journal.ConfirmRemovals(pending, id => _registry.TryGetEntity(id, out _));
+                ToolSyncState.History.Record(pending, "applied");
                 Log.Debug($"[ToolSync] Server broadcast {pending.ToolName} seq={pending.ActionSeq} with {pending.AssignedBindings.Count} NetId bindings.");
             }
             else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
-                ToolSyncState.PendingClientCreated[pending.ActionSeq] = created;
-                ToolSyncState.Outbox.Track(pending, NetworkInterface.Instance.LocalPlayer.NowMs);
-                CommandInternal.Instance.SendToServer(pending);
+                ToolSyncState.PendingClientCreated.Add(pending.ActionSeq, created);
+                var local = NetworkInterface.Instance.LocalPlayer;
+                if (!ToolSyncState.Outbox.Enqueue(pending, local.NowMs))
+                {
+                    ToolSyncState.PendingClientCreated.Take(pending.ActionSeq);
+                    Log.Warn($"[ToolSync] Construction queue full at #{pending.ActionSeq}.");
+                    return;
+                }
+                ToolSyncState.History.Record(pending, "pending");
+                ToolSyncState.Outbox.Pump(local.NowMs, local.SendToServer);
                 Log.Debug($"[ToolSync] Client sent {pending.ToolName} seq={pending.ActionSeq} ({created.Count} local entities awaiting NetId bind).");
             }
         }
@@ -458,10 +608,12 @@ namespace CS2M.Systems
     [HarmonyPatch(typeof(ToolSystem), "ToolUpdate")]
     internal static class RemoteToolFramePatch
     {
-        private static bool Prefix()
+        private static bool Prefix(ToolSystem __instance)
         {
             if (ToolSyncState.Incoming.Count == 0 && ToolSyncState.RemotePreview == null) return true;
-            return !ToolSyncState.ReserveRemoteFrame(NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.PLAYING);
+            return !ToolSyncState.ReserveRemoteFrame(
+                NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.PLAYING,
+                __instance.activeTool != null && __instance.activeTool is not DefaultToolSystem);
         }
     }
 
@@ -482,6 +634,8 @@ namespace CS2M.Systems
         private EntityQuery _errorQuery;
         private readonly List<Entity> _spawnedDefinitions = new();
         private ToolActionCommand _clearing;
+        private SyncWatch _previewWait;
+        private SyncWatch _commitWait;
 
         protected override void OnCreate()
         {
@@ -516,6 +670,8 @@ namespace CS2M.Systems
             if (network.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
                 if (!network.LocalPlayer.Construction.Accept(cmd.Revision)) return;
+                if (cmd.SenderId == network.LocalPlayer.PlayerId)
+                    ToolSyncState.Outbox.MarkReceived(cmd.ActionSeq);
             }
             else
             {
@@ -529,17 +685,29 @@ namespace CS2M.Systems
                 }
                 player.LastAcceptedAction = cmd.ActionSeq;
                 cmd.Revision = 0;
+                cmd.AssignedBindings = null;
+                cmd.Decorations = null;
             }
             ToolSyncState.Incoming.Enqueue(cmd);
+            ToolSyncState.History.Record(cmd, "pending");
         }
 
         public void EnqueueBindings(EntityNetIdBindCommand cmd)
         {
             var local = NetworkInterface.Instance.LocalPlayer;
             if (cmd == null || local.PlayerType != PlayerType.CLIENT) return;
-            // A rejected request has no world revision but releases the local preview.
-            if (cmd.Revision != 0 && !local.Construction.Accept(cmd.Revision)) return;
-            ToolSyncState.Outbox.Acknowledge(cmd.ActionSeq);
+            if (cmd.Result == ConstructionResult.Applied)
+            {
+                if (!local.Construction.Accept(cmd.Revision)) return;
+                ToolSyncState.Outbox.Acknowledge(cmd.ActionSeq);
+            }
+            else if (cmd.Revision != 0) return;
+            else if (cmd.Result == ConstructionResult.AlreadyRemoved)
+            {
+                if (!ToolSyncState.Outbox.Acknowledge(cmd.ActionSeq)) return;
+            }
+            else if (cmd.Result != ConstructionResult.Rejected ||
+                     !ToolSyncState.Outbox.Reject(cmd.ActionSeq, local.NowMs, cmd.Reason)) return;
             ToolSyncState.Incoming.Enqueue(cmd);
         }
 
@@ -564,7 +732,15 @@ namespace CS2M.Systems
             while (queue.Count > 0 && queue.Peek() is EntityNetIdBindCommand bind)
             {
                 queue.Dequeue();
-                ApplyBindings(bind);
+                try
+                {
+                    ApplyBindings(bind);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"[ToolSync] Receipt failed seq={bind.ActionSeq}", ex);
+                    FinishReceipt(bind, "failed", "Could not bind receipt");
+                }
             }
 
             if (!reserved || queue.Count == 0) return;
@@ -575,7 +751,29 @@ namespace CS2M.Systems
             {
                 try
                 {
-                    string reason = ToolSyncState.Guard.GetRejection(cmd) ?? ValidateReferences(cmd);
+                    var network = NetworkInterface.Instance;
+                    bool hosting = network.LocalPlayer.PlayerType == PlayerType.SERVER;
+                    if (ReferenceEquals(ToolSyncState.RemotePreview, cmd))
+                        _previewWait.Report("next PostTool", cmd, 65);
+                    var validation = SyncWatch.Start();
+                    if (ReferenceEquals(_retryingCreation, cmd) &&
+                        !network.LocalPlayer.Construction.CanRetryCreation(cmd.Revision))
+                    {
+                        Reject(cmd, "Construction changed during sector repair");
+                        return;
+                    }
+                    string reason = ToolSyncState.Guard.GetRejection(cmd, hosting);
+                    if (hosting && reason == null)
+                    {
+                        var result = network.Journal.CheckTargets(cmd, CanResolve, out reason);
+                        if (result == ConstructionResult.AlreadyRemoved)
+                        {
+                            Decide(cmd, result, "Already removed");
+                            return;
+                        }
+                    }
+                    reason ??= ValidateReferences(cmd);
+                    validation.Report("validate", cmd);
                     if (reason != null && ToolSyncState.RemotePreview == null && AwaitBindingRepair(cmd))
                     {
                         keepQueued = true;
@@ -583,22 +781,28 @@ namespace CS2M.Systems
                     }
                     if (reason != null)
                     {
+                        if (ToolSyncState.RemotePreview == null) RememberSkipped(cmd);
                         Reject(cmd, reason);
                     }
                     else if (ToolSyncState.RemotePreview == cmd)
                     {
-                        if (_tempQuery.IsEmpty && cmd.Definitions.Exists(d => d.NetCourse != null || d.ObjectDef != null))
+                        if (_tempQuery.IsEmpty && cmd.Definitions.Exists(d => d.NetCourse != null || d.ObjectDef != null ||
+                            (d.Flags & (uint)CreationFlags.Delete) != 0))
                         {
+                            RememberSkipped(cmd);
                             Reject(cmd, "No construction preview was generated");
                         }
-                        else if (!_errorQuery.IsEmptyIgnoreFilter || _originalDeleted.GetOriginalDeletedResult(0))
+                        else if (HasPreviewError(cmd))
                         {
                             Reject(cmd, "Game rejected the preview or an original entity was deleted");
                         }
                         else
                         {
                             Log.Info($"[ToolSync] Applying {cmd.ToolName} seq={cmd.ActionSeq}.");
+                            var apply = SyncWatch.Start();
                             RunToolPhase(SystemUpdatePhase.ApplyTool);
+                            apply.Report("ApplyTool", cmd);
+                            _commitWait = SyncWatch.Start();
                             ToolSyncState.PendingRemoteAction = cmd;
                         }
                     }
@@ -622,7 +826,11 @@ namespace CS2M.Systems
                         // captured from the host after splitting and must not be split again.
                         Log.Info($"[ToolSync] Preview {cmd.ToolName} seq={cmd.ActionSeq}, definitions={cmd.Definitions.Count}, network={cmd.Definitions.Exists(d => d.NetCourse != null)}.");
                         ToolSyncState.RemotePreview = cmd;
+                        var spawn = SyncWatch.Start();
+                        _registry.OrderJunctions(cmd);
                         foreach (var dto in cmd.Definitions) SpawnDefinition(dto);
+                        spawn.Report("spawn", cmd);
+                        _previewWait = SyncWatch.Start();
                         keepQueued = true;
                     }
                 }
@@ -645,6 +853,14 @@ namespace CS2M.Systems
                     }
                 }
             }
+        }
+
+        private bool HasPreviewError(ToolActionCommand cmd)
+        {
+            var check = SyncWatch.Start();
+            bool error = !_errorQuery.IsEmptyIgnoreFilter || _originalDeleted.GetOriginalDeletedResult(0);
+            check.Report("preview validation", cmd);
+            return error;
         }
 
         private bool HasLocalDefinitions()
@@ -680,28 +896,42 @@ namespace CS2M.Systems
             }
         }
 
+        internal void FailCommit(ToolActionCommand cmd)
+        {
+            // A transport failure can happen after the journal already appended the action.
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER && cmd.Revision > 0 &&
+                cmd.Revision == NetworkInterface.Instance.Journal.Revision)
+                ToolSyncState.History.Record(cmd, "applied");
+            else
+                Reject(cmd, "Could not finish construction");
+        }
+
+        private static void Decide(ToolActionCommand cmd, ConstructionResult result, string reason)
+        {
+            var network = NetworkInterface.Instance;
+            ToolSyncState.History.Record(cmd, result == ConstructionResult.AlreadyRemoved ? "applied" : "rejected", reason);
+            if (cmd.SenderId == network.LocalPlayer.PlayerId) return;
+            byte[] packet = network.Journal.Decide(cmd.SenderId, cmd.ActionSeq, result, reason, CommandInternal.Instance.Serialize);
+            var sender = network.GetPlayerById(cmd.SenderId);
+            if (sender != null && sender.Upload == null) sender.SendConstruction(packet);
+        }
+
         private void Reject(ToolActionCommand cmd, string reason)
         {
             Log.Warn($"[ToolSync] Skipped {cmd.ToolName} seq={cmd.ActionSeq}: {reason}.");
             if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
+                if (ReferenceEquals(_retryingCreation, cmd)) _retryingCreation = null;
+                ReleaseAuthor(cmd);
+                NetworkInterface.Instance.LocalPlayer.Construction.Complete(cmd.Revision, reason);
+                ToolSyncState.History.Record(cmd, "failed", reason);
                 if (ToolSyncState.Guard.ShouldWarn())
                     Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
                         "Remote construction skipped. Type /resync to reload the host's city.");
             }
             else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
             {
-                var sender = NetworkInterface.Instance.GetPlayerById(cmd.SenderId);
-                if (sender != null)
-                {
-                    // Release the sender's pending local list even when the action was rejected.
-                    CommandInternal.Instance.SendToClient(sender, new EntityNetIdBindCommand { ActionSeq = cmd.ActionSeq });
-                    CommandInternal.Instance.SendToClient(sender, new CS2M.Commands.Data.Internal.ChatMessageCommand
-                    {
-                        Username = Mod.Name,
-                        Message = $"Host skipped construction #{cmd.ActionSeq}. {reason}. Type /resync to reload the host's city."
-                    });
-                }
+                Decide(cmd, ConstructionResult.Rejected, reason);
             }
         }
 
@@ -725,14 +955,52 @@ namespace CS2M.Systems
 
         private void ApplyBindings(EntityNetIdBindCommand bindCmd)
         {
-            if (!ToolSyncState.PendingClientCreated.TryGetValue(bindCmd.ActionSeq, out var created)) return;
-            ToolSyncState.PendingClientCreated.Remove(bindCmd.ActionSeq);
-            BindEntitiesToServerIds(created, bindCmd.Bindings);
+            var created = ToolSyncState.PendingClientCreated.Take(bindCmd.ActionSeq);
+            if (bindCmd.Result == ConstructionResult.Rejected)
+            {
+                FinishReceipt(bindCmd, "rejected", bindCmd.Reason);
+                Log.Warn($"[ToolSync] Host rejected #{bindCmd.ActionSeq}: {bindCmd.Reason}.");
+                if (ToolSyncState.Guard.ShouldWarn())
+                    Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
+                        $"Host rejected #{bindCmd.ActionSeq}. {bindCmd.Reason}. " +
+                        (created == null ? "Check the target before retrying." : "Check the city before continuing."));
+            }
+            else if (bindCmd.Result == ConstructionResult.AlreadyRemoved)
+                FinishReceipt(bindCmd, "applied", bindCmd.Reason);
+            else if (created == null || !BindEntitiesToServerIds(created, bindCmd.Bindings, bindCmd.Revision))
+                FinishReceipt(bindCmd, "failed", ConstructionReceiver.IncompleteBindings);
+            else
+                FinishReceipt(bindCmd, "applied");
+        }
+
+        private static void FinishReceipt(EntityNetIdBindCommand bind, string result, string reason = null)
+        {
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (bind.Revision != 0) local.Construction.Complete(bind.Revision, result == "failed" ? reason : null);
+            ToolSyncState.History.Finish(local.PlayerId, bind.ActionSeq, bind.Revision, result, reason);
+        }
+
+        private static void ReleaseAuthor(ToolActionCommand cmd)
+        {
+            if (cmd.SenderId == NetworkInterface.Instance.LocalPlayer.PlayerId)
+                ToolSyncState.Outbox.Acknowledge(cmd.ActionSeq);
         }
 
         internal void CompleteReplay(ToolActionCommand cmd)
         {
+            _commitWait.Report("ModificationEnd", cmd, 65);
+            var collect = SyncWatch.Start();
             var created = _registry.CollectCreated();
+            collect.Report("collect", cmd);
+            var commit = SyncWatch.Start();
+            string incomplete = ToolReplayGuard.VerifyDemolition(cmd, CanResolve);
+            if (incomplete != null)
+            {
+                // Never send an approval that could destroy a target still present
+                // on the host. A partial batch is diagnosed by the world comparison.
+                Reject(cmd, incomplete);
+                return;
+            }
 
             if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
             {
@@ -750,14 +1018,28 @@ namespace CS2M.Systems
                 // The journal assigns one revision to both the receipt and the replay.
                 RemotePlayer sender = NetworkInterface.Instance.GetPlayerById(cmd.SenderId);
                 cmd.AssignedBindings = bindings;
+                cmd.Decorations = _registry.CaptureDecorations(cmd);
                 CommandInternal.Instance.SendToOtherClients(cmd, sender);
+                NetworkInterface.Instance.Journal.ConfirmRemovals(cmd, CanResolve);
+                ToolSyncState.History.Record(cmd, "applied");
                 Log.Debug($"[ToolSync] Server replayed client #{cmd.SenderId} {cmd.ToolName} seq={cmd.ActionSeq}, assigned {bindings.Count} NetIds.");
             }
             else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
-                BindEntitiesToServerIds(created, cmd.AssignedBindings);
+                bool bound = BindEntitiesToServerIds(created, cmd.AssignedBindings, cmd.Revision, cmd.Decorations);
+                ReleaseAuthor(cmd);
+                string failure = bound ? null : ConstructionReceiver.IncompleteBindings;
+                var stream = NetworkInterface.Instance.LocalPlayer.Construction;
+                if (ReferenceEquals(_retryingCreation, cmd))
+                {
+                    _retryingCreation = null;
+                    stream.CompleteCreationRetry(cmd.Revision, bound);
+                }
+                else stream.Complete(cmd.Revision, failure);
+                ToolSyncState.History.Record(cmd, bound ? "applied" : "failed", failure);
             }
 
+            commit.Report("commit and bind", cmd);
             Log.Info($"[ToolSync] Completed {cmd.ToolName} seq={cmd.ActionSeq}, created={created.Count}.");
         }
 
@@ -783,6 +1065,10 @@ namespace CS2M.Systems
                         return $"Missing target #{reference?.NetId}";
                     if (!ToolBindingMatcher.Equivalent(reference.CanonicalKey, _registry.GetCanonicalKey(target)))
                         return $"Changed target #{reference.NetId}";
+                    if ((EntityManager.HasComponent<Edge>(target) || EntityManager.HasComponent<Game.Net.Node>(target)) &&
+                        (reference.Witness == null ? reference.Detail != _registry.Describe(target) :
+                            !RoadWitness.Matches(reference.Witness, RoadWitness.Capture(_registry, target))))
+                        return $"Changed road geometry or junction #{reference.NetId}";
                 }
             }
             foreach (var dto in cmd.Definitions)
@@ -791,7 +1077,7 @@ namespace CS2M.Systems
                     (!_registry.TryGetEntity(dto.OriginalNetId, out Entity victim) || !IsLive(victim) ||
                      !EntityManager.HasComponent<PrefabRef>(victim)))
                     return $"Unsafe demolition target #{dto.OriginalNetId}";
-                if (!CanResolve(dto.Prefab) || !CanResolve(dto.SubPrefab) ||
+                if (!CanResolve(dto.Prefab) || !CanResolve(dto.SubPrefab) || !CanResolve(dto.AttachedPrefab) ||
                     !CanResolve(dto.OwnerDef?.Prefab) || !CanResolve(dto.BrushDef?.ToolPrefab))
                     return "Unresolved tool prefab";
 
@@ -832,6 +1118,47 @@ namespace CS2M.Systems
             return null;
         }
 
+        // Archetypes belong to this system's World. Never reuse their handles across worlds.
+        // Leave the two uncommon variable-length buffers on the existing AddBuffer path.
+        private readonly Dictionary<(bool road, bool obj, bool owner, bool brush, bool zone, bool upgrade),
+            EntityArchetype> _definitionArchetypes = new();
+
+        private EntityArchetype DefinitionArchetype(SerializedToolDefinition dto)
+        {
+            var parts = (road: dto.NetCourse != null, obj: dto.ObjectDef != null, owner: dto.OwnerDef != null,
+                brush: dto.BrushDef != null, zone: dto.Zoning != null, upgrade: dto.Upgraded != null);
+            if (_definitionArchetypes.TryGetValue(parts, out var archetype)) return archetype;
+
+            var types = new List<ComponentType>(8)
+            {
+                ComponentType.ReadWrite<CreationDefinition>(),
+                ComponentType.ReadWrite<Updated>()
+            };
+            if (parts.road) types.Add(ComponentType.ReadWrite<NetCourse>());
+            if (parts.obj) types.Add(ComponentType.ReadWrite<ObjectDefinition>());
+            if (parts.owner) types.Add(ComponentType.ReadWrite<OwnerDefinition>());
+            if (parts.brush) types.Add(ComponentType.ReadWrite<BrushDefinition>());
+            if (parts.zone) types.Add(ComponentType.ReadWrite<Zoning>());
+            if (parts.upgrade) types.Add(ComponentType.ReadWrite<Upgraded>());
+            // Supplying two or more arguments selects Unity's params overload.
+            // The one-argument ReadOnlySpan overload references Unity's mscorlib
+            // and cannot participate in overload resolution on .NET Framework.
+            var em = EntityManager;
+            archetype = types.Count switch
+            {
+                2 => em.CreateArchetype(types[0], types[1]),
+                3 => em.CreateArchetype(types[0], types[1], types[2]),
+                4 => em.CreateArchetype(types[0], types[1], types[2], types[3]),
+                5 => em.CreateArchetype(types[0], types[1], types[2], types[3], types[4]),
+                6 => em.CreateArchetype(types[0], types[1], types[2], types[3], types[4], types[5]),
+                7 => em.CreateArchetype(types[0], types[1], types[2], types[3], types[4], types[5], types[6]),
+                8 => em.CreateArchetype(types[0], types[1], types[2], types[3], types[4], types[5], types[6], types[7]),
+                _ => throw new InvalidOperationException("Unexpected tool component count")
+            };
+            _definitionArchetypes.Add(parts, archetype);
+            return archetype;
+        }
+
         private void SpawnDefinition(SerializedToolDefinition dto)
         {
             _prefabTable.TryResolvePrefab(dto.Prefab, out Entity prefab);
@@ -839,10 +1166,11 @@ namespace CS2M.Systems
             _registry.TryGetEntity(dto.OriginalNetId, out Entity original);
             _registry.TryGetEntity(dto.OwnerNetId, out Entity owner);
             _registry.TryGetEntity(dto.AttachedNetId, out Entity attached);
+            if (dto.AttachedPrefab != null) _prefabTable.TryResolvePrefab(dto.AttachedPrefab, out attached);
 
-            Entity e = EntityManager.CreateEntity();
+            Entity e = EntityManager.CreateEntity(archetype: DefinitionArchetype(dto));
             _spawnedDefinitions.Add(e);
-            EntityManager.AddComponentData(e, new CreationDefinition
+            EntityManager.SetComponentData(e, new CreationDefinition
             {
                 m_Prefab = prefab,
                 m_SubPrefab = subPrefab,
@@ -852,12 +1180,11 @@ namespace CS2M.Systems
                 m_Flags = (CreationFlags)dto.Flags,
                 m_RandomSeed = dto.RandomSeed
             });
-            EntityManager.AddComponentData(e, default(Updated));
 
             if (dto.NetCourse != null)
             {
                 NetCourseDto nc = dto.NetCourse;
-                EntityManager.AddComponentData(e, new NetCourse
+                EntityManager.SetComponentData(e, new NetCourse
                 {
                     m_StartPosition = DeserializeCoursePos(nc.Start),
                     m_EndPosition = DeserializeCoursePos(nc.End),
@@ -875,7 +1202,7 @@ namespace CS2M.Systems
             if (dto.ObjectDef != null)
             {
                 ObjectDefinitionDto od = dto.ObjectDef;
-                EntityManager.AddComponentData(e, new ObjectDefinition
+                EntityManager.SetComponentData(e, new ObjectDefinition
                 {
                     m_Position = new float3(od.PosX, od.PosY, od.PosZ),
                     m_LocalPosition = new float3(od.LocalPosX, od.LocalPosY, od.LocalPosZ),
@@ -898,7 +1225,7 @@ namespace CS2M.Systems
             {
                 OwnerDefinitionDto ow = dto.OwnerDef;
                 _prefabTable.TryResolvePrefab(ow.Prefab, out Entity owPrefab);
-                EntityManager.AddComponentData(e, new OwnerDefinition
+                EntityManager.SetComponentData(e, new OwnerDefinition
                 {
                     m_Prefab = owPrefab,
                     m_Position = new float3(ow.PosX, ow.PosY, ow.PosZ),
@@ -910,7 +1237,7 @@ namespace CS2M.Systems
             {
                 BrushDefinitionDto bd = dto.BrushDef;
                 _prefabTable.TryResolvePrefab(bd.ToolPrefab, out Entity toolPrefab);
-                EntityManager.AddComponentData(e, new BrushDefinition
+                EntityManager.SetComponentData(e, new BrushDefinition
                 {
                     m_Tool = toolPrefab,
                     m_Line = new Line3.Segment(
@@ -928,7 +1255,7 @@ namespace CS2M.Systems
             if (dto.Zoning != null)
             {
                 ZoningDto z = dto.Zoning;
-                EntityManager.AddComponentData(e, new Zoning
+                EntityManager.SetComponentData(e, new Zoning
                 {
                     m_Position = new Quad3(
                         new float3(z.Ax, z.Ay, z.Az),
@@ -941,7 +1268,7 @@ namespace CS2M.Systems
 
             if (dto.Upgraded != null)
             {
-                EntityManager.AddComponentData(e, new Upgraded
+                EntityManager.SetComponentData(e, new Upgraded
                 {
                     m_Flags = new CompositionFlags(
                         (CompositionFlags.General)dto.Upgraded.General,

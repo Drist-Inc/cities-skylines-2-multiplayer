@@ -24,6 +24,9 @@ namespace CS2M.Networking
         private WorldDownloadCache _cache;
         private System.Threading.Tasks.Task<WorldDownload> _opening;
         private WorldDownload _download;
+        private byte[] _tcpToken;
+        private TcpWorldReceiver _tcp;
+        internal int LocalPort => _networkManager?.LocalPort ?? 0;
         private WorldDownload _partial;
         private string _downloadHost;
         private DateTime _resumeUntil;
@@ -37,6 +40,7 @@ namespace CS2M.Networking
         private long _lastProgressLogMs;
         private bool _resyncing;
         internal readonly ConstructionReceiver Construction = new();
+        internal readonly ConstructionRecovery Recovery = new();
         private readonly System.Diagnostics.Stopwatch _sessionClock = System.Diagnostics.Stopwatch.StartNew();
 
         public LocalPlayer()
@@ -56,12 +60,13 @@ namespace CS2M.Networking
         }
 
         internal long NowMs => _sessionClock.ElapsedMilliseconds;
+        internal int LastPacketAgeMs => _networkManager?.LastPacketAgeMs ?? -1;
         private ConnectionConfig _clientConfig;
         private readonly ReconnectSchedule _retry = new();
 
         public bool GetServerInfo(ConnectionConfig connectionConfig)
         {
-            if (PlayerStatus != PlayerStatus.INACTIVE) return false;
+            if (PlayerStatus != PlayerStatus.INACTIVE || HostRecovery.IsRestoring) return false;
             _retry.Reset();
             return StartClient(connectionConfig);
         }
@@ -123,6 +128,7 @@ namespace CS2M.Networking
                 ModVersion = VersionUtil.GetModVersion(),
                 GameVersion = VersionUtil.GetGameVersion(),
                 Mods = ModSupport.Instance.RequiredModsForSync,
+                LoadedMods = PreconditionsUtil.ReadInventory(),
                 DlcIds = DlcCompat.RequiredDLCsForSync,
             });
 
@@ -162,7 +168,7 @@ namespace CS2M.Networking
             if (err.HasFlag(PreconditionsUtil.Errors.DLCS_MISMATCH))
             {
                 List<int> clientDLCs = DlcCompat.RequiredDLCsForSync;
-                List<int> serverDLCs = command.DlcIds;
+                List<int> serverDLCs = command.DlcIds ?? new List<int>();
 
                 IEnumerable<string> clientNotServer = clientDLCs.Where(mod => !serverDLCs.Contains(mod))
                     .Select(id => DlcCompat.GetDisplayName(new DlcId(id)));
@@ -174,13 +180,16 @@ namespace CS2M.Networking
                 errors.Add(string.Join(", ", clientNotServer));
             }
 
+            if (err.HasFlag(PreconditionsUtil.Errors.MOD_LIST_UNAVAILABLE))
+                errors.Add("CS2M.UI.JoinError.MOD_LIST_UNAVAILABLE");
+
             if (err.HasFlag(PreconditionsUtil.Errors.MODS_MISMATCH))
             {
                 List<string> clientMods = ModSupport.Instance.RequiredModsForSync;
-                List<string> serverMods = command.Mods;
+                List<string> serverMods = command.Mods ?? new List<string>();
 
-                IEnumerable<string> clientNotServer = clientMods.Where(mod => !serverMods.Contains(mod));
-                IEnumerable<string> serverNotClient = serverMods.Where(mod => !clientMods.Contains(mod));
+                var clientNotServer = clientMods.Except(serverMods);
+                var serverNotClient = serverMods.Except(clientMods).Union(command.MissingMods ?? new List<string>());
 
                 errors.Add("precondition:MODS_MISMATCH");
                 errors.Add(string.Join(", ", serverNotClient));
@@ -227,12 +236,16 @@ namespace CS2M.Networking
 
                     // The manifest and construction commands share the ordered gameplay
                     // channel. Preserve edits arriving after the snapshot.
-                    ToolSyncState.Reset();
+                    ToolSyncState.Reset(preserveHistory: _resyncing);
+                    SectorRepair.Reset();
+                    SharedCityStats.Reset();
                     Construction.Reset(cmd.SnapshotRevision);
+                    Recovery.Snapshot(cmd.SnapshotRevision);
                     _transferId = cmd.TransferId;
                     _cache ??= new WorldDownloadCache(System.IO.Path.Combine(
                         UnityEngine.Application.persistentDataPath, "ModsData", "CS2M"));
                     _opening = _cache.OpenAsync(cmd.TotalBytes, cmd.Payload, _partial);
+                    _tcpToken = cmd.TcpToken?.Length == WorldTcp.TokenSize ? cmd.TcpToken : null;
                     _partial = null;
                     _wireBytes = 0;
                     _lastProgressMs = 0;
@@ -241,7 +254,7 @@ namespace CS2M.Networking
                     return;
                 }
                 else if (cmd.Kind == WorldTransferKind.Block && cmd.TransferId == _transferId &&
-                         _download != null && PlayerStatus == PlayerStatus.DOWNLOADING_MAP)
+                         _download != null && _tcp == null && PlayerStatus == PlayerStatus.DOWNLOADING_MAP)
                 {
                     var block = WorldBlockCodec.Decode(cmd.Payload, cmd.Compressed);
                     if (!_download.Add(cmd.BlockIndex, block)) return;
@@ -273,14 +286,57 @@ namespace CS2M.Networking
         // Only the active manifest can publish its bitmap, always on the game thread.
         private void PollDownloadCache()
         {
-            if (_opening == null || !_opening.IsCompleted || PlayerStatus != PlayerStatus.DOWNLOADING_MAP) return;
-            var opening = _opening;
-            _opening = null;
+            if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP) return;
             try
             {
-                _download = opening.GetAwaiter().GetResult();
-                _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes, true);
-                Log.Info($"[WorldTransfer] #{_transferId} reusing {_download.ReceivedBytes}/{_download.TotalBytes} bytes.");
+                if (_tcp != null)
+                {
+                    long elapsed = _downloadClock.ElapsedMilliseconds;
+                    if (!_tcp.Done)
+                    {
+                        if (elapsed - _lastProgressMs >= 100)
+                        {
+                            int have = _tcp.Received;
+                            _lastProgressMs = elapsed;
+                            _uiSystem?.SetLoadProgress(have, _download.TotalBytes - have);
+                            if (elapsed - _lastProgressLogMs >= 10000)
+                            {
+                                _lastProgressLogMs = elapsed;
+                                Log.Info($"[WorldTransfer] #{_transferId} TCP received {have}/{_download.TotalBytes} bytes in {elapsed}ms.");
+                            }
+                        }
+                        return;
+                    }
+                    var completed = _tcp;
+                    _tcp = null;
+                    completed.Stop();
+                    _wireBytes += completed.Transferred;
+                    if (!_download.Complete)
+                        Log.Info($"[WorldTransfer] #{_transferId} TCP stopped after {completed.Transferred} verified bytes. Resuming via UDP. {completed.Error}");
+                    else
+                        Log.Info($"[WorldTransfer] #{_transferId} TCP completed, {completed.Transferred} bytes.");
+                    _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes);
+                }
+                else
+                {
+                    if (_opening == null || !_opening.IsCompleted) return;
+                    var opening = _opening;
+                    _opening = null;
+                    _download = opening.GetAwaiter().GetResult();
+                    _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes, true);
+                    Log.Info($"[WorldTransfer] #{_transferId} reusing {_download.ReceivedBytes}/{_download.TotalBytes} bytes. {_download.CacheSummary}");
+                    var server = _networkManager?.ConnectedServer;
+                    // A manifest cannot redirect the client to a different address or port.
+                    if (_tcpToken != null && !_download.Complete && server != null)
+                    {
+                        _tcp = new TcpWorldReceiver(server, _tcpToken, _download);
+                        _uiSystem?.SetDownloadTransport("TCP");
+                        _tcpToken = null;
+                        return;
+                    }
+                }
+                // This is both a TCP receipt and the request for any missing UDP blocks.
+                if (!_download.Complete) _uiSystem?.SetDownloadTransport("UDP");
                 SendToServer(new WorldTransferCommand
                 {
                     Kind = WorldTransferKind.Have,
@@ -357,6 +413,7 @@ namespace CS2M.Networking
             }
 
             _retry.Reset();
+            World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<SimulationSyncSystem>()?.BeginClientJoin();
             PlayerStatus = PlayerStatus.PLAYING;
             return true;
         }
@@ -364,7 +421,7 @@ namespace CS2M.Networking
         // INACTIVE -> PLAYING (Server)
         public bool Playing(ConnectionConfig connectionConfig)
         {
-            if (PlayerStatus != PlayerStatus.INACTIVE)
+            if (PlayerStatus != PlayerStatus.INACTIVE || HostRecovery.IsRestoring)
             {
                 return false;
             }
@@ -398,9 +455,16 @@ namespace CS2M.Networking
 
         private void ResetConnection()
         {
+            if (PlayerType == PlayerType.SERVER) HostRecovery.Stop();
+            SharedCityStats.Reset();
+            SectorRepair.Reset();
             _resyncing = false;
+            _tcp?.Stop();
+            _tcp = null;
+            _tcpToken = null;
             _opening = null;
             Construction.Reset(0);
+            Recovery.Disconnect();
             TransactionHandler.ClearTransactions();
             IgnoreHelper.Instance.ResetIgnore();
             ToolSyncState.Reset();
@@ -439,8 +503,10 @@ namespace CS2M.Networking
             if (PlayerStatus != PlayerStatus.INACTIVE && _networkManager != null)
             {
                 _networkManager.ProcessEvents();
+                SectorRepair.Poll(this);
                 PollDownloadCache();
-                if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING && ToolSyncState.PendingClientCreated.Count != 0)
+                if (PlayerType == PlayerType.SERVER && PlayerStatus == PlayerStatus.PLAYING) HostRecovery.Poll();
+                if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING && ToolSyncState.Outbox.Count != 0)
                     ToolSyncState.Outbox.Poll(NowMs, SendToServer, OnActionExpired);
                 if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING &&
                     Construction.ShouldRequest(_sessionClock.ElapsedMilliseconds))
@@ -458,7 +524,8 @@ namespace CS2M.Networking
 
         private static void OnActionExpired(uint seq)
         {
-            ToolSyncState.PendingClientCreated.Remove(seq);
+            ToolSyncState.History.Expire(NetworkInterface.Instance.LocalPlayer.PlayerId, seq);
+            ToolSyncState.PendingClientCreated.Expire(seq);
             Log.Warn($"[ToolSync] No construction receipt for #{seq} after 3 retries.");
             if (ToolSyncState.Guard.ShouldWarn())
                 Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, $"Construction #{seq} was not confirmed by the host.");

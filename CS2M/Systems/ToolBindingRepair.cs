@@ -16,6 +16,7 @@ namespace CS2M.Systems
             public List<(Entity entity, string key)> Local;
             public List<EntityNetIdBinding> Host;
             public long Created;
+            public long Revision;
             public int Attempt;
         }
 
@@ -41,11 +42,30 @@ namespace CS2M.Systems
             return matched;
         }
 
-        private void BindEntitiesToServerIds(List<(Entity entity, string key)> local, List<EntityNetIdBinding> host)
+        private bool BindEntitiesToServerIds(List<(Entity entity, string key)> local, List<EntityNetIdBinding> host,
+            long revision, List<RoadDecoration> decorations = null)
         {
             int matched = TryBind(local, host);
             int expected = host?.Count ?? 0;
-            if (matched == expected && matched == local.Count) return;
+            int aligned = _registry.AlignDecorations(decorations);
+            if (aligned > 0)
+            {
+                Log.Debug($"[ToolSync] Aligned {aligned}/{decorations.Count} road objects at revision {revision}.");
+                // A cabinet can acquire its host ID during owner-group alignment.
+                // Verify the live batch now, before scheduling a repair with stale keys.
+                if (matched < expected && expected == local.Count && expected <= 4096 &&
+                    local.TrueForAll(item => IsLive(item.entity)))
+                {
+                    for (int i = 0; i < local.Count; i++)
+                    {
+                        var entity = local[i].entity;
+                        local[i] = (entity, _registry.GetCanonicalKey(entity));
+                    }
+                    ToolBindingMatcher.RefineDuplicates(local, _registry.Describe);
+                    matched = TryBind(local, host);
+                }
+            }
+            if (matched == expected && matched == local.Count) return true;
             Log.Warn($"[ToolSync] Incomplete bindings: matched={matched}, local={local.Count}, host={expected}.");
             if (expected > matched)
             {
@@ -55,9 +75,10 @@ namespace CS2M.Systems
             }
             if (expected == 0 && ToolSyncState.Guard.ShouldWarn())
                 Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, "The host did not confirm the new objects.");
-            if (matched == expected || matched == local.Count || local.Count > 4096 || expected > 4096) return;
+            if (matched == expected || matched == local.Count || local.Count > 4096 || expected > 4096) return false;
             if (_repairs.Count == 32) _repairs.RemoveAt(0);
-            _repairs.Add(new Repair { Local = local, Host = host, Created = NetworkInterface.Instance.LocalPlayer.NowMs });
+            _repairs.Add(new Repair { Local = local, Host = host, Revision = revision, Created = NetworkInterface.Instance.LocalPlayer.NowMs });
+            return false;
         }
 
         // ECS may still be settling positions at ModificationEnd. Only revisit the
@@ -78,6 +99,11 @@ namespace CS2M.Systems
             }
             int matched = TryBind(repair.Local, repair.Host);
             if (matched != repair.Host.Count) return false;
+            if (matched == repair.Local.Count)
+            {
+                NetworkInterface.Instance.LocalPlayer.Construction.ConfirmBindings(repair.Revision);
+                ToolSyncState.History.Recovered(repair.Revision, through: false);
+            }
             Log.Info($"[ToolSync] Recovered {matched} bindings without reapplying construction.");
             return true;
         }

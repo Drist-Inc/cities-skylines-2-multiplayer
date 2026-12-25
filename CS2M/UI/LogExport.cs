@@ -47,7 +47,14 @@ namespace CS2M.UI
         protected override void OnUpdate()
         {
             base.OnUpdate();
+            if (_nameEdited.IsRunning && _nameEdited.ElapsedMilliseconds >= 750)
+            {
+                _nameEdited.Reset();
+                if (!string.IsNullOrWhiteSpace(_username.value)) _playerNames.Save(_username.value);
+            }
             ChatPanel.TickResyncWait();
+            TickCoopPanel();
+            TickUpdates();
             if (_export == null || !_export.IsCompleted) return;
             var completed = _export;
             _export = null;

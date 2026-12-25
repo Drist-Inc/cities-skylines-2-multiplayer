@@ -8,5 +8,6 @@ namespace CS2M.Commands.Data.Internal
         ///     A bitfield of errors from preconditions checking (can be multiple)
         /// </summary>
         public PreconditionsUtil.Errors Errors { get; set; }
+        public System.Collections.Generic.List<string> MissingMods { get; set; }
     }
 }

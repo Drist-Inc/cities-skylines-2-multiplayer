@@ -19,6 +19,10 @@ namespace CS2M.Commands.Data.Internal
         public int BlockIndex { get; set; }
         public bool Compressed { get; set; }
 
+        // A manifest may offer a one-use connection on the existing server port.
+        // No endpoint supplied by this command is used for the connection.
+        public byte[] TcpToken { get; set; }
+
         // Manifest: one SHA-256 per block. Have: little-endian bitmap. Block: raw or LZ4 data.
         public byte[] Payload { get; set; }
     }

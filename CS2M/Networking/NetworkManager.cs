@@ -11,6 +11,7 @@ using CS2M.Commands;
 using CS2M.Commands.Data.Internal;
 using CS2M.Commands.Data.Tools;
 using CS2M.Commands.Handler.Internal;
+using CS2M.Systems;
 using CS2M.Util;
 using LiteNetLib;
 
@@ -33,6 +34,10 @@ namespace CS2M.Networking
         private ConnectionConfig _connectionConfig;
         private IPEndPoint _connectEndpoint;
         private NetPeer _serverPeer;
+        internal int LocalPort => _netManager.LocalPort;
+        internal IPEndPoint ConnectedServer => _serverPeer?.ConnectionState == ConnectionState.Connected
+            ? new IPEndPoint(_serverPeer.Address, _serverPeer.Port) : null;
+        internal int LastPacketAgeMs => _serverPeer == null ? -1 : (int)Math.Min(int.MaxValue, _serverPeer.TimeSinceLastPacket);
         private long _connectDeadline;
         private bool _isServer;
         private bool _stopped;
@@ -166,8 +171,13 @@ namespace CS2M.Networking
                         return;
                     }
 
-                    if (command is SpeedPauseCommand && NetworkInterface.Instance.IsTransferringWorld)
-                        return;
+                    if (command is SpeedPauseCommand speed)
+                    {
+                        var sync = Unity.Entities.World.DefaultGameObjectInjectionWorld?
+                            .GetExistingSystemManaged<SimulationSyncSystem>();
+                        if (!SimulationPacing.AllowClientSpeed(NetworkInterface.Instance.IsTransferringWorld,
+                            sync?.JoinPaused == true, speed.IsJoinBarrier)) return;
+                    }
 
                     // Always enforce authoritative sender id on server
                     command.SenderId = senderPlayer.PlayerId;

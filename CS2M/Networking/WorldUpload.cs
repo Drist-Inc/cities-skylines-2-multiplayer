@@ -2,9 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
-using CS2M.API.Commands;
 using CS2M.Commands.Data.Internal;
 using LiteNetLib;
 
@@ -16,7 +16,12 @@ namespace CS2M.Networking
         private readonly TaskCompletionSource<byte[]> _have =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly CancellationTokenSource _stop = new();
-        private int _bitmapLength;
+        private readonly WorldTransferDeadline _deadline = new();
+        private volatile int _bitmapLength;
+        private volatile WorldTcp _tcp;
+        private volatile int _sentBlocks;
+        private volatile int _usedLanes;
+        private int _closed;
         // Only the main thread records and delivers edits. The map sender runs separately.
         private readonly Queue<byte[]> _edits = new();
         private const int MaxEditBytes = 16 * 1024 * 1024;
@@ -26,8 +31,23 @@ namespace CS2M.Networking
 
         public int Id { get; }
         public bool Ready => _have.Task.Status == TaskStatus.RanToCompletion;
+        internal CancellationToken Stopped => _stop.Token;
 
         public WorldUpload(int id) => Id = id;
+
+        internal string ExpireIfIdle(long elapsedMs, NetPeer peer, bool allBlocksSent)
+        {
+            if (_stop.IsCancellationRequested) return null;
+            int queued = 0;
+            for (int lane = 0; lane < _usedLanes; lane++)
+                queued += peer.GetPacketsCountInReliableQueue(Channel(lane), true);
+            string reason = _deadline.Expired(elapsedMs, _bitmapLength != 0, Ready,
+                _tcp?.Written ?? 0, _sentBlocks, queued, allBlocksSent);
+            if (reason == null || Interlocked.CompareExchange(ref _closed, 1, 0) != 0)
+                return null;
+            Cancel();
+            return reason;
+        }
 
         public void MarkSnapshotWritten(long revision = 0)
         {
@@ -49,21 +69,30 @@ namespace CS2M.Networking
         public bool Finish(int transferId, Action<byte[]> send, out int sent)
         {
             sent = 0;
-            if (transferId != Id || !Ready || !_snapshotWritten || _stop.IsCancellationRequested)
+            if (transferId != Id || !Ready || !_snapshotWritten ||
+                Interlocked.CompareExchange(ref _closed, 1, 0) != 0)
                 return false;
 
-            while (_edits.Count > 0)
+            try
             {
-                send(_edits.Dequeue());
-                sent++;
+                while (_edits.Count > 0)
+                {
+                    send(_edits.Dequeue());
+                    sent++;
+                }
+                return true;
             }
-            Cancel();
-            return true;
+            finally
+            {
+                Cancel();
+            }
         }
 
         public void Cancel()
         {
+            Interlocked.Exchange(ref _closed, 1);
             _stop.Cancel();
+            _tcp?.Dispose();
             _have.TrySetCanceled();
             _edits.Clear();
             _queuedBytes = 0;
@@ -74,10 +103,23 @@ namespace CS2M.Networking
             if (cmd.TransferId != Id || _bitmapLength == 0 || cmd.Kind != WorldTransferKind.Have)
                 return;
 
+            // This bitmap supersedes the earlier TCP request, including partial downloads.
+            _tcp?.Dispose();
             if (cmd.Payload?.Length != _bitmapLength)
                 _have.TrySetException(new InvalidDataException("Invalid world block bitmap."));
             else
                 _have.TrySetResult(cmd.Payload);
+        }
+
+        public bool OfferTcp(WorldTransferCommand manifest, IPAddress peer, int serverPort,
+            IReadOnlyList<byte[]> blocks)
+        {
+            if (manifest == null || manifest.Kind != WorldTransferKind.Manifest || manifest.TransferId != Id ||
+                _tcp != null || _bitmapLength == 0 || _stop.IsCancellationRequested || _have.Task.IsCompleted)
+                return false;
+            _tcp = WorldTcp.TryOffer(peer, serverPort, blocks);
+            manifest.TcpToken = _tcp?.Token;
+            return _tcp != null;
         }
 
         public WorldTransferCommand Prepare(IReadOnlyList<byte[]> blocks, int length)
@@ -94,8 +136,7 @@ namespace CS2M.Networking
             };
         }
 
-        public static byte Channel(int lane) =>
-            lane == 0 ? (byte)DeliveryChannel.WorldTransfer : (byte)(2 + lane);
+        public static byte Channel(int lane) => WorldTransferPacer.Channel(lane);
 
         public async Task<string> SendAsync(NetPeer peer, IReadOnlyList<byte[]> blocks,
             Func<WorldTransferCommand, byte[]> serialize)
@@ -103,9 +144,22 @@ namespace CS2M.Networking
             var token = _stop.Token;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                if (await Task.WhenAny(_have.Task, Task.Delay(60000, timeout.Token)).ConfigureAwait(false) != _have.Task)
+                // Expiry of the optional TCP listener still leaves time to verify
+                // cached blocks and fall back to a normal UDP Have.
+                int remaining = WorldTransferDeadline.DownloadIdleMs;
+                while (await Task.WhenAny(_have.Task, Task.Delay(remaining, timeout.Token)).ConfigureAwait(false) != _have.Task)
                 {
                     token.ThrowIfCancellationRequested();
+                    if (_tcp != null)
+                    {
+                        long idle = _tcp.IdleMilliseconds;
+                        if (idle < WorldTransferDeadline.DownloadIdleMs)
+                        {
+                            remaining = WorldTransferDeadline.DownloadIdleMs - (int)idle;
+                            continue;
+                        }
+                        _tcp.Dispose();
+                    }
                     throw new TimeoutException("Client did not acknowledge the map manifest.");
                 }
                 timeout.Cancel();
@@ -115,12 +169,16 @@ namespace CS2M.Networking
             var timer = Stopwatch.StartNew();
             var pacer = new WorldTransferPacer();
             Func<int, int> queued = lane => peer.GetPacketsCountInReliableQueue(Channel(lane), true);
-            long bytes = 0;
+            long bytes = 0, cached = 0;
             int sent = 0, compressed = 0, maxLanes = 1;
             for (int i = 0; i < blocks.Count; i++)
             {
                 token.ThrowIfCancellationRequested();
-                if ((have[i >> 3] & (1 << (i & 7))) != 0) continue;
+                if ((have[i >> 3] & (1 << (i & 7))) != 0)
+                {
+                    cached += blocks[i].Length;
+                    continue;
+                }
 
                 var cmd = EncodeBlock(Id, i, blocks[i]);
                 byte[] packet = serialize(cmd);
@@ -137,13 +195,15 @@ namespace CS2M.Networking
                 token.ThrowIfCancellationRequested();
                 peer.Send(packet, Channel(lane), DeliveryMethod.ReliableOrdered);
                 maxLanes = Math.Max(maxLanes, pacer.LaneCount);
+                _usedLanes = maxLanes;
                 bytes += packet.Length;
-                sent++;
+                _sentBlocks = ++sent;
                 if (cmd.Compressed) compressed++;
             }
 
-            return $"[WorldTransfer] #{Id} queued {sent}/{blocks.Count} blocks ({bytes} bytes, {compressed} LZ4) " +
-                     $"in {timer.ElapsedMilliseconds}ms, peak lanes={maxLanes}, RTT={peer.RoundTripTime}ms, MTU={peer.Mtu}";
+            return $"[WorldTransfer] #{Id} TCP wrote {_tcp?.Written ?? 0} bytes, UDP queued {sent}/{blocks.Count} blocks " +
+                     $"({bytes} bytes, {compressed} LZ4) in {timer.ElapsedMilliseconds}ms, client already verified {cached} bytes, " +
+                     $"peak lanes={maxLanes}, RTT={peer.RoundTripTime}ms, MTU={peer.Mtu}";
         }
 
         internal static WorldTransferCommand EncodeBlock(int id, int index, byte[] block)

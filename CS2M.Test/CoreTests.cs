@@ -13,6 +13,7 @@ using CS2M.Systems;
 using CS2M.Util;
 using MsgPack::MessagePack;
 using MsgPack::MessagePack.Attributeless;
+using MsgPack::MessagePack.Formatters;
 using MsgPack::MessagePack.Resolvers;
 using NUnit.Framework;
 
@@ -93,6 +94,39 @@ namespace CS2M.Test
             Assert.That(dict["A.Key"], Is.EqualTo("Hello\nWorld"));
             Assert.That(dict["B.Key"], Is.EqualTo("Quote: \"ok\""));
             Assert.That(dict["RU.Key"], Is.EqualTo("Привет"));
+        }
+
+        [Test]
+        public void RequiredCodeModsAreCheckedBeforeSharingTheMap()
+        {
+            var client = new PreconditionsCheckCommand { LoadedMods = new() { "Roads", "Extra", "Roads" }, Mods = new() };
+            var check = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(check, new(), new() { "Trains", "Roads" }, client);
+            Assert.That(check.Errors, Is.EqualTo(PreconditionsUtil.Errors.MODS_MISMATCH));
+            Assert.That(check.MissingMods, Is.EqualTo(new[] { "Trains" }));
+            client.LoadedMods.Add("Trains");
+            check = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(check, new(), new() { "Trains", "Roads" }, client);
+            Assert.That(check.Errors, Is.EqualTo(PreconditionsUtil.Errors.NONE));
+            client.Mods.Add("ExtraProtocol");
+            PreconditionsUtil.CheckMods(check, new(), new(), client);
+            Assert.That(check.Errors, Is.EqualTo(PreconditionsUtil.Errors.MODS_MISMATCH));
+        }
+
+        [Test]
+        public void FailedOrMissingInventoryCannotPassAsAnEmptyList()
+        {
+            var client = new PreconditionsCheckCommand { Mods = new() };
+            var check = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(check, new(), new(), client);
+            Assert.That(check.Errors, Is.EqualTo(PreconditionsUtil.Errors.MOD_LIST_UNAVAILABLE));
+            client.LoadedMods = new();
+            check = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(check, new(), null, client);
+            Assert.That(check.Errors, Is.EqualTo(PreconditionsUtil.Errors.MOD_LIST_UNAVAILABLE));
+            check = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(check, new(), new(), client);
+            Assert.That(check.Errors, Is.EqualTo(PreconditionsUtil.Errors.NONE));
         }
 
         [Test]
@@ -193,6 +227,39 @@ namespace CS2M.Test
             Assert.That(toolDecoded.Definitions[0].Prefab.Name, Is.EqualTo("Two-Lane Road"));
             Assert.That(toolDecoded.Definitions[0].NetCourse.End.EntityNetId, Is.EqualTo(11UL));
             Assert.That(toolDecoded.AssignedBindings[0].NetId, Is.EqualTo(101UL));
+        }
+
+        // The native Colossal.Version serializer requires Unity's NativeList allocator.
+        // Isolate only that unrelated field when exercising the mod lists outside Unity.
+        private sealed class EmptyGameVersion : IMessagePackFormatter<Colossal.Version>
+        {
+            public void Serialize(ref MessagePackWriter writer, Colossal.Version value,
+                MessagePackSerializerOptions options) => writer.WriteNil();
+
+            public Colossal.Version Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+            {
+                reader.ReadNil();
+                return default;
+            }
+        }
+
+        [Test]
+        public void ModListsRoundTripInBothHandshakeMessages()
+        {
+            var resolver = CompositeResolver.Create(new IMessagePackFormatter[] { new EmptyGameVersion() },
+                new IFormatterResolver[] { ColossalResolver.Instance, StandardResolver.Instance });
+            var model = MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure()
+                .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(WorldTransferCommand).Assembly)
+                .Build();
+            CommandBase RoundTrip(CommandBase value) =>
+                MessagePackSerializer.Deserialize<CommandBase>(MessagePackSerializer.Serialize(value, model), model);
+            var offer = new PreconditionsCheckCommand { LoadedMods = new() { "Roads" }, Mods = new() };
+            var response = new PreconditionsErrorCommand
+            {
+                Errors = PreconditionsUtil.Errors.MODS_MISMATCH, MissingMods = new() { "Trains" }
+            };
+            Assert.That(((PreconditionsCheckCommand)RoundTrip(offer)).LoadedMods, Is.EqualTo(offer.LoadedMods));
+            Assert.That(((PreconditionsErrorCommand)RoundTrip(response)).MissingMods, Is.EqualTo(response.MissingMods));
         }
     }
 }

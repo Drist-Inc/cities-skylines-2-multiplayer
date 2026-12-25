@@ -19,9 +19,9 @@ namespace CS2M.Systems
     public partial class SimulationSyncSystem : GameSystemBase
     {
         private const float SpeedEpsilon = 0.01f;
-        private const uint HeartbeatIntervalFrames = 30u;
         private const long ChecksumIntervalMs = 5000;
-        private const int MaxClientLeadFrames = 12;
+        private const long WarmupGraceMs = 3000;
+        internal int ThrottleCount { get; private set; }
 
         private SimulationSystem _simulationSystem;
         private CitySystem _citySystem;
@@ -33,6 +33,9 @@ namespace CS2M.Systems
         private float _speedBeforeJoinBarrier = 1f;
         private bool _joinBarrierActive;
         private bool _throttledByServerFrame;
+        internal bool JoinPaused => _joinBarrierActive;
+        internal bool IsPaused => !_throttledByServerFrame && _simulationSystem?.selectedSpeed == 0f;
+        internal int PausedBy { get; private set; } = -1;
         private uint _lastHeartbeatSentFrame;
         private readonly System.Diagnostics.Stopwatch _checksumClock = System.Diagnostics.Stopwatch.StartNew();
         private uint _lastServerFrame;
@@ -44,6 +47,7 @@ namespace CS2M.Systems
             _citySystem = World.GetOrCreateSystemManaged<CitySystem>();
             _climateSystem = World.GetOrCreateSystemManaged<ClimateSystem>();
             _registry = World.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            InitializeStatsQueries();
         }
 
         protected override void OnUpdate()
@@ -57,12 +61,19 @@ namespace CS2M.Systems
             if (local.PlayerStatus != PlayerStatus.PLAYING || local.PlayerType == PlayerType.NONE)
             {
                 _lastObservedSpeed = _simulationSystem.selectedSpeed;
+                PausedBy = -1;
                 _joinBarrierActive = false;
                 _throttledByServerFrame = false;
+                _lastServerFrame = _lastHeartbeatSentFrame = 0;
+                ThrottleCount = 0;
                 ClearClimateOverrides();
                 return;
             }
 
+            if (_registry != null && _registry.WarmingKinds && ToolSyncState.CanCompareWorld &&
+                ToolSyncState.PendingLocalAction == null)
+                _registry.WarmEntityKinds(UnityEngine.Time.frameCount);
+            SharedCityStats.Poll(local, this);
             if (local.PlayerType == PlayerType.SERVER)
             {
                 UpdateServer();
@@ -71,6 +82,28 @@ namespace CS2M.Systems
             {
                 UpdateClient();
             }
+        }
+
+        // Unity may set speed to 1 after loading, even when the host was paused.
+        // Never echo that initialization as a player's request to resume the city.
+        internal void BeginClientJoin()
+        {
+            _lastServerFrame = 0;
+            _throttledByServerFrame = false;
+            _joinBarrierActive = true;
+            SetSpeedInternally(0f);
+        }
+
+        internal void SendJoinSpeed(RemotePlayer player)
+        {
+            // An active barrier broadcasts the saved speed to every joined player
+            // on release. Handle a transfer that finished between host updates too.
+            if (_joinBarrierActive) return;
+            CommandInternal.Instance.SendToClient(player, new SpeedPauseCommand
+            {
+                SelectedSpeed = _simulationSystem.selectedSpeed,
+                FrameIndex = _simulationSystem.frameIndex
+            });
         }
 
         private void UpdateServer()
@@ -99,7 +132,12 @@ namespace CS2M.Systems
             if (_joinBarrierActive)
             {
                 _joinBarrierActive = false;
+                // The server can warm up during transfer. A newly joined client
+                // needs its own first interval after deserializing a large registry.
+                if (_registry != null && _registry.RegisteredCount >= EntityKindWarmup.Threshold)
+                    _checksumClock.Restart();
                 SetSpeedInternally(_speedBeforeJoinBarrier);
+                _authoritativeSpeed = _speedBeforeJoinBarrier;
                 CommandInternal.Instance.SendToClients(new SpeedPauseCommand
                 {
                     SelectedSpeed = _speedBeforeJoinBarrier,
@@ -116,6 +154,7 @@ namespace CS2M.Systems
                 _authoritativeSpeed = currentSpeed;
                 if (!IgnoreHelper.Instance.IsIgnored())
                 {
+                    PausedBy = currentSpeed == 0f ? Command.LocalPlayerId : -1;
                     CommandInternal.Instance.SendToClients(new SpeedPauseCommand
                     {
                         SelectedSpeed = currentSpeed,
@@ -132,8 +171,7 @@ namespace CS2M.Systems
 
             // Periodic authoritative heartbeat (frameIndex + speed + treasury)
             uint frame = _simulationSystem.frameIndex;
-            if (frame >= _lastHeartbeatSentFrame + HeartbeatIntervalFrames ||
-                (currentSpeed == 0f && frame != _lastHeartbeatSentFrame))
+            if (SimulationPacing.Due(frame, _lastHeartbeatSentFrame, currentSpeed))
             {
                 _lastHeartbeatSentFrame = frame;
                 bool hasMoney = false;
@@ -159,11 +197,14 @@ namespace CS2M.Systems
                 });
             }
 
-            if (_checksumClock.ElapsedMilliseconds >= ChecksumIntervalMs && _registry != null &&
+            long elapsed = _checksumClock.ElapsedMilliseconds;
+            if (elapsed >= ChecksumIntervalMs && _registry != null &&
+                (!_registry.WarmingKinds || elapsed >= ChecksumIntervalMs + WarmupGraceMs) &&
                 NetworkInterface.Instance.PlayerListJoined.Count > 1 && ToolSyncState.CanCompareWorld)
             {
                 _checksumClock.Restart();
                 WorldChecksumReport report = _registry.ComputeWorldChecksum();
+                _registry.Sectors.Finish(NetworkInterface.Instance.Journal.Revision, report.Hash);
                 CommandInternal.Instance.SendToClients(new WorldChecksumCommand
                 {
                     Revision = NetworkInterface.Instance.Journal.Revision,
@@ -194,6 +235,7 @@ namespace CS2M.Systems
                 _lastObservedSpeed = currentSpeed;
                 if (!IgnoreHelper.Instance.IsIgnored())
                 {
+                    PausedBy = currentSpeed == 0f ? Command.LocalPlayerId : -1;
                     CommandInternal.Instance.SendToServer(new SpeedPauseCommand
                     {
                         SelectedSpeed = currentSpeed,
@@ -210,16 +252,17 @@ namespace CS2M.Systems
             // Prevent client from running far ahead of server simulation clock
             if (_lastServerFrame > 0 && _authoritativeSpeed > 0f)
             {
-                long diff = (long)_simulationSystem.frameIndex - (long)_lastServerFrame;
-                if (diff > MaxClientLeadFrames)
+                int diff = unchecked((int)(_simulationSystem.frameIndex - _lastServerFrame));
+                if (diff > SimulationPacing.MaxLead)
                 {
                     if (!_throttledByServerFrame)
                     {
                         _throttledByServerFrame = true;
+                        ThrottleCount++;
                         SetSpeedInternally(0f);
                     }
                 }
-                else if (_throttledByServerFrame && diff <= MaxClientLeadFrames / 2)
+                else if (_throttledByServerFrame && diff <= SimulationPacing.MaxLead / 2)
                 {
                     _throttledByServerFrame = false;
                     SetSpeedInternally(_authoritativeSpeed);
@@ -234,6 +277,9 @@ namespace CS2M.Systems
                 return;
             }
 
+            // Restoring an existing pause after a join isn't a new pause by the host.
+            if (cmd.SelectedSpeed != 0f) PausedBy = -1;
+            else if (!cmd.IsJoinBarrier && !_joinBarrierActive) PausedBy = cmd.SenderId;
             _joinBarrierActive = cmd.IsJoinBarrier;
             _authoritativeSpeed = cmd.SelectedSpeed;
             _throttledByServerFrame = false;
@@ -248,8 +294,10 @@ namespace CS2M.Systems
                 return;
             }
 
+            if (_lastServerFrame != 0 && unchecked((int)(cmd.ServerFrameIndex - _lastServerFrame)) < 0) return;
             _lastServerFrame = cmd.ServerFrameIndex;
             _authoritativeSpeed = cmd.SelectedSpeed;
+            if (cmd.SelectedSpeed != 0f) PausedBy = -1;
 
             if (!_joinBarrierActive && !_throttledByServerFrame &&
                 Math.Abs(_simulationSystem.selectedSpeed - cmd.SelectedSpeed) > SpeedEpsilon)

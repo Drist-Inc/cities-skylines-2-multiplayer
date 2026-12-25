@@ -6,6 +6,8 @@ import {LocalizedNumber, LocalizedPercentage, LocalizedString, Unit, useLocaliza
 import {ExportLogs} from "../util/export-logs";
 import {InputField} from "../util/input-field";
 import {setVal} from "api";
+import {HostRecovery, restoreStatus} from "./host-recovery";
+import {ModUpdates} from "./mod-updates";
 
 export const joinMenuVisible = bindValue<boolean>(mod.id, 'JoinMenuVisible');
 export const modSupport = bindValue<Array<any>>(mod.id, 'modSupport');
@@ -18,6 +20,7 @@ export const playerStatus = bindValue<string>(mod.id, 'PlayerStatus');
 export const downloadDone = bindValue<number>(mod.id, 'DownloadDone');
 export const downloadRemaining = bindValue<number>(mod.id, 'DownloadRemaining');
 export const downloadSpeed = bindValue<number>(mod.id, 'DownloadSpeed');
+export const downloadTransport = bindValue<string>(mod.id, 'DownloadTransport', '');
 export const joinErrorMessage = bindValue<Array<string>>(mod.id, 'JoinErrorMessage');
 
 export function hideJoinGame() {
@@ -42,7 +45,8 @@ export const JoinGameSettings = () => {
     const status = useValue(playerStatus);
     const errMsg = useValue(joinErrorMessage);
 
-    const enabled = status == "INACTIVE";
+    const restoring = useValue(restoreStatus) === "busy";
+    const enabled = status == "INACTIVE" && !restoring;
 
     let messages = <></>;
     if (errMsg.length > 0) {
@@ -68,11 +72,11 @@ export const JoinGameSettings = () => {
                     const clientList = errMsg[++i];
                     if (serverList != '') {
                         const err_id = "CS2M.UI.JoinError." + err + ".server";
-                        message = <>{message}<LocalizedString id={err_id} args={{SERVER: serverList}}/></>;
+                        message = <>{message}<br/><LocalizedString id={err_id} args={{SERVER: serverList}}/></>;
                     }
                     if (clientList != '') {
                         const err_id = "CS2M.UI.JoinError." + err + ".client";
-                        message = <>{message}<LocalizedString id={err_id} args={{CLIENT: clientList}}/></>;
+                        message = <>{message}<br/><LocalizedString id={err_id} args={{CLIENT: clientList}}/></>;
                     }
                     break;
                 }
@@ -114,9 +118,11 @@ export const JoinGameSettings = () => {
                                         setVal("SetUsername", val)
                                     }}></InputField>
                         <ExportLogs/>
+                        {status === "INACTIVE" && <ModUpdates/>}
+                        {status === "INACTIVE" && <HostRecovery/>}
                     </NavigationScope>
                 </div>
-                <div className={GameOptionsCSS.infoColumn}>
+                <div className={GameOptionsCSS.infoColumn} style={{overflowY: "auto", overflowWrap: "anywhere"}}>
                     {messages}
                 </div>
             </div>
@@ -141,14 +147,18 @@ export const JoinGameMenu = () => {
     const dlDone = useValue(downloadDone);
     const dlRemaining = useValue(downloadRemaining);
     const dlSpeed = useValue(downloadSpeed);
+    const transport = useValue(downloadTransport);
 
-    let enabled = status == "INACTIVE";
+    const restoring = useValue(restoreStatus) === "busy";
+    let enabled = status == "INACTIVE" && !restoring;
 
     const actions = {};
 
     let details = [];
     let detailsTitle;
-    if (enabled) {
+    if (restoring) {
+        detailsTitle = <LocalizedString id="CS2M.UI.Recovery.busy"/>;
+    } else if (enabled) {
         detailsTitle = <LocalizedString id={"CS2M.UI.Compatibility"}/>;
         for (let support of modSupports) {
             let support_str = <LocalizedString id={"CS2M.UI.Compatibility[" + support.support + "]"}/>;
@@ -179,12 +189,15 @@ export const JoinGameMenu = () => {
             let doneMib = dlDone / 1024 / 1024;
             let totalMib = dlTotal / 1024 / 1024;
             let speedMib = dlSpeed / 1024 / 1024;
+            const seconds = dlSpeed > 0 ? Math.ceil(dlRemaining / dlSpeed) : 0;
+            const eta = seconds > 0 ? `  ≈ ${Math.floor(seconds / 60)}:${('0' + (seconds % 60)).slice(-2)}` : '';
 
             if (dlTotal == 0) {
                 dlTotal = 100;
             } else {
                 details.push(<>
                     <span style={{whiteSpace: "nowrap", paddingLeft: "2em"}}>
+                        {transport && `${transport}  `}
                         <LocalizedNumber
                             unit={Unit.FloatSingleFraction}
                             signed={false}
@@ -200,7 +213,7 @@ export const JoinGameMenu = () => {
                         unit={Unit.FloatSingleFraction}
                         signed={false}
                         value={speedMib}
-                    />&nbsp;MiB/s)
+                    />&nbsp;MiB/s){eta}
                     </span>
                 </>);
                 details.push(<span style={{flexGrow: "1"}}></span>);

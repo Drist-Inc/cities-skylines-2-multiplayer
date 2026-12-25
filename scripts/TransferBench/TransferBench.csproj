@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net8.0</TargetFramework>
+        <UseAppHost>false</UseAppHost>
+        <LangVersion>12</LangVersion>
+        <ImplicitUsings>enable</ImplicitUsings>
+    </PropertyGroup>
+    <ItemGroup>
+        <PackageReference Include="LiteNetLib" Version="1.3.1" />
+        <Compile Include="../../CS2M/Networking/WorldTransferPacer.cs" Link="WorldTransferPacer.cs" />
+    </ItemGroup>
+</Project>

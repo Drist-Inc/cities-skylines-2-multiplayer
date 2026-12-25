@@ -6,7 +6,7 @@ import {Button, Tooltip, Panel, PanelSection, Scrollable} from "cs2/ui";
 import type {ScrollController} from "cs2/ui";
 import {LocalizedNumber, LocalizedPercentage, LocalizedString, Unit, useLocalization} from "cs2/l10n";
 import {setVal} from "api";
-import {downloadDone, downloadRemaining, downloadSpeed, playerStatus} from "./join-game-menu";
+import {downloadDone, downloadRemaining, downloadSpeed, downloadTransport, playerStatus} from "./join-game-menu";
 import styles from "./chat.module.scss";
 import mod from "../../mod.json";
 
@@ -23,6 +23,16 @@ const isClientBinding = bindValue<boolean>(mod.id, 'IsClient', false);
 const resyncWaitBinding = bindValue<number>(mod.id, 'ResyncWaitSeconds', 0);
 const bytesPerMiB = 1024 * 1024;
 
+const PlayerName = ({name, active}: {name: string, active: boolean}) => {
+    if (!active || name === mod.id) return <span className={styles.username}>{name}</span>;
+    return (
+        <Tooltip direction="left" tooltip={<LocalizedString id="CS2M.UI.Coop.cursor"/>}>
+            <Button className={styles.username} variant="flat"
+                    onSelect={() => trigger(mod.id, "FocusChatPlayer", name)}>{name}</Button>
+        </Tooltip>
+    );
+};
+
 export const ResyncIcon = () => {
     const IconButton = getModule('game-ui/common/input/button/icon-button.tsx', 'IconButton');
     const theme = getModule('game-ui/game/components/right-menu/right-menu-button.module.scss', 'classes');
@@ -34,6 +44,7 @@ export const ResyncIcon = () => {
     const done = useValue(downloadDone);
     const total = done + useValue(downloadRemaining);
     const speed = useValue(downloadSpeed);
+    const transport = useValue(downloadTransport);
     const transfer = status === "DOWNLOADING_MAP" || status === "LOADING_MAP";
     const waiting = status === "PLAYING" && seconds > 0;
     const busy = waiting || transfer;
@@ -60,7 +71,7 @@ export const ResyncIcon = () => {
                 {transfer && (
                     <div className={styles.progressRow}>
                         <span><LocalizedString id={`CS2M.UI.JoinStatus[${status}]`}/></span>
-                        {downloading && <span><LocalizedPercentage value={done} max={total}/></span>}
+                        {downloading && <span>{transport} <LocalizedPercentage value={done} max={total}/></span>}
                     </div>
                 )}
                 {downloading && (
@@ -158,7 +169,7 @@ export const ChatPanel = (e: any) => {
                         <div key={index} className={message.user === currentUsername ? styles.chatBubbleRight : styles.chatBubble}>
                             <div className={styles.content}>
                                 <div className={styles.header}>
-                                    <button className={styles.username}>{message.user}</button>
+                                    <PlayerName name={message.user} active={status === "PLAYING" && message.user !== currentUsername}/>
                                     <div className={styles.timestamp}>{message.timestamp}</div>
                                 </div>
 

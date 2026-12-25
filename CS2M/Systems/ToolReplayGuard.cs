@@ -33,19 +33,30 @@ namespace CS2M.Systems
             _warningShown = false;
         }
 
+        // A pure bulldozer click must actually remove every target. Road upgrades
+        // can legitimately retain the original entity and are checked by binding.
+        public static string VerifyDemolition(ToolActionCommand cmd, System.Func<ulong, bool> exists)
+        {
+            const uint delete = (uint)Game.Tools.CreationFlags.Delete;
+            if (!cmd.AwaitHost || !cmd.Definitions.TrueForAll(d => (d.Flags & delete) != 0)) return null;
+            foreach (var d in cmd.Definitions)
+                if (exists(d.OriginalNetId)) return $"Demolition target #{d.OriginalNetId} still exists after apply";
+            return null;
+        }
+
         // Validate the entire batch before any definition reaches the game.
-        public string GetRejection(ToolActionCommand cmd)
+        public string GetRejection(ToolActionCommand cmd, bool validateDependencies = false)
         {
             if (cmd?.Definitions == null || cmd.Definitions.Count == 0)
             {
                 return "Missing tool definitions";
             }
 
-            // After repeated divergence, require an identity for every dependency. The
-            // replay system checks those identities against live entities before applying.
+            // Host-authorized edits and deletions always require an identity for each
+            // world dependency. Replay checks those identities against live entities.
             const uint delete = (uint)Game.Tools.CreationFlags.Delete;
             bool deleting = cmd.Definitions.Exists(d => d != null && (d.Flags & delete) != 0);
-            bool requireReferences = ConsecutiveMismatches >= 2 || deleting;
+            bool requireReferences = validateDependencies || cmd.AwaitHost || ConsecutiveMismatches >= 2 || deleting;
             HashSet<ulong> references = null;
             if (requireReferences && cmd.References != null && cmd.References.Count > 0)
             {
@@ -67,6 +78,13 @@ namespace CS2M.Systems
                 if (definition == null)
                 {
                     return "Null tool definition";
+                }
+
+                if (definition.MissingDependency) return "Unregistered tool dependency";
+                if (definition.AttachedPrefab != null)
+                {
+                    if (definition.AttachedNetId != 0) return "Ambiguous tool attachment";
+                    if (!definition.AttachedPrefab.IsValid) return "Invalid attachment prefab";
                 }
 
                 if ((definition.Flags & delete) != 0)

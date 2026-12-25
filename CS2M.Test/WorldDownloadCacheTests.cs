@@ -40,6 +40,76 @@ namespace CS2M.Test
         }
 
         [Test]
+        public async Task ReorderedShorterManifestReusesOldTailAndPersistsNewOffsets()
+        {
+            var cache = new WorldDownloadCache(_directory);
+            byte[][] blocks = { Block(1), Block(2), Block(3), Block(4), Block(5, 6) };
+            WorldDownload first = await Open(cache, blocks);
+            for (int i = 0; i < blocks.Length; i++) first.Add(i, blocks[i]);
+            byte[][] reordered = { blocks[3], blocks[0], blocks[3], blocks[4] };
+            WorldDownload next = await Open(cache, reordered);
+            Assert.That(next.Complete, Is.True);
+            Assert.That(next.DiskHits, Is.EqualTo(4));
+            Assert.That(next.RelocatedHits, Is.EqualTo(4));
+            Assert.That(next.UnmatchedSlots, Is.EqualTo(2));
+            Assert.That(next.GetBlock(2), Is.SameAs(next.GetBlock(0)));
+            using var restored = next.ToStream();
+            Assert.That(restored.GetSlices(), Is.EqualTo(reordered));
+            var restart = await Open(new WorldDownloadCache(_directory), reordered);
+            Assert.That(restart.Complete, Is.True);
+            using var result = restart.ToStream();
+            Assert.That(result.GetSlices(), Is.EqualTo(reordered));
+        }
+
+        [Test]
+        public async Task BadRelocatedPayloadCannotBeAdvertisedButAnotherVerifiedCopyCan()
+        {
+            var cache = new WorldDownloadCache(_directory);
+            byte[][] old = { Block(1), Block(2), Block(2) };
+            WorldDownload first = await Open(cache, old);
+            for (int i = 0; i < old.Length; i++) first.Add(i, old[i]);
+            await cache.FlushAsync();
+            using (var file = File.OpenWrite(CacheFile))
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    file.Position = i * (Size + sizeof(int) + WorldDownload.HashSize) + sizeof(int) + WorldDownload.HashSize;
+                    file.WriteByte(77);
+                }
+            }
+            var next = await Open(cache, old[1], old[0]);
+            Assert.That(next.DamagedSlots, Is.EqualTo(2));
+            Assert.That(next.GetHaveBitmap(), Is.EqualTo(new byte[] { 1 }));
+            Assert.That(next.DiskHits, Is.EqualTo(1));
+            Assert.That(next.RelocatedHits, Is.EqualTo(1));
+            next.Add(1, old[0]);
+            await cache.FlushAsync();
+            Assert.That((await Open(cache, old[1], old[0])).Complete, Is.True);
+        }
+
+        [Test]
+        public async Task InterruptedDownloadUsesBothMovedMemoryAndDiskBlocks()
+        {
+            var cache = new WorldDownloadCache(_directory);
+            byte[][] old = { Block(1), Block(2), Block(3), Block(4, 25) };
+            var previous = new WorldDownload(3 * Size + 25, WorldDownload.BuildManifest(old, 3 * Size + 25));
+            previous.Add(1, old[1]);
+            previous.Add(3, old[3]);
+            WorldDownload disk = await Open(cache, old);
+            disk.Add(0, old[0]);
+            byte[][] fresh = { old[1], old[0], Block(5), old[3] };
+            var next = await cache.OpenAsync(3 * Size + 25, WorldDownload.BuildManifest(fresh, 3 * Size + 25), previous);
+            Assert.That(next.GetHaveBitmap(), Is.EqualTo(new byte[] { 11 }));
+            Assert.That(next.MemoryHits, Is.EqualTo(2));
+            Assert.That(next.DiskHits, Is.EqualTo(1));
+            Assert.That(next.RelocatedHits, Is.EqualTo(2));
+            Assert.That(next.CacheSummary, Does.Contain("missing=1/4"));
+            next.Add(2, fresh[2]);
+            await cache.FlushAsync();
+            Assert.That((await Open(cache, fresh)).Complete, Is.True);
+        }
+
+        [Test]
         public async Task RestartAdvertisesOnlyVerifiedBlocksIncludingOutOfOrderTail()
         {
             var cache = new WorldDownloadCache(_directory);
@@ -128,6 +198,7 @@ namespace CS2M.Test
             File.SetLastWriteTimeUtc(CacheFile, DateTime.UtcNow.AddDays(-2));
             WorldDownload next = await Open(new WorldDownloadCache(_directory), block);
             Assert.That(next.ReceivedBytes, Is.Zero);
+            Assert.That(next.CacheStatus, Is.EqualTo("expired"));
             Assert.That(new FileInfo(CacheFile).Length, Is.Zero);
         }
 
@@ -155,6 +226,7 @@ namespace CS2M.Test
             Assert.Throws<InvalidDataException>(() => { _ = cache.OpenAsync(1, new byte[1]); });
             byte[] block = Block(1, 17);
             WorldDownload download = await Open(cache, block);
+            Assert.That(download.CacheStatus, Does.StartWith("unavailable:"));
             Assert.That(download.Add(0, block), Is.True);
             Assert.That(download.Complete, Is.True);
             await cache.FlushAsync();

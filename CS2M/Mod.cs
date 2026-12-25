@@ -88,6 +88,7 @@ namespace CS2M
             updateSystem.UpdateAt<PlayerCursorSystem>(SystemUpdatePhase.Rendering);
             updateSystem.UpdateAt<RoadPreviewSystem>(SystemUpdatePhase.Rendering);
             updateSystem.UpdateAt<BuildingPreviewSystem>(SystemUpdatePhase.Rendering);
+            updateSystem.UpdateAt<ToolPreviewSystem>(SystemUpdatePhase.Rendering);
             updateSystem.UpdateAt<UISystem>(SystemUpdatePhase.UIUpdate);
 
             // Optional opt-in local E2E test pipe (active only when CS2M_TEST_PIPE env var is set)

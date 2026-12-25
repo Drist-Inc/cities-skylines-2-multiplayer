@@ -20,14 +20,16 @@ using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace CS2M.Systems
 {
-    /// <summary>Reads local road previews and draws remote ones without changing the tool pipeline.</summary>
+    /// <summary>Reads road and utility previews without changing the tool pipeline.</summary>
     public partial class RoadPreviewSystem : GameSystemBase
     {
         private static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         private readonly RoadPreviewStream _local = new();
-        private readonly Dictionary<int, (float[] curves, double expiresAt)> _remote = new();
+        private readonly Dictionary<int, (float[] curves, double expiresAt, PreviewFootprint shape, bool utility)> _remote = new();
+        private PlayerCursorSystem _cursors;
         private readonly List<int> _expired = new();
         private ToolSystem _tools;
+        private PrefabSystem _prefabs;
         private OverlayRenderSystem _overlay;
         private EntityQuery _edges;
         private EntityQuery _courses;
@@ -36,9 +38,12 @@ namespace CS2M.Systems
         {
             base.OnCreate();
             _tools = World.GetOrCreateSystemManaged<ToolSystem>();
+            _prefabs = World.GetOrCreateSystemManaged<PrefabSystem>();
+            _cursors = World.GetOrCreateSystemManaged<PlayerCursorSystem>();
             _overlay = World.GetOrCreateSystemManaged<OverlayRenderSystem>();
             _edges = GetEntityQuery(ComponentType.ReadOnly<Temp>(), ComponentType.ReadOnly<Edge>(),
-                ComponentType.ReadOnly<Road>(), ComponentType.ReadOnly<Game.Net.Curve>(), ComponentType.Exclude<Deleted>());
+                ComponentType.ReadOnly<PrefabRef>(), ComponentType.ReadOnly<Game.Net.Curve>(),
+                ComponentType.Exclude<Game.Common.Owner>(), ComponentType.Exclude<Deleted>());
             _courses = GetEntityQuery(ComponentType.ReadOnly<CreationDefinition>(),
                 ComponentType.ReadOnly<NetCourse>(), ComponentType.Exclude<Deleted>());
             NetworkInterface.Instance.PlayerDisconnectedEvent += OnPlayerDisconnected;
@@ -60,7 +65,12 @@ namespace CS2M.Systems
             if (curves.Length == 0)
                 _remote.Remove(cmd.SenderId);
             else
-                _remote[cmd.SenderId] = (curves, Now + RoadPreviewStream.ExpirySeconds);
+            {
+                double now = Now;
+                var shape = _remote.TryGetValue(cmd.SenderId, out var previous) ? previous.shape : new PreviewFootprint();
+                shape.SetRoads(curves, now, utility: cmd.Utility);
+                _remote[cmd.SenderId] = (curves, now + RoadPreviewStream.ExpirySeconds, shape, cmd.Utility);
+            }
         }
 
         protected override void OnUpdate()
@@ -78,17 +88,35 @@ namespace CS2M.Systems
             if (ToolSyncState.RemotePreview == null && ToolSyncState.PendingRemoteAction == null &&
                 !ToolSyncState.RemoteFrame && _local.TrySample(now))
             {
-                var update = _local.GetUpdate(Capture(), now);
-                if (update != null) CommandInternal.Instance.SendToAll(update);
+                int count = Capture(out bool utility);
+                var update = _local.GetUpdate(count, now, utility);
+                if (update != null)
+                {
+                    _cursors.LocalRoad.SetRoads(_local.Coordinates, now, count, utility);
+                    CommandInternal.Instance.SendToAll(update);
+                }
             }
             if (_remote.Count != 0) DrawPreviews(now);
         }
 
-        private int Capture()
+        private int Capture(out bool utility)
         {
-            if (_tools.activeTool is not NetToolSystem tool || tool.prefab is not RoadPrefab ||
-                _tools.applyMode == ApplyMode.Apply)
-                return 0;
+            utility = false;
+            if (_tools.activeTool is not NetToolSystem tool || _tools.applyMode == ApplyMode.Apply) return 0;
+            NetPrefab prefab = tool.prefab;
+            if (prefab is not (RoadPrefab or PipelinePrefab or PowerLinePrefab) ||
+                !_prefabs.TryGetEntity(prefab, out Entity selected)) return 0;
+
+            // Water, sewer and electricity connections also exist on ordinary roads.
+            // Match the root chosen by the tool, including its buried cable variant.
+            utility = EntityManager.HasComponent<PipelineData>(selected) || EntityManager.HasComponent<PowerLineData>(selected);
+            if (!utility && !EntityManager.HasComponent<RoadData>(selected)) return 0;
+            Entity underground = EntityManager.HasComponent<PlaceableNetData>(selected)
+                ? EntityManager.GetComponentData<PlaceableNetData>(selected).m_UndergroundPrefab
+                : Entity.Null;
+
+            bool Matches(Entity candidate) => candidate == selected ||
+                (underground != Entity.Null && candidate == underground);
 
             int count = 0;
             if (!_edges.IsEmptyIgnoreFilter)
@@ -96,8 +124,10 @@ namespace CS2M.Systems
                 using var edges = _edges.ToEntityArray(Allocator.Temp);
                 foreach (Entity e in edges)
                 {
+                    if (!Matches(EntityManager.GetComponentData<PrefabRef>(e).m_Prefab)) continue;
                     Temp temp = EntityManager.GetComponentData<Temp>(e);
-                    if ((temp.m_Flags & (TempFlags.Delete | TempFlags.Hidden | TempFlags.Cancel | TempFlags.Duplicate)) != 0)
+                    if ((temp.m_Flags & (TempFlags.Delete | TempFlags.Hidden | TempFlags.Cancel |
+                        TempFlags.Duplicate | TempFlags.SubDetail)) != 0)
                         continue;
                     // Snapping to an intersection also regenerates neighbouring roads.
                     if (temp.m_Original != Entity.Null &&
@@ -114,8 +144,10 @@ namespace CS2M.Systems
             foreach (Entity e in courses)
             {
                 CreationDefinition def = EntityManager.GetComponentData<CreationDefinition>(e);
-                if ((def.m_Flags & (CreationFlags.Permanent | CreationFlags.Delete | CreationFlags.Hidden)) != 0 ||
-                    def.m_Prefab == Entity.Null || !EntityManager.HasComponent<RoadData>(def.m_Prefab))
+                if (def.m_Owner != Entity.Null || !Matches(def.m_Prefab) ||
+                    (def.m_Flags & (CreationFlags.Permanent | CreationFlags.Delete | CreationFlags.Hidden |
+                        CreationFlags.Duplicate)) != 0 ||
+                    (def.m_Original != Entity.Null && (def.m_Flags & (CreationFlags.Replace | CreationFlags.Upgrade)) == 0))
                     continue;
                 if (AddCurve(EntityManager.GetComponentData<NetCourse>(e).m_Curve, count)) count++;
                 if (count == PlayerRoadPreviewCommand.MaxSegments) break;
@@ -160,15 +192,24 @@ namespace CS2M.Systems
                     continue;
                 }
 
-                Color outline = PlayerCursorSystem.Palette[entry.Key % PlayerCursorSystem.Palette.Length];
+                Color outline = _cursors.PreviewColor(entry.Key, entry.Value.shape, now);
                 Color fill = outline;
-                fill.a = 0.28f;
+                fill.a = entry.Value.utility ? 0.45f : 0.28f;
                 float[] data = entry.Value.curves;
                 for (int i = 0; i < data.Length; i += RoadPreviewStream.Stride)
                 {
                     var curve = new Bezier4x3(ReadPoint(data, i), ReadPoint(data, i + 3),
                         ReadPoint(data, i + 6), ReadPoint(data, i + 9));
                     if (math.distancesq(curve.a.xz, curve.d.xz) < 0.01f) continue;
+                    if (entry.Value.utility)
+                    {
+                        // Project the thin conduit onto the surface without sampling terrain.
+                        // Keep the original depth in the packet and in conflict detection.
+                        const OverlayRenderSystem.StyleFlags projected = OverlayRenderSystem.StyleFlags.Projected;
+                        buffer.DrawCurve(outline, fill, 0.45f, projected, curve, 3f);
+                        buffer.DrawDashedCurve(outline, outline, 0.2f, projected, curve, 1f, 2f, 2f);
+                        continue;
+                    }
                     buffer.DrawCurve(outline, fill, 0.6f, OverlayRenderSystem.StyleFlags.DepthFadeBelow, curve, 8f);
                     buffer.DrawDashedCurve(outline, curve, 0.8f, 4f, 3f);
                 }

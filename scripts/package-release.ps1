@@ -1,7 +1,7 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [string]$Version = "1.2.1",
+    [string]$Version = "1.3.0",
     [string]$ManagedPath = "",
     [string]$OutputDir = "dist",
     [switch]$SkipTests
@@ -44,10 +44,10 @@ Push-Location (Join-Path $RepoRoot "CS2M.UI")
 try {
     $env:CSII_USERDATAPATH = $StageRoot
     if (-not (Test-Path "node_modules")) {
-        & npm ci
+        & npm.cmd ci
         if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE" }
     }
-    & npm run build
+    & npm.cmd run build
     if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
@@ -55,6 +55,8 @@ try {
 
 Write-Host "[4/4] Packaging Windows release archive..."
 $BinDir = Join-Path $RepoRoot "CS2M\bin\$Configuration\net472"
+$Updater = Join-Path $RepoRoot "CS2M.Updater\bin\$Configuration\net472\CS2M.Updater.exe"
+Copy-Item -LiteralPath $Updater -Destination $ModDir
 foreach ($dll in @("CS2M.dll", "CS2M.API.dll", "CS2M.BaseGame.dll")) {
     $src = Join-Path $BinDir $dll
     if (-not (Test-Path $src)) { throw "Missing build output: $src" }

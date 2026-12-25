@@ -6,6 +6,7 @@ using Colossal.UI.Binding;
 using CS2M.API.Networking;
 using CS2M.Mods;
 using CS2M.Networking;
+using CS2M.Settings;
 using Game;
 using Game.UI;
 using Game.UI.InGame;
@@ -19,6 +20,7 @@ namespace CS2M.UI
         private ValueBinding<int> _downloadDone;
         private ValueBinding<int> _downloadRemaining;
         private ValueBinding<int> _downloadSpeed;
+        private ValueBinding<string> _downloadTransport;
 
         private GameMode _gameMode = GameMode.Other;
         private ValueBinding<bool> _hostMenuVisible;
@@ -35,6 +37,8 @@ namespace CS2M.UI
         private ValueBinding<string> _playerStatus;
 
         private ValueBinding<string> _username;
+        private PlayerNameStore _playerNames;
+        private readonly Stopwatch _nameEdited = new();
 
         private readonly Stopwatch _downloadTimer = new();
         private int _lastDownloadDone = 0;
@@ -65,8 +69,11 @@ namespace CS2M.UI
             AddBinding(new TriggerBinding<int>(Mod.Name, "SetJoinPort", port => { _joinPort.Update(port); }));
             AddBinding(new TriggerBinding<int>(Mod.Name, "SetHostPort", port => { _hostPort.Update(port); }));
             AddBinding(new TriggerBinding<string>(Mod.Name, "SetPassword", password => { _password.Update(password); }));
-            AddBinding(new TriggerBinding<string>(Mod.Name, "SetUsername",
-                username => { _username.Update(username); }));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "SetUsername", username =>
+            {
+                _username.Update(username ?? "");
+                _nameEdited.Restart();
+            }));
 
             AddBinding(new TriggerBinding(Mod.Name, "JoinGame", JoinGame));
             AddBinding(new TriggerBinding(Mod.Name, "HostGame", HostGame));
@@ -81,7 +88,8 @@ namespace CS2M.UI
             AddBinding(_joinPort = new ValueBinding<int>(Mod.Name, "JoinPort", 4230));
             AddBinding(_hostPort = new ValueBinding<int>(Mod.Name, "HostPort", 4230));
             AddBinding(_password = new ValueBinding<string>(Mod.Name, "Password", ""));
-            AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", "Player"));
+            _playerNames = new PlayerNameStore(UnityEngine.Application.persistentDataPath);
+            AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", _playerNames.Load()));
 
             var player = NetworkInterface.Instance.LocalPlayer;
             AddBinding(_playerStatus = new ValueBinding<string>(Mod.Name, "PlayerStatus", player.PlayerStatus.ToString()));
@@ -90,13 +98,16 @@ namespace CS2M.UI
             AddBinding(_downloadDone = new ValueBinding<int>(Mod.Name, "DownloadDone", 0));
             AddBinding(_downloadRemaining = new ValueBinding<int>(Mod.Name, "DownloadRemaining", 0));
             AddBinding(_downloadSpeed = new ValueBinding<int>(Mod.Name, "DownloadSpeed", 0));
+            AddBinding(_downloadTransport = new ValueBinding<string>(Mod.Name, "DownloadTransport", ""));
             AddBinding(_joinErrorMessage = new ValueBinding<List<string>>(Mod.Name, "JoinErrorMessage",
                 new List<string>(), new ListWriter<string>()));
             AddBinding(_connectedPlayers = new ValueBinding<List<string>>(Mod.Name, "ConnectedPlayers",
                 new List<string>(), new ListWriter<string>()));
 
             RegisterChatPanelBindings();
+            RegisterCoopBindings();
             RegisterLogExport();
+            RegisterUpdates();
 
             player.PlayerTypeChangedEvent += (_, type) =>
             {
@@ -105,10 +116,18 @@ namespace CS2M.UI
             };
             player.PlayerStatusChangedEvent += (_, status) =>
             {
-                if (status != PlayerStatus.PLAYING) ChatPanel.ResetResyncWait();
+                if (status != PlayerStatus.PLAYING)
+                {
+                    ChatPanel.ResetResyncWait();
+                    SetCoopVisible(false);
+                }
+                else ChatPanel.CurrentUsername.Update(player.Username ?? string.Empty);
                 // A resync enters DOWNLOADING_MAP before the cache has supplied a new byte count.
                 if (status == PlayerStatus.DOWNLOADING_MAP || status == PlayerStatus.INACTIVE)
+                {
                     SetLoadProgress(0, 0);
+                    SetDownloadTransport("");
+                }
                 _playerStatus.Update(status.ToString());
                 RefreshConnectedPlayers();
                 if (status == PlayerStatus.LOADING_MAP)
@@ -128,9 +147,15 @@ namespace CS2M.UI
 
         private void ShowMultiplayerMenu()
         {
+            CheckUpdates(false);
             RefreshModSupport();
             if (_gameMode == GameMode.MainMenu)
             {
+                if (!HostRecovery.IsRestoring)
+                {
+                    _restoreStatus.Update("");
+                    _checkpoints.Update(HostRecovery.List());
+                }
                 _activeMenuScreenBinding.Update(99);
                 _joinMenuVisible.Update(true);
             }
@@ -143,6 +168,8 @@ namespace CS2M.UI
 
         private void HideJoinGameMenu()
         {
+            if (HostRecovery.IsRestoring) return;
+            RememberUsername();
             _activeMenuScreenBinding.Update(0);
             _activeGameScreenBinding.Update(GameScreenUISystem.GameScreen.PauseMenu);
             _joinMenuVisible.Update(false);
@@ -150,6 +177,7 @@ namespace CS2M.UI
 
         private void HideHostGameMenu()
         {
+            RememberUsername();
             _activeMenuScreenBinding.Update(0);
             _activeGameScreenBinding.Update(GameScreenUISystem.GameScreen.PauseMenu);
             _hostMenuVisible.Update(false);
@@ -163,14 +191,23 @@ namespace CS2M.UI
                     .ToList());
         }
 
+        private void RememberUsername()
+        {
+            _nameEdited.Reset();
+            _username.Update(_playerNames.Save(_username.value));
+        }
+
         private void JoinGame()
         {
+            if (HostRecovery.IsRestoring) return;
+            RememberUsername();
             NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
             NetworkInterface.Instance.Connect(new ConnectionConfig(_joinIPAddress.value, _joinPort.value, _password.value));
         }
 
         private void HostGame()
         {
+            RememberUsername();
             NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
             NetworkInterface.Instance.StartServer(new ConnectionConfig(_hostPort.value, _password.value));
         }
@@ -184,6 +221,7 @@ namespace CS2M.UI
         {
             base.OnGameLoadingComplete(purpose, mode);
             _gameMode = mode;
+            if (mode == GameMode.Game) _joinMenuVisible.Update(false);
         }
 
         private void RegisterChatPanelBindings()
@@ -196,6 +234,8 @@ namespace CS2M.UI
             AddBinding(ChatPanel.ResyncWaitSeconds);
             AddBinding(new TriggerBinding(Mod.Name, "RequestResync", ChatPanel.RequestResync));
         }
+
+        public void SetDownloadTransport(string value) => _downloadTransport.Update(value);
 
         public void SetLoadProgress(int downloadDone, int downloadRemaining, bool reset = false)
         {

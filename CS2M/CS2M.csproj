@@ -3,10 +3,10 @@
     <PropertyGroup>
         <OutputType>Library</OutputType>
         <TargetFramework>net472</TargetFramework>
-        <Version>1.2.1</Version>
+        <Version>1.3.0</Version>
         <FileVersion>$(Version).0</FileVersion>
-        <!-- Building previews and binding inventory messages require both peers to upgrade. -->
-        <AssemblyVersion>1.2.1.0</AssemblyVersion>
+        <!-- Versioned edits and sector comparisons require both peers to upgrade. -->
+        <AssemblyVersion>1.3.0.0</AssemblyVersion>
         <Configurations>Debug;Release</Configurations>
 
         <!--The file where mod information which is required for publishing mod on PDX mods are stored-->
@@ -22,6 +22,8 @@
 
     <ItemGroup>
         <Reference Include="System.IO.Compression" Condition="'$(TargetFramework)' == 'net472'" Private="false" />
+        <Reference Include="System.Net.Http" Private="false" />
+        <Reference Include="System.Runtime.Serialization" Private="false" />
         <Reference Include="Colossal.UI.Binding">
             <Private>false</Private>
         </Reference>
@@ -44,6 +46,9 @@
             <Private>false</Private>
         </Reference>
         <Reference Include="UnityEngine.CoreModule">
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="Unity.InputSystem">
             <Private>false</Private>
         </Reference>
         <Reference Include="Unity.Burst">

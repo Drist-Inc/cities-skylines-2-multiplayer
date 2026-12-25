@@ -79,6 +79,47 @@ namespace CS2M.Test
         };
 
         [Test]
+        public void DeferredRoadNeedsReferencesEvenBeforeFirstChecksum()
+        {
+            var guard = new ToolReplayGuard();
+            var road = Road();
+            road.AwaitHost = true;
+            Assert.That(guard.GetRejection(road), Is.Null);
+            road.Definitions[0].NetCourse.Start.EntityNetId = 32;
+            Assert.That(guard.GetRejection(road), Does.Contain("endpoint"));
+            road.References.Add(Reference(32));
+            Assert.That(guard.GetRejection(road), Is.Null);
+            road.Definitions[0].OwnerNetId = 33;
+            Assert.That(guard.GetRejection(road), Does.Contain("identity"));
+            road.References.Add(Reference(33));
+            Assert.That(guard.GetRejection(road), Is.Null);
+            Assert.That(ToolReplayGuard.VerifyDemolition(road, _ => true), Is.Null);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void AttachmentHasExactlyOneSourceAndMissingDependenciesFailClosed(bool deferred)
+        {
+            var guard = new ToolReplayGuard();
+            var definition = new SerializedToolDefinition { ObjectDef = new ObjectDefinitionDto() };
+            var cmd = new ToolActionCommand { AwaitHost = deferred, Definitions = { definition } };
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+            definition.AttachedPrefab = new NetPrefabKey("BuildingPrefab", "School");
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+            definition.MissingDependency = true;
+            Assert.That(guard.GetRejection(cmd), Does.Contain("dependency"));
+            definition.MissingDependency = false;
+            definition.AttachedPrefab.Name = "";
+            Assert.That(guard.GetRejection(cmd), Does.Contain("prefab"));
+            definition.AttachedPrefab = new NetPrefabKey("BuildingPrefab", "School");
+            definition.AttachedNetId = 77;
+            cmd.References.Add(Reference(77));
+            Assert.That(guard.GetRejection(cmd), Does.Contain("Ambiguous"));
+            definition.AttachedPrefab = null;
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+        }
+
+        [Test]
         public void BlocksOnlyUnverifiedDependenciesFromSecondMismatchUntilChecksumsMatch()
         {
             var guard = new ToolReplayGuard();

@@ -25,7 +25,8 @@ namespace CS2M.Systems
     {
         private static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         private readonly BuildingPreviewStream _local = new();
-        private readonly Dictionary<int, (float[] lot, double expiresAt)> _remote = new();
+        private readonly Dictionary<int, (float[] lot, double expiresAt, PreviewFootprint shape)> _remote = new();
+        private PlayerCursorSystem _cursors;
         private readonly List<int> _expired = new();
         private ToolSystem _tools;
         private PrefabSystem _prefabs;
@@ -37,6 +38,7 @@ namespace CS2M.Systems
         {
             base.OnCreate();
             _tools = World.GetOrCreateSystemManaged<ToolSystem>();
+            _cursors = World.GetOrCreateSystemManaged<PlayerCursorSystem>();
             _prefabs = World.GetOrCreateSystemManaged<PrefabSystem>();
             _overlay = World.GetOrCreateSystemManaged<OverlayRenderSystem>();
             _buildings = GetEntityQuery(ComponentType.ReadOnly<Temp>(), ComponentType.ReadOnly<Game.Buildings.Building>(),
@@ -63,7 +65,12 @@ namespace CS2M.Systems
                 cmd.Values[5] < BuildingPreviewStream.CellSize)
                 _remote.Remove(cmd.SenderId);
             else
-                _remote[cmd.SenderId] = (cmd.Values, Now + BuildingPreviewStream.ExpirySeconds);
+            {
+                double now = Now;
+                var shape = _remote.TryGetValue(cmd.SenderId, out var previous) ? previous.shape : new PreviewFootprint();
+                shape.SetBuilding(cmd.Values, now);
+                _remote[cmd.SenderId] = (cmd.Values, now + BuildingPreviewStream.ExpirySeconds, shape);
+            }
         }
 
         protected override void OnUpdate()
@@ -82,7 +89,11 @@ namespace CS2M.Systems
                 ToolSyncState.PendingRemoteAction == null && _local.TrySample(now))
             {
                 var update = Capture(now);
-                if (update != null) CommandInternal.Instance.SendToAll(update);
+                if (update != null)
+                {
+                    _cursors.LocalBuilding.SetBuilding(update.Values, now);
+                    CommandInternal.Instance.SendToAll(update);
+                }
             }
             if (_remote.Count != 0) DrawPreviews(now);
         }
@@ -157,7 +168,7 @@ namespace CS2M.Systems
                 }
 
                 float[] lot = entry.Value.lot;
-                Color outline = PlayerCursorSystem.Palette[entry.Key % PlayerCursorSystem.Palette.Length];
+                Color outline = _cursors.PreviewColor(entry.Key, entry.Value.shape, now);
                 Color fill = outline;
                 fill.a = 0.22f;
                 float3 center = new(lot[0], lot[1] + 0.2f, lot[2]);

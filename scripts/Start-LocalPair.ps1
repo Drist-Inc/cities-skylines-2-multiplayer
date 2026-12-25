@@ -7,7 +7,7 @@ param(
 )
 # Private local Unity test installations. Do not redistribute game content.
 $ErrorActionPreference = 'Stop'
-if (!$ModDir) { $ModDir = Join-Path $PSScriptRoot '..\artifacts\release121\Mods\CS2M' }
+if (!$ModDir) { $ModDir = Join-Path $PSScriptRoot '..\artifacts\release130\Mods\CS2M' }
 $source = (Resolve-Path -LiteralPath $GameDir).Path
 $mod = (Resolve-Path -LiteralPath $ModDir).Path
 $sourceData = Join-Path $source 'Cities2_Data'

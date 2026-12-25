@@ -8,13 +8,9 @@ namespace CS2M.Util
 {
     public static class PreconditionsUtil
     {
-        public static Result CheckPreconditions(PreconditionsDataCommand remote)
+        public static Result CheckPreconditions(PreconditionsCheckCommand remote)
         {
-            Result result = new Result
-            {
-                DlcIds = remote.DlcIds,
-                Mods = remote.Mods
-            };
+            var result = new Result();
 
             // Check to see if the game versions match
             if (!VersionUtil.GetGameVersion().Equals(remote.GameVersion))
@@ -34,34 +30,47 @@ namespace CS2M.Util
 
             // Check both clients have the same DLCs enabled
             List<int> localDlcs = DlcCompat.RequiredDLCsForSync;
-            if (!localDlcs.All(remote.DlcIds.Contains) || localDlcs.Count != remote.DlcIds.Count)
+            if (remote.DlcIds == null || !new HashSet<int>(localDlcs).SetEquals(remote.DlcIds))
             {
                 Log.Debug("[Preconditions Check] DLCs don't match.");
-                Log.Debug($"[Preconditions Check] Remote DLCs: {string.Join(", ", remote.DlcIds)}");
-                Log.Debug($"[Preconditions Check] Local DLCs: {string.Join(", ", localDlcs)}");
                 result.Errors |= Errors.DLCS_MISMATCH;
             }
 
-            // Check both clients have the same Mods enabled
-            List<string> localMods = ModSupport.Instance.RequiredModsForSync;
-            if (!localMods.All(remote.Mods.Contains) || localMods.Count != remote.Mods.Count)
-            {
-                Log.Debug("[Preconditions Check] Mods don't match.");
-                Log.Debug($"[Preconditions Check] Remote mods: {string.Join(", ", remote.Mods)}");
-                Log.Debug($"[Preconditions Check] Local mods: {string.Join(", ", localMods)}");
-                result.Errors |= Errors.MODS_MISMATCH;
-            }
-
+            CheckMods(result, ModSupport.Instance.RequiredModsForSync, ReadInventory(), remote);
             return result;
+        }
+
+        internal static List<string> ReadInventory()
+        {
+            try { return ModInventory.RequiredLoadedMods(); }
+            catch (Exception ex)
+            {
+                Log.Warn("[Preconditions] Could not read the active mod list: " + ex.Message);
+                return null;
+            }
+        }
+
+        internal static void CheckMods(Result result, List<string> integrations, List<string> required,
+            PreconditionsCheckCommand remote)
+        {
+            // Integrations affect the wire schema and must match in both directions.
+            // Other code mods are required only when the host uses them.
+            if (required == null || remote.LoadedMods == null || remote.Mods == null ||
+                remote.LoadedMods.Any(string.IsNullOrWhiteSpace) || remote.Mods.Any(string.IsNullOrWhiteSpace))
+            {
+                result.Errors |= Errors.MOD_LIST_UNAVAILABLE;
+                return;
+            }
+            result.MissingMods = required.Except(remote.LoadedMods, StringComparer.Ordinal).ToList();
+            if (result.MissingMods.Count != 0 ||
+                !new HashSet<string>(integrations, StringComparer.Ordinal).SetEquals(remote.Mods))
+                result.Errors |= Errors.MODS_MISMATCH;
         }
 
         public class Result
         {
             public Errors Errors { get; set; } = Errors.NONE;
-            public List<int> DlcIds { get; set; } = new List<int>();
-            public List<string> Mods { get; set; } = new List<string>();
-
-            //TODO: Create methods to get differences for mods and DLCs
+            public List<string> MissingMods { get; set; } = new();
         }
 
         [Flags]
@@ -74,6 +83,7 @@ namespace CS2M.Util
             PASSWORD_INCORRECT = 8,
             DLCS_MISMATCH = 16,
             MODS_MISMATCH = 32,
+            MOD_LIST_UNAVAILABLE = 64,
         }
     }
 }

@@ -2,7 +2,7 @@
 # Cross-platform build, test, and Windows release archive packager for CS2M.
 set -euo pipefail
 
-VERSION="${1:-1.2.1}"
+VERSION="${1:-1.3.0}"
 CONFIG="${2:-Release}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGE_ROOT="$REPO_ROOT/artifacts/release-stage"
@@ -38,6 +38,7 @@ echo "[3/4] Building CS2M.UI (production bundle)..."
 
 echo "[4/4] Packaging Windows release archive..."
 BIN_DIR="$REPO_ROOT/CS2M/bin/$CONFIG/net472"
+cp -f "$REPO_ROOT/CS2M.Updater/bin/$CONFIG/net472/CS2M.Updater.exe" "$MOD_DIR/"
 cp -f "$BIN_DIR/CS2M.dll" "$BIN_DIR/CS2M.API.dll" "$BIN_DIR/CS2M.BaseGame.dll" "$MOD_DIR/"
 cp -rf "$BIN_DIR/lang" "$MOD_DIR/"
 cp -f "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$MOD_DIR/"

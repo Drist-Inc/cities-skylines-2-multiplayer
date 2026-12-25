@@ -27,6 +27,16 @@ namespace CS2M.Commands.Handler.Internal
         {
             Log.Debug($"Received Preconditions Check [PeerId: {peer.Id}]");
 
+            // Only disclose missing mods to a client that supplied the server password.
+            string serverPassword = NetworkInterface.Instance.LocalPlayer.GetConnectionPassword();
+            if (!string.IsNullOrEmpty(serverPassword) && !serverPassword.Equals(command.Password))
+            {
+                NetworkInterface.Instance.LocalPlayer.SendToClient(peer, new PreconditionsErrorCommand
+                {
+                    Errors = PreconditionsUtil.Errors.PASSWORD_INCORRECT
+                });
+                return;
+            }
             PreconditionsUtil.Result result = PreconditionsUtil.CheckPreconditions(command);
 
             string requestedName = string.IsNullOrWhiteSpace(command.Username) ? $"Player{peer.Id}" : command.Username.Trim();
@@ -37,17 +47,6 @@ namespace CS2M.Commands.Handler.Internal
             {
                 Log.Debug($"[Preconditions Check] Username '{requestedName}' is already connected.");
                 result.Errors |= PreconditionsUtil.Errors.USERNAME_NOT_AVAILABLE;
-            }
-
-            // Check the password if the server has one configured
-            string serverPassword = NetworkInterface.Instance.LocalPlayer.GetConnectionPassword();
-            if (!string.IsNullOrEmpty(serverPassword))
-            {
-                if (!serverPassword.Equals(command.Password))
-                {
-                    Log.Debug("[Preconditions Check] Incorrect password.");
-                    result.Errors |= PreconditionsUtil.Errors.PASSWORD_INCORRECT;
-                }
             }
 
             if (result.Errors == PreconditionsUtil.Errors.NONE)
@@ -77,6 +76,7 @@ namespace CS2M.Commands.Handler.Internal
                 NetworkInterface.Instance.LocalPlayer.SendToClient(peer, new PreconditionsErrorCommand
                 {
                     Errors = result.Errors,
+                    MissingMods = result.MissingMods,
                     ModVersion = VersionUtil.GetModVersion(),
                     GameVersion = VersionUtil.GetGameVersion(),
                     Mods = ModSupport.Instance.RequiredModsForSync,

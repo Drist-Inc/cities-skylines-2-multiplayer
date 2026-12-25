@@ -2,8 +2,6 @@ using System.Collections.Generic;
 using System.Linq;
 using Colossal.UI.Binding;
 using Colossal.PSI.Common;
-using Game.Modding;
-using Game.SceneFlow;
 
 namespace CS2M.Mods
 {
@@ -59,56 +57,19 @@ namespace CS2M.Mods
         private static readonly string[] KnownToWork = { };
         private static readonly string[] UnsupportedMods = { };
 
+        internal static bool IsIgnored(string entry) => IgnoredMods.Contains(entry);
+        internal static bool IsClientSide(string entry) => ClientSideMods.Contains(entry);
+
         public static IEnumerable<ModSupportStatus> GetModSupport()
         {
-            foreach (ModManager.ModInfo info in GameManager.instance.modManager)
+            foreach (var mod in ModInventory.Visible(ModInventory.Entries()))
             {
-                // Skip disabled mods
-                if (!info.isLoaded)
-                    continue;
-
-                foreach (IMod modInstance in info.instances)
-                {
-                    // Skip CSM itself
-                    if (modInstance?.GetType() == typeof(Mod))
-                        continue;
-
-                    string modInstanceName = modInstance?.GetType().ToString();
-
-                    // Skip ignored mods
-                    if (IgnoredMods.Contains(modInstanceName))
-                        continue;
-
-                    bool isClientSide = ClientSideMods.Contains(modInstanceName);
-
-                    // Mods known to work
-                    if (KnownToWork.Contains(modInstanceName))
-                    {
-                        yield return new ModSupportStatus(info.asset.name, ModSupportType.KnownWorking,
-                            isClientSide);
-                        continue;
-                    }
-
-                    // Mods with loaded multiplayer support
-                    if (ModSupport.Instance.ConnectedMods.Select(mod => mod.ModClass)
-                        .Contains(modInstance?.GetType()))
-                    {
-                        yield return new ModSupportStatus(info.asset.name, ModSupportType.Supported,
-                            isClientSide);
-                        continue;
-                    }
-
-                    // Decide between unsupported and unknown
-                    if (UnsupportedMods.Contains(modInstanceName))
-                    {
-                        yield return new ModSupportStatus(info.asset.name, ModSupportType.Unsupported,
-                            isClientSide);
-                        continue;
-                    }
-
-                    yield return new ModSupportStatus(info.asset.name, ModSupportType.Unknown,
-                        isClientSide);
-                }
+                string entry = mod.Entry.FullName;
+                var support = KnownToWork.Contains(entry) ? ModSupportType.KnownWorking :
+                    ModSupport.Instance.ConnectedMods.Any(connection => connection.ModClass == mod.Entry)
+                        ? ModSupportType.Supported :
+                    UnsupportedMods.Contains(entry) ? ModSupportType.Unsupported : ModSupportType.Unknown;
+                yield return new ModSupportStatus(mod.Name, support, mod.ClientSide);
             }
         }
     }

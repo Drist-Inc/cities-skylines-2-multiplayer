@@ -6,6 +6,16 @@ namespace CS2M.Test
 {
     public class RoadPreviewStreamTests
     {
+        [Test]
+        public void ChangingToUtilityRefreshesEvenIfTheCurveDidNotMove()
+        {
+            var stream = new RoadPreviewStream();
+            Assert.That(stream.GetUpdate(1, 0).Utility, Is.False);
+            Assert.That(stream.GetUpdate(1, .05, true).Utility, Is.True);
+            Assert.That(stream.GetUpdate(1, .09, true), Is.Null);
+            Assert.That(stream.GetUpdate(0, .13, true).Utility, Is.False);
+        }
+
         [TestCase(30)]
         [TestCase(60)]
         [TestCase(144)]

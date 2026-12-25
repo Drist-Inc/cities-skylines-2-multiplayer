@@ -81,13 +81,14 @@ namespace CS2M.Networking
 
         public void StartServer(ConnectionConfig connectionConfig)
         {
+            if (HostRecovery.IsRestoring) return;
             ResetPlayerLists();
             LocalPlayer.PlayerId = 0;
             Command.LocalPlayerId = 0;
             World.DefaultGameObjectInjectionWorld?
                 .GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
                 .EnsureAllPersistentEntitiesRegistered();
-            LocalPlayer.Playing(connectionConfig);
+            if (LocalPlayer.Playing(connectionConfig)) HostRecovery.Start();
         }
 
         public void StopServer()
@@ -188,9 +189,12 @@ namespace CS2M.Networking
                         () => upload.MarkSnapshotWritten(Journal.Revision));
                     if (player.Upload != upload) return;
 
+                    HostRecovery.Snapshot(stream, upload.SnapshotRevision);
                     var blocks = stream.GetSlices();
                     var manifest = await Task.Run(() => upload.Prepare(blocks, checked((int)stream.Length)));
                     if (player.Upload != upload) return;
+                    bool offered = upload.OfferTcp(manifest, player.NetPeer.Address, LocalPlayer.LocalPort, blocks);
+                    Log.Info($"[WorldTransfer] #{upload.Id} manifest {manifest.TotalBytes} bytes, TCP offered={offered}.");
                     LocalPlayer.SendToClient(player.NetPeer, manifest);
                     string summary = await Task.Run(() => upload.SendAsync(player.NetPeer, blocks, CommandInternal.Instance.Serialize));
                     Log.Info(summary);
@@ -254,6 +258,8 @@ namespace CS2M.Networking
             if (!player.FinishWorldTransfer(transferId, out int sent)) return;
             player.JoinedThrough = Journal.Revision;
             player.ReplayCooldown.Reset();
+            // This also applies to an existing player completing a full resync.
+            World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<SimulationSyncSystem>()?.SendJoinSpeed(player);
             Log.Info($"[WorldTransfer] #{transferId} sent {sent} construction actions after map load.");
             if (PlayerListJoined.Contains(player)) return;
             PlayerListJoined.Add(player);

@@ -36,13 +36,14 @@ namespace CS2M.Systems
         }
 
         // The caller serializes the packet synchronously before taking another sample.
-        public PlayerRoadPreviewCommand GetUpdate(int count, double now)
+        public PlayerRoadPreviewCommand GetUpdate(int count, double now, bool utility = false)
         {
             if (count < 0 || count > PlayerRoadPreviewCommand.MaxSegments) return null;
             int length = count * Stride;
             if (length == 0 && _sent.Length == 0) return null;
 
-            bool changed = length != _sent.Length;
+            utility = utility && count > 0;
+            bool changed = length != _sent.Length || _packet.Utility != utility;
             for (int i = 0; !changed && i < length; i++)
                 changed = Math.Abs(Coordinates[i] - _sent[i]) >= MinChange;
 
@@ -51,6 +52,7 @@ namespace CS2M.Systems
             {
                 if (_sent.Length != length) _sent = length == 0 ? Array.Empty<float>() : new float[length];
                 Array.Copy(Coordinates, _sent, length);
+                _packet.Utility = utility;
                 _packet.Curves = _sent;
                 if (_packet.Payload == null)
                 {

@@ -27,6 +27,15 @@ namespace CS2M.Networking
         internal byte[] GetBlock(int index) => _blocks[index];
         internal int ExpectedLength(int index) => BlockLength(TotalBytes, index);
         internal Action<int, byte[]> BlockAccepted { private get; set; }
+        internal int MemoryHits { get; private set; }
+        internal int DiskHits { get; private set; }
+        internal int RelocatedHits { get; private set; }
+        internal int UnmatchedSlots { get; set; }
+        internal int DamagedSlots { get; set; }
+        internal string CacheStatus { get; set; } = "disabled";
+        internal string CacheSummary => $"cache={CacheStatus}, RAM={MemoryHits}, disk={DiskHits}, " +
+            $"relocated={RelocatedHits}, missing={Count - MemoryHits - DiskHits}/{Count}, " +
+            $"unmatched slots={UnmatchedSlots}, damaged slots={DamagedSlots}";
 
         public static byte[] BuildManifest(IReadOnlyList<byte[]> blocks, int totalBytes)
         {
@@ -59,22 +68,83 @@ namespace CS2M.Networking
             TotalBytes = totalBytes;
             _manifest = manifest;
             _blocks = new byte[count][];
-            if (previous == null)
+            if (previous != null) new ReuseIndex(this).ReuseMemory(previous);
+        }
+
+        // Exists only while preparing the bitmap. Look up all destinations by length and
+        // the complete SHA-256, including duplicate blocks and offsets beyond the old EOF.
+        internal sealed class ReuseIndex
+        {
+            private readonly WorldDownload _download;
+            private readonly Dictionary<(int, string), List<int>> _targets = new();
+
+            public ReuseIndex(WorldDownload download)
             {
-                return;
+                _download = download;
+                for (int i = 0; i < download.Count; i++)
+                {
+                    var key = Key(download.ExpectedLength(i), download._manifest, i * HashSize);
+                    if (!_targets.TryGetValue(key, out var indices))
+                        _targets.Add(key, indices = new List<int>(1));
+                    indices.Add(i);
+                }
             }
 
-            // Every non-null block passed SHA-256 validation when first received.
-            int sharedCount = Math.Min(count, previous._blocks.Length);
-            for (int i = 0; i < sharedCount; i++)
+            private static (int, string) Key(int length, byte[] hashes, int offset) =>
+                (length, Convert.ToBase64String(hashes, offset, HashSize));
+
+            public void ReuseMemory(WorldDownload previous)
             {
-                byte[] block = previous._blocks[i];
-                if (block != null && block.Length == BlockLength(totalBytes, i) &&
-                    HashMatches(i, previous._manifest, i * HashSize))
+                // Every non-null block passed SHA-256 validation when first received.
+                for (int i = 0; i < previous.Count && _targets.Count > 0; i++)
                 {
-                    _blocks[i] = block;
-                    ReceivedBytes += block.Length;
+                    var block = previous._blocks[i];
+                    if (block == null) continue;
+                    var key = Key(block.Length, previous._manifest, i * HashSize);
+                    if (_targets.TryGetValue(key, out var indices))
+                    {
+                        _download.MemoryHits += Fill(indices, i, block);
+                        _targets.Remove(key);
+                    }
                 }
+            }
+
+            // A disk header is only a filter. Verify the bytes before satisfying even
+            // one destination, and keep looking after any corrupt copy.
+            public bool ReadSlot(int slot, int length, byte[] digest, BinaryReader reader, SHA256 sha)
+            {
+                var key = Key(length, digest, 0);
+                bool inPlace = slot < _download.Count && _download.ExpectedLength(slot) == length &&
+                               _download.HashMatches(slot, digest, 0);
+                if (!_targets.TryGetValue(key, out var indices) && !inPlace)
+                {
+                    _download.UnmatchedSlots++;
+                    return false;
+                }
+
+                byte[] block = reader.ReadBytes(length);
+                int target = inPlace ? slot : indices[0];
+                if (block.Length != length || !_download.HashMatches(target, sha.ComputeHash(block), 0))
+                {
+                    _download.DamagedSlots++;
+                    return false;
+                }
+                if (indices != null)
+                {
+                    _download.DiskHits += Fill(indices, slot, block);
+                    _targets.Remove(key);
+                }
+                return inPlace;
+            }
+
+            private int Fill(List<int> indices, int source, byte[] block)
+            {
+                foreach (int i in indices)
+                {
+                    if (i != source) _download.RelocatedHits++;
+                    _download.Accept(i, block);
+                }
+                return indices.Count;
             }
         }
 
@@ -107,13 +177,6 @@ namespace CS2M.Networking
             }
 
             return Accept(index, block);
-        }
-
-        // The disk cache is optional. Treat damaged slots as missing and fetch them normally.
-        internal bool RestoreBlock(int index, byte[] block, SHA256 sha)
-        {
-            return block.Length == ExpectedLength(index) &&
-                   HashMatches(index, sha.ComputeHash(block), 0) && Accept(index, block);
         }
 
         private bool Accept(int index, byte[] block)

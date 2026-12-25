@@ -23,6 +23,7 @@ namespace CS2M.Networking
         private readonly object _gate = new();
         private Task _tail = Task.CompletedTask;
         private int _generation;
+        private string _lastWriteError;
         private List<(int index, byte[] block)> _pending;
 
         public WorldDownloadCache(string directory) => _directory = directory;
@@ -31,11 +32,11 @@ namespace CS2M.Networking
         // restored data run off the game thread, in sequence with any prior writes.
         public Task<WorldDownload> OpenAsync(int totalBytes, byte[] manifest, WorldDownload previous = null)
         {
-            var download = new WorldDownload(totalBytes, manifest, previous);
+            var download = new WorldDownload(totalBytes, manifest);
             lock (_gate)
             {
                 int generation = ++_generation;
-                _tail = _tail.ContinueWith(_ => Restore(download, generation), TaskScheduler.Default);
+                _tail = _tail.ContinueWith(_ => Restore(download, generation, previous), TaskScheduler.Default);
                 return WhenReady(_tail, download);
             }
         }
@@ -52,57 +53,71 @@ namespace CS2M.Networking
             lock (_gate) return _tail;
         }
 
-        private void Restore(WorldDownload download, int generation)
+        private void Restore(WorldDownload download, int generation, WorldDownload previous)
         {
+            var index = new WorldDownload.ReuseIndex(download);
+            if (previous != null) index.ReuseMemory(previous);
             if (string.IsNullOrWhiteSpace(_directory)) return;
             try
             {
                 Directory.CreateDirectory(_directory);
                 string path = Path.Combine(_directory, FileName);
                 var info = new FileInfo(path);
-                TimeSpan age = DateTime.UtcNow - info.LastWriteTimeUtc;
+                TimeSpan age = info.Exists ? DateTime.UtcNow - info.LastWriteTimeUtc : TimeSpan.Zero;
                 using var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                download.CacheStatus = file.Length == 0 ? "empty" : "ready";
                 if (age > Lifetime || age < TimeSpan.FromMinutes(-5) || file.Length > MaxBlocks * SlotSize)
+                {
+                    download.CacheStatus = file.Length > MaxBlocks * SlotSize ? "oversized" : "expired";
                     file.SetLength(0);
+                }
 
                 int count = Math.Min(download.Count, MaxBlocks);
                 long originalLength = file.Length;
-                bool hasRamBlocks = download.ReceivedBytes > 0;
+                var inPlace = new bool[count];
                 using var reader = new BinaryReader(file, System.Text.Encoding.UTF8, true);
                 using var writer = new BinaryWriter(file, System.Text.Encoding.UTF8, true);
                 using SHA256 sha = SHA256.Create();
                 var digest = new byte[WorldDownload.HashSize];
-                int lastValidEnd = 0;
-                for (int i = 0; i < count; i++)
+
+                // Scan the entire old file first. Rewriting during the scan can destroy
+                // the source of a later swap or an entry beyond the new, shorter save.
+                for (int i = 0; i * SlotSize < originalLength; i++)
                 {
                     int offset = i * SlotSize;
-                    int length = download.ExpectedLength(i);
-                    int end = offset + sizeof(int) + digest.Length + length;
-                    if (end > originalLength && !hasRamBlocks) break;
-                    int storedLength = 0;
-                    bool candidate = false;
-                    if (end <= originalLength)
+                    if (originalLength - offset < sizeof(int))
                     {
-                        if (file.Position != offset) file.Position = offset;
-                        storedLength = reader.ReadInt32();
-                        candidate = storedLength == length && reader.Read(digest, 0, digest.Length) == digest.Length &&
-                                    download.HashMatches(i, digest, 0);
+                        download.DamagedSlots++;
+                        break;
                     }
-
-                    byte[] verified = download.GetBlock(i);
-                    if (verified != null)
+                    if (file.Position != offset) file.Position = offset;
+                    int length = reader.ReadInt32();
+                    if (length == 0) continue;
+                    if (length < 0 || length > WorldDownload.BlockSize ||
+                        originalLength - file.Position < digest.Length + length ||
+                        reader.Read(digest, 0, digest.Length) != digest.Length)
                     {
-                        // RAM can hold newer blocks than the last successful disk batch.
-                        if (!candidate) WriteSlot(file, writer, download.Manifest, i, verified);
-                        lastValidEnd = end;
+                        download.DamagedSlots++;
                         continue;
                     }
+                    if (index.ReadSlot(i, length, digest, reader, sha)) inPlace[i] = true;
+                }
 
-                    // The stored digest is just a fast filter. Always check actual bytes
-                    // against the fresh server manifest before advertising a block.
-                    if (candidate && download.RestoreBlock(i, reader.ReadBytes(length), sha))
-                        lastValidEnd = end;
-                    else if (storedLength != 0)
+                // A fresh save often has no hits. Truncate once instead of issuing
+                // thousands of random writes just to erase the old length fields.
+                int last = count - 1;
+                while (last >= 0 && download.GetBlock(last) == null) last--;
+                int lastValidEnd = last < 0 ? 0 : last * SlotSize + sizeof(int) + digest.Length +
+                    download.GetBlock(last).Length;
+                for (int i = 0; i <= last; i++)
+                {
+                    int offset = i * SlotSize;
+                    var verified = download.GetBlock(i);
+                    if (verified != null)
+                    {
+                        if (!inPlace[i]) WriteSlot(file, writer, download.Manifest, i, verified);
+                    }
+                    else if (offset < originalLength)
                     {
                         // Retire stale records even when later slots are reusable.
                         file.Position = offset;
@@ -117,6 +132,12 @@ namespace CS2M.Networking
             catch (Exception ex) when (IsCacheError(ex))
             {
                 // Unavailable storage must not interrupt a valid network transfer.
+                download.CacheStatus = "unavailable:" + ex.GetType().Name;
+            }
+            if (_lastWriteError != null)
+            {
+                download.CacheStatus += ", previous write failed=" + _lastWriteError;
+                _lastWriteError = null;
             }
         }
 
@@ -157,6 +178,7 @@ namespace CS2M.Networking
             catch (Exception ex) when (IsCacheError(ex))
             {
                 // Stop retrying every batch on a full disk. A new manifest retries the cache.
+                _lastWriteError = ex.GetType().Name;
                 lock (_gate)
                 {
                     if (_generation == generation) _generation++;

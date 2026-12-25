@@ -39,7 +39,7 @@ namespace CS2M.Test
 
             var original = new PlayerRoadPreviewCommand
             {
-                SenderId = int.MaxValue, Sequence = uint.MaxValue, Curves = points
+                SenderId = int.MaxValue, Sequence = uint.MaxValue, Curves = points, Utility = true
             };
             var model = MessagePackSerializerOptions.Standard.Configure()
                 .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(PlayerRoadPreviewCommand).Assembly)
@@ -49,6 +49,7 @@ namespace CS2M.Test
             var decoded = (PlayerRoadPreviewCommand)MessagePackSerializer.Deserialize<CommandBase>(data, model);
             Assert.That(decoded.SenderId, Is.EqualTo(original.SenderId));
             Assert.That(decoded.Sequence, Is.EqualTo(original.Sequence));
+            Assert.That(decoded.Utility, Is.True);
             Assert.That(decoded.Curves, Has.Length.EqualTo(points.Length));
             for (int i = 0; i < points.Length; i++)
                 Assert.That(decoded.Curves[i], Is.EqualTo(points[i]).Within(0.01f));

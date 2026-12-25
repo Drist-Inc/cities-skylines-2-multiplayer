@@ -30,6 +30,51 @@ namespace CS2M.Test
         }
 
         [Test]
+        public void LongBurstYieldsToActiveToolButNeverSplitsAPreview()
+        {
+            var road = new ToolActionCommand();
+            ToolSyncState.Incoming.Enqueue(road);
+            ToolSyncState.OfferInputAfterCommit();
+            Assert.That(ToolSyncState.ReserveRemoteFrame(true, true), Is.False);
+            Assert.That(ToolSyncState.ReserveRemoteFrame(true, true), Is.True);
+            ToolSyncState.OfferInputAfterCommit();
+            ToolSyncState.RemotePreview = road;
+            Assert.That(ToolSyncState.ReserveRemoteFrame(true, true), Is.True);
+            ToolSyncState.RemotePreview = null;
+            ToolSyncState.OfferInputAfterCommit();
+            Assert.That(ToolSyncState.ReserveRemoteFrame(true), Is.True);
+        }
+
+        [Test]
+        public void TwoLostHeartbeatsDoNotForceAStopAtEqualSpeed()
+        {
+            uint previous = 0, delivered = 0;
+            for (uint frame = 1; frame <= 240; frame++)
+            {
+                if (SimulationPacing.Due(frame, previous, 1))
+                {
+                    previous = frame;
+                    if (frame % 12 == 0) delivered = frame;
+                }
+                Assert.That(frame - delivered, Is.LessThanOrEqualTo(SimulationPacing.MaxLead));
+            }
+            Assert.That(SimulationPacing.Due(241, 240, 0), Is.True);
+            Assert.That(SimulationPacing.Due(241, 241, 0), Is.False);
+            Assert.That(SimulationPacing.Due(2, uint.MaxValue - 1, 1), Is.True);
+        }
+
+        [TestCase(true, true, false, false)]
+        [TestCase(true, false, false, false)]
+        [TestCase(false, true, false, false)]
+        [TestCase(false, false, true, false)]
+        [TestCase(false, false, false, true)]
+        public void ClientCannotOverruleJoinPauseEvenOnTheFinalFrame(bool transferring, bool paused,
+            bool requestBarrier, bool allowed)
+        {
+            Assert.That(SimulationPacing.AllowClientSpeed(transferring, paused, requestBarrier), Is.EqualTo(allowed));
+        }
+
+        [Test]
         public void ChecksumWaitsForFinalCommit()
         {
             var road = new ToolActionCommand();

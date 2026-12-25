@@ -39,6 +39,7 @@
 
     <ItemGroup>
         <Reference Include="System.IO.Compression" Condition="'$(TargetFramework)' == 'net472'" Private="false" />
+        <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' == 'net472'" />
         <Reference Include="Colossal.Core">
         </Reference>
         <Reference Include="Colossal.PSI.Common">
@@ -47,6 +48,7 @@
         </Reference>
         <Reference Include="Unity.Entities">
         </Reference>
+        <Reference Include="Unity.Mathematics" />
         <Reference Include="UnityEngine">
         </Reference>
         <Reference Include="UnityEngine.CoreModule">

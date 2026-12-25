@@ -9,6 +9,7 @@ namespace CS2M.Commands.Data.Tools
         public ulong NetId { get; set; }
         public string CanonicalKey { get; set; }
         public string Detail { get; set; }
+        public RoadWitness Witness { get; set; }
     }
 
     public class CoursePosDto
@@ -176,6 +177,11 @@ namespace CS2M.Commands.Data.Tools
         public UpgradedDto Upgraded { get; set; }
         public List<AreaNodeDto> AreaNodes { get; set; }
         public List<RouteWaypointDto> RouteWaypoints { get; set; }
+
+        // CreationDefinition.m_Attached may point to a prefab instead of a world entity.
+        // An unresolved dependency must never be treated as an optional null reference.
+        public NetPrefabKey AttachedPrefab { get; set; }
+        public bool MissingDependency { get; set; }
     }
 
     /// <summary>
@@ -185,10 +191,15 @@ namespace CS2M.Commands.Data.Tools
     public class ToolActionCommand : CommandBase
     {
         public long Revision { get; set; }
+        // Last host revision fully applied when the user chose the targets.
+        public long BaseRevision { get; set; }
+        // A deferred tool is applied even on the sender only after the host commits.
+        public bool AwaitHost { get; set; }
         public List<EntityNetIdBinding> References { get; set; } = new();
         public uint ActionSeq { get; set; }
         public string ToolName { get; set; }
         public List<SerializedToolDefinition> Definitions { get; set; } = new();
         public List<EntityNetIdBinding> AssignedBindings { get; set; } = new();
+        public List<RoadDecoration> Decorations { get; set; }
     }
 }
