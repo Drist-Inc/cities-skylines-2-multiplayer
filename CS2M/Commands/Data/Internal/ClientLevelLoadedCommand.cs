@@ -7,5 +7,6 @@ namespace CS2M.Commands.Data.Internal
     /// </summary>
     public class ClientLevelLoadedCommand : CommandBase
     {
+        public int TransferId { get; set; }
     }
 }

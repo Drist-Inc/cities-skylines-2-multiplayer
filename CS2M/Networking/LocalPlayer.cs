@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Colossal;
@@ -21,11 +21,17 @@ namespace CS2M.Networking
 {
     public class LocalPlayer : Player
     {
-        private SlicedPacketStream _packetStream;
+        private WorldDownload _download;
+        private WorldDownload _partial;
+        private string _downloadHost;
+        private DateTime _resumeUntil;
+        private int _transferId;
+        private readonly System.Diagnostics.Stopwatch _downloadClock = new();
+        private long _wireBytes;
         private SaveLoadHelper _saveLoadHelper;
         private NetworkManager _networkManager;
         private UISystem _uiSystem;
-        private long _lastProgressUiTicks;
+        private long _lastProgressMs;
 
         public LocalPlayer()
         {
@@ -50,6 +56,11 @@ namespace CS2M.Networking
                 return false;
             }
 
+            string host = connectionConfig.IsTokenBased() ? "token:" + connectionConfig.Token :
+                $"ip:{connectionConfig.HostAddress}:{connectionConfig.Port}";
+            if (_downloadHost != host || DateTime.UtcNow >= _resumeUntil) _partial = null;
+            _downloadHost = host;
+            _transferId = 0;
             _networkManager = new NetworkManager();
 
             _networkManager.NatHolePunchSuccessfulEvent += NatConnect;
@@ -233,68 +244,87 @@ namespace CS2M.Networking
 
         public void SliceReceived(WorldTransferCommand cmd)
         {
-            if (cmd.NewTransfer && PlayerStatus == PlayerStatus.PLAYING)
+            try
             {
-                // Seamless live /resync initiated while already playing
-                PlayerStatus = PlayerStatus.DOWNLOADING_MAP;
-                _uiSystem?.SetLoadProgress(0, 0);
-            }
+                if (cmd.Kind == WorldTransferKind.Manifest)
+                {
+                    if (_download != null || cmd.TransferId <= _transferId) return;
+                    if (PlayerStatus == PlayerStatus.PLAYING)
+                        PlayerStatus = PlayerStatus.DOWNLOADING_MAP; // /resync
+                    if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP) return;
 
-            if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP)
-            {
-                Log.Warn("Received world slice, but not in downloading state");
-                return;
-            }
+                    _transferId = cmd.TransferId;
+                    _download = new WorldDownload(cmd.TotalBytes, cmd.Payload, _partial);
+                    _partial = null;
+                    _wireBytes = 0;
+                    _lastProgressMs = 0;
+                    _downloadClock.Restart();
+                    _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes, true);
+                    Log.Info($"[WorldTransfer] #{_transferId} reusing {_download.ReceivedBytes}/{_download.TotalBytes} bytes.");
+                    SendToServer(new WorldTransferCommand
+                    {
+                        Kind = WorldTransferKind.Have,
+                        TransferId = _transferId,
+                        Payload = _download.GetHaveBitmap()
+                    });
+                }
+                else if (cmd.Kind == WorldTransferKind.Block && cmd.TransferId == _transferId &&
+                         _download != null && PlayerStatus == PlayerStatus.DOWNLOADING_MAP)
+                {
+                    var block = WorldBlockCodec.Decode(cmd.Payload, cmd.Compressed);
+                    if (!_download.Add(cmd.BlockIndex, block)) return;
+                    _wireBytes += cmd.Payload.Length;
+                    long now = _downloadClock.ElapsedMilliseconds;
+                    if (_download.Complete || now - _lastProgressMs >= 100)
+                    {
+                        _lastProgressMs = now;
+                        _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes);
+                    }
+                }
+                else return;
 
-            if (cmd.NewTransfer)
-            {
-                _packetStream = new SlicedPacketStream(cmd.WorldSlice.Length);
-                _lastProgressUiTicks = 0;
+                if (!_download.Complete) return;
+                Log.Info($"[WorldTransfer] #{_transferId} verified {_download.TotalBytes} bytes " +
+                         $"({_wireBytes} bytes transferred) in {_downloadClock.ElapsedMilliseconds}ms.");
+                var stream = _download.ToStream();
+                _download = null;
+                LoadingMap(stream, _transferId);
             }
-            else if (_packetStream == null)
+            catch (System.IO.InvalidDataException ex)
             {
-                Log.Warn("Received world slice without initialized packet stream");
-                _uiSystem?.SetJoinErrors("CS2M.JoinError.DownloadFailed");
+                Log.Error("Invalid multiplayer save transfer.", ex);
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.DownloadFailed");
                 Inactive();
-                return;
-            }
-
-            _packetStream.AppendSlice(cmd.WorldSlice, takeOwnership: true);
-
-            long nowTicks = DateTime.UtcNow.Ticks;
-            if (cmd.RemainingBytes == 0 || cmd.NewTransfer || nowTicks - _lastProgressUiTicks >= TimeSpan.TicksPerMillisecond * 100)
-            {
-                _lastProgressUiTicks = nowTicks;
-                _uiSystem?.SetLoadProgress((int)_packetStream.Length, cmd.RemainingBytes);
-            }
-
-            if (cmd.RemainingBytes == 0)
-            {
-                LoadingMap();
             }
         }
 
-        public void LoadingMap()
+        private void LoadingMap(SlicedPacketStream stream, int transferId)
         {
-            if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP)
-            {
-                return;
-            }
-
             PlayerStatus = PlayerStatus.LOADING_MAP;
+            var connection = _networkManager;
             TaskManager.instance.EnqueueTask("LoadMap", async () =>
             {
-                SaveLoadHelper helper = GetSaveLoadHelper();
-                bool success = helper != null && await helper.LoadGame(_packetStream);
-                _packetStream?.Clear();
-                _packetStream = null;
+                bool success = false;
+                try
+                {
+                    if (connection != _networkManager) return;
+                    SaveLoadHelper helper = GetSaveLoadHelper();
+                    success = helper != null && await helper.LoadGame(stream);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("Error opening multiplayer save game.", ex);
+                }
+                finally
+                {
+                    stream.Clear();
+                }
 
+                if (connection != _networkManager) return;
                 if (success)
                 {
                     if (Playing())
-                    {
-                        SendToServer(new ClientLevelLoadedCommand());
-                    }
+                        SendToServer(new ClientLevelLoadedCommand { TransferId = transferId });
                 }
                 else
                 {
@@ -347,8 +377,13 @@ namespace CS2M.Networking
             IgnoreHelper.Instance.ResetIgnore();
             ToolSyncState.Reset();
 
-            _packetStream?.Clear();
-            _packetStream = null;
+            // Retain a single interrupted download in memory, scoped to this server.
+            if (_download != null)
+            {
+                _partial = _download;
+                _resumeUntil = DateTime.UtcNow.AddMinutes(5);
+                _download = null;
+            }
 
             _networkManager?.Stop();
             _networkManager = null;
@@ -362,6 +397,7 @@ namespace CS2M.Networking
 
         public void OnUpdate()
         {
+            if (_partial != null && DateTime.UtcNow >= _resumeUntil) _partial = null;
             if (_uiSystem == null && World.DefaultGameObjectInjectionWorld != null)
             {
                 _uiSystem = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<UISystem>();

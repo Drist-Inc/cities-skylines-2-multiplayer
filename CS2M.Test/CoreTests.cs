@@ -100,8 +100,8 @@ namespace CS2M.Test
         {
             IFormatterResolver resolver = CompositeResolver.Create(
                 ColossalResolver.Instance,
-                MessagePack.Unity.Extension.UnityBlitResolver.Instance,
-                MessagePack.Unity.UnityResolver.Instance,
+                MsgPack::MessagePack.Unity.Extension.UnityBlitResolver.Instance,
+                MsgPack::MessagePack.Unity.UnityResolver.Instance,
                 StandardResolver.Instance
             );
             var options = MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure();

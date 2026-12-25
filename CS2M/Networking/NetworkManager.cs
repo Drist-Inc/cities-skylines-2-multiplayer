@@ -19,7 +19,8 @@ namespace CS2M.Networking
     public class NetworkManager
     {
         private const string ConnectionKey = "CSM";
-        private const int ChannelCount = 3;
+        // Gameplay (0), first map lane (1), transient updates (2), additional map lanes (3..5).
+        private const int ChannelCount = 2 + WorldTransferPacer.MaxLanes;
         private const int DefaultDisconnectTimeoutMs = 60000;
         private const int FastUpdateTimeMs = 1;
 
@@ -44,6 +45,9 @@ namespace CS2M.Networking
                 NatPunchEnabled = true,
                 UnconnectedMessagesEnabled = true,
                 MtuDiscovery = true,
+                AutoRecycle = true,
+                EnableStatistics = true,
+                PingInterval = 400,
                 ChannelsCount = ChannelCount,
                 DisconnectTimeout = DefaultDisconnectTimeoutMs,
                 UpdateTime = FastUpdateTimeMs,
@@ -270,7 +274,7 @@ namespace CS2M.Networking
                     return;
                 }
 
-                if (command is WorldTransferCommand { NewTransfer: false })
+                if (command is WorldTransferCommand { Kind: WorldTransferKind.Block })
                 {
                     Log.Trace($"NetworkManager: OnNetworkReceiveEvent [PeerId: {peer.Id}] {command.GetType().Name}");
                 }
@@ -521,14 +525,7 @@ namespace CS2M.Networking
             byte[] data = CommandInternal.Instance.Serialize(message);
             peer.Send(data, (byte)channel, GetDeliveryMethod(channel));
 
-            if (message is WorldTransferCommand { NewTransfer: false })
-            {
-                Log.Trace($"Sending {message.GetType().Name} to client at {peer.Address}:{peer.Port}");
-            }
-            else
-            {
-                Log.Debug($"Sending {message.GetType().Name} to client at {peer.Address}:{peer.Port}");
-            }
+            Log.Debug($"Sending {message.GetType().Name} to client at {peer.Address}:{peer.Port}");
         }
 
         public void SendToServer(CommandBase message)

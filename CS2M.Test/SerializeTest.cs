@@ -205,8 +205,8 @@ namespace CS2M.Test
             IFormatterResolver resolver = CompositeResolver.Create(
                 // enable extension packages first
                 ColossalResolver.Instance,
-                MessagePack.Unity.Extension.UnityBlitResolver.Instance,
-                MessagePack.Unity.UnityResolver.Instance,
+                MsgPack::MessagePack.Unity.Extension.UnityBlitResolver.Instance,
+                MsgPack::MessagePack.Unity.UnityResolver.Instance,
 
                 // finally use standard resolver
                 StandardResolver.Instance
@@ -222,34 +222,23 @@ namespace CS2M.Test
             var model = options.BetterGraphOf(typeof(CommandBase), assemblies.ToArray()).Build();
 
 
-            WorldTransferCommand cmd = new WorldTransferCommand
+            var cmd = new WorldTransferCommand
             {
-                SenderId = 42,
-                WorldSlice = Array.Empty<byte>(),
-                RemainingBytes = 37,
-                NewTransfer = false
-            };
-
-            byte[] blob = MessagePackSerializer.Serialize(cmd, model);
-            Console.WriteLine("[{0}]", string.Join(", ", blob));
-            Assert.That(blob, Has.Length.EqualTo(10));
-
-            int arraySize = int.MaxValue / 32;
-            cmd = new WorldTransferCommand
-            {
+                Kind = WorldTransferKind.Block,
                 SenderId = int.MaxValue,
-                WorldSlice = new byte[arraySize],
-                RemainingBytes = int.MaxValue,
-                NewTransfer = true
+                TransferId = int.MaxValue,
+                BlockIndex = 65535,
+                Payload = new byte[32768],
+                Compressed = false
             };
 
-            blob = MessagePackSerializer.Serialize(cmd, model);
-
-            // Test if max packet overhead was estimated correctly
-            // 1 - 5 bytes type id, 2 bytes "NewTransfer", 2 - 6 bytes "RemainingBytes", 2 - 6 bytes "SenderId", 3 - 6 bytes "WorldSlice" overhead
-            // type id is just one byte, so max overhead would in theory be 25, but here is 21
-            int maxPacketOverhead = 21;
-            Assert.That(blob, Has.Length.EqualTo(arraySize + maxPacketOverhead));
+            byte[] blob = MessagePackSerializer.Serialize<CommandBase>(cmd, model);
+            Assert.That(blob.Length - cmd.Payload.Length, Is.InRange(1, 32));
+            var decoded = (WorldTransferCommand)MessagePackSerializer.Deserialize<CommandBase>(blob, model);
+            Assert.That(decoded.TransferId, Is.EqualTo(cmd.TransferId));
+            Assert.That(decoded.Kind, Is.EqualTo(cmd.Kind));
+            Assert.That(decoded.BlockIndex, Is.EqualTo(cmd.BlockIndex));
+            Assert.That(decoded.Payload, Is.EqualTo(cmd.Payload));
         }
 
         [Test]
@@ -259,8 +248,8 @@ namespace CS2M.Test
             IFormatterResolver resolver = CompositeResolver.Create(
                 // enable extension packages first
                 ColossalResolver.Instance,
-                MessagePack.Unity.Extension.UnityBlitResolver.Instance,
-                MessagePack.Unity.UnityResolver.Instance,
+                MsgPack::MessagePack.Unity.Extension.UnityBlitResolver.Instance,
+                MsgPack::MessagePack.Unity.UnityResolver.Instance,
 
                 // finally use standard resolver
                 StandardResolver.Instance

@@ -1,6 +1,5 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using Colossal;
@@ -24,8 +23,7 @@ namespace CS2M.Networking
         public delegate void OnPlayerJoined(Player player);
         public delegate void OnPlayerLeft(Player player);
 
-        private const int WorldTransferChunkSize = 32768;
-        private const int WorldTransferMaxQueuedPackets = 36;
+        private int _nextTransferId;
 
         private static NetworkInterface _instance;
         private int _nextPlayerId = 1;
@@ -56,6 +54,7 @@ namespace CS2M.Networking
 
         public void ResetPlayerLists()
         {
+            foreach (var remote in PlayerListConnected.OfType<RemotePlayer>()) remote.Upload?.Cancel();
             PlayerListConnected.Clear();
             PlayerListJoined.Clear();
             PlayerListConnected.Add(LocalPlayer);
@@ -177,78 +176,40 @@ namespace CS2M.Networking
 
         public void SendWorldToPlayer(RemotePlayer player)
         {
-            if (player == null || player.NetPeer == null)
-            {
-                return;
-            }
+            if (player?.NetPeer == null || player.Upload != null) return;
 
+            var upload = new WorldUpload(++_nextTransferId);
+            player.Upload = upload;
             player.SetStatus(PlayerStatus.DOWNLOADING_MAP);
-            int chunkSize = WorldTransferChunkSize;
-
             TaskManager.instance.EnqueueTask("CS2M_WorldTransfer", async () =>
             {
                 try
                 {
-                    World.DefaultGameObjectInjectionWorld
-                        .GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
+                    var world = World.DefaultGameObjectInjectionWorld;
+                    world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
                         .EnsureAllPersistentEntitiesRegistered();
-                    SaveLoadHelper saveLoadHelper =
-                        World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<SaveLoadHelper>();
-                    SlicedPacketStream stream = await saveLoadHelper.SaveGame(chunkSize);
+                    var helper = world.GetOrCreateSystemManaged<SaveLoadHelper>();
+                    var stream = await helper.SaveGame(WorldDownload.BlockSize);
+                    if (player.Upload != upload) return;
 
-                    int remainingBytes = (int)stream.Length;
-                    bool newTransfer = true;
-                    var watch = Stopwatch.StartNew();
-
-                    Log.Info($"Sending world ({stream.Length} bytes, chunk={chunkSize}, chunks={stream.GetSlices().Count}) to '{player.Username}'...");
-                    await Task.Run(async () =>
-                    {
-                        foreach (byte[] slice in stream.GetSlices())
-                        {
-                            if (player.NetPeer == null || player.NetPeer.ConnectionState != ConnectionState.Connected)
-                            {
-                                Log.Warn($"World transfer to '{player.Username}' aborted: peer disconnected.");
-                                return;
-                            }
-
-                            // Keep reliable queue below LiteNetLib's 64-packet window to avoid retransmits
-                            while (player.NetPeer.ConnectionState == ConnectionState.Connected &&
-                                   player.NetPeer.GetPacketsCountInReliableQueue((byte)DeliveryChannel.WorldTransfer, true)
-                                   >= WorldTransferMaxQueuedPackets)
-                            {
-                                await Task.Delay(1).ConfigureAwait(false);
-                            }
-
-                            if (player.NetPeer.ConnectionState != ConnectionState.Connected)
-                            {
-                                Log.Warn($"World transfer to '{player.Username}' aborted during backpressure.");
-                                return;
-                            }
-
-                            remainingBytes -= slice.Length;
-                            var cmd = new WorldTransferCommand
-                            {
-                                WorldSlice = slice,
-                                RemainingBytes = Math.Max(0, remainingBytes),
-                                NewTransfer = newTransfer,
-                            };
-
-                            LocalPlayer.SendToClient(player.NetPeer, cmd);
-                            newTransfer = false;
-                        }
-                    }).ConfigureAwait(true);
-
-                    if (player.NetPeer == null || player.NetPeer.ConnectionState != ConnectionState.Connected)
-                    {
-                        return;
-                    }
-
-                    player.SetStatus(PlayerStatus.LOADING_MAP);
-                    Log.Info($"[WorldTransfer] Sent {stream.Length} bytes to '{player.Username}' in {watch.ElapsedMilliseconds}ms");
+                    var blocks = stream.GetSlices();
+                    var manifest = await Task.Run(() => upload.Prepare(blocks, checked((int)stream.Length)));
+                    if (player.Upload != upload) return;
+                    LocalPlayer.SendToClient(player.NetPeer, manifest);
+                    string summary = await Task.Run(() => upload.SendAsync(player.NetPeer, blocks, CommandInternal.Instance.Serialize));
+                    Log.Info(summary);
+                    if (player.Upload == upload)
+                        player.SetStatus(PlayerStatus.LOADING_MAP);
+                }
+                catch (OperationCanceledException) when (player.Upload != upload ||
+                                                         player.NetPeer.ConnectionState != ConnectionState.Connected)
+                {
+                    // A disconnect cancels only this peer's transfer.
                 }
                 catch (Exception ex)
                 {
                     Log.Error($"[WorldTransfer] Failed transferring world to '{player.Username}'", ex);
+                    if (player.Upload == upload) player.Disconnect();
                 }
             });
         }
@@ -278,7 +239,7 @@ namespace CS2M.Networking
             LocalPlayer.WaitingToJoin();
         }
 
-        public void HandleClientLevelLoaded(int playerId)
+        public void HandleClientLevelLoaded(int playerId, int transferId)
         {
             if (LocalPlayer.PlayerType != PlayerType.SERVER)
             {
@@ -292,6 +253,9 @@ namespace CS2M.Networking
                 return;
             }
 
+            if (player.Upload?.Id != transferId || !player.Upload.Ready) return;
+            player.Upload.Cancel();
+            player.Upload = null;
             if (!PlayerListJoined.Contains(player))
             {
                 PlayerListJoined.Add(player);

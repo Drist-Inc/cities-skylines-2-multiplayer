@@ -15,7 +15,7 @@ namespace CS2M.Commands.Handler.Internal
 
         protected override void Handle(ClientLevelLoadedCommand command)
         {
-            NetworkInterface.Instance.HandleClientLevelLoaded(command.SenderId);
+            NetworkInterface.Instance.HandleClientLevelLoaded(command.SenderId, command.TransferId);
         }
     }
 }

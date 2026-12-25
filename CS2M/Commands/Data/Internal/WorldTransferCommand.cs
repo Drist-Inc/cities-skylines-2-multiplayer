@@ -2,24 +2,23 @@ using CS2M.API.Commands;
 
 namespace CS2M.Commands.Data.Internal
 {
-    /// <summary>
-    ///     World transfer command contains slices of the save game transferred from server to client
-    /// </summary>
+    public enum WorldTransferKind : byte
+    {
+        Manifest = 1,
+        Have = 2,
+        Block = 3
+    }
+
+    // Control messages travel in order with the handshake. Data blocks may arrive in any order.
     public class WorldTransferCommand : CommandBase
     {
-        /// <summary>
-        ///     The data of the save game slice in this packet.
-        /// </summary>
-        public byte[] WorldSlice { get; set; }
+        public WorldTransferKind Kind { get; set; }
+        public int TransferId { get; set; }
+        public int TotalBytes { get; set; }
+        public int BlockIndex { get; set; }
+        public bool Compressed { get; set; }
 
-        /// <summary>
-        ///     Remaining bytes to be transferred after this packet.
-        /// </summary>
-        public int RemainingBytes { get; set; }
-
-        /// <summary>
-        ///     If this is the first packet of a transfer.
-        /// </summary>
-        public bool NewTransfer { get; set; }
+        // Manifest: one SHA-256 per block. Have: little-endian bitmap. Block: raw or LZ4 data.
+        public byte[] Payload { get; set; }
     }
 }

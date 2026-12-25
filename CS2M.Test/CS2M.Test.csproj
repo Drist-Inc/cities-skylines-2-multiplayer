@@ -17,7 +17,7 @@
         <PackageReference Include="MessagePack.Attributeless" Version="1.0.1">
             <Aliases>MsgPack</Aliases>
         </PackageReference>
-        <PackageReference Include="MessagePack.UnityShims" Version="3.1.12"/>
+        <PackageReference Include="MessagePack.UnityShims" Version="3.1.12" Aliases="MsgPack"/>
         <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0"/>
         <PackageReference Include="NUnit" Version="4.3.2"/>
         <PackageReference Include="NUnit3TestAdapter" Version="5.0.0"/>
@@ -34,7 +34,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\CS2M.API\CS2M.API.csproj"/>
-        <ProjectReference Include="..\CS2M\CS2M.csproj"/>
+        <ProjectReference Include="..\CS2M\CS2M.csproj" Aliases="global,ModAssembly"/>
     </ItemGroup>
 
     <ItemGroup>

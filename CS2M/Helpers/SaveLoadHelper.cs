@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using Colossal.IO.AssetDatabase;
@@ -25,7 +24,7 @@ namespace CS2M.Helpers
     public class SlicedPacketStream : Stream
     {
         private readonly int _sliceLength;
-        private readonly byte[] _sliceBuffer;
+        private byte[] _sliceBuffer;
 
         private readonly List<byte[]> _slices = new();
         private int _sliceReadOffset;
@@ -131,7 +130,8 @@ namespace CS2M.Helpers
 
                 if (_sliceWriteOffset == _sliceBuffer.Length)
                 {
-                    _slices.Add(_sliceBuffer.ToArray());
+                    _slices.Add(_sliceBuffer);
+                    _sliceBuffer = new byte[_sliceLength];
                     _sliceWriteOffset = 0;
                 }
             }
@@ -220,18 +220,20 @@ namespace CS2M.Helpers
             bool autoSaveEnabled = SharedSettings.instance.general.autoSave;
             SharedSettings.instance.general.autoSave = false;
 
-            // Save game to packet stream (avoid forced GC/UnloadUnusedAssets stall before transfer)
-            var stream = new SlicedPacketStream(sliceLength);
-            _saveGameSystem.stream = stream;
-            _saveGameSystem.context = new Context(Purpose.SaveGame, Version.current, Hash128.Empty);
-            await _saveGameSystem.RunOnce();
-            stream.Flush();
-
-            Log.Info($"[SaveGame] Save ({stream.Length} bytes) took {watch.ElapsedMilliseconds}ms");
-
-            // Re-enable autosave if needed
-            SharedSettings.instance.general.autoSave = autoSaveEnabled;
-            return stream;
+            try
+            {
+                var stream = new SlicedPacketStream(sliceLength);
+                _saveGameSystem.stream = stream;
+                _saveGameSystem.context = new Context(Purpose.SaveGame, Version.current, Hash128.Empty);
+                await _saveGameSystem.RunOnce();
+                stream.Flush();
+                Log.Info($"[SaveGame] Save ({stream.Length} bytes) took {watch.ElapsedMilliseconds}ms");
+                return stream;
+            }
+            finally
+            {
+                SharedSettings.instance.general.autoSave = autoSaveEnabled;
+            }
         }
 
         public async Task<bool> LoadGame(SlicedPacketStream data)
@@ -239,10 +241,15 @@ namespace CS2M.Helpers
             var saveGame = new SaveWrapper();
             ReadSystemPatch.Stream = data;
             AssetDataPatch.OverrideAssetData = true;
-            bool result = await GameManager.instance.Load(GameMode.Game, Purpose.LoadGame, saveGame);
-            AssetDataPatch.OverrideAssetData = false;
-            ReadSystemPatch.Stream = null;
-            return result;
+            try
+            {
+                return await GameManager.instance.Load(GameMode.Game, Purpose.LoadGame, saveGame);
+            }
+            finally
+            {
+                AssetDataPatch.OverrideAssetData = false;
+                ReadSystemPatch.Stream = null;
+            }
         }
 
         protected override void OnUpdate()

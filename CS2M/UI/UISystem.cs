@@ -182,12 +182,13 @@ namespace CS2M.UI
             AddBinding(ChatPanel.SetLocalChatMessage);
         }
 
-        public void SetLoadProgress(int downloadDone, int downloadRemaining)
+        public void SetLoadProgress(int downloadDone, int downloadRemaining, bool reset = false)
         {
-            if (downloadDone == 0)
+            if (reset || downloadDone == 0)
             {
                 _downloadTimer.Restart();
-                _lastDownloadDone = 0;
+                _lastDownloadDone = downloadDone;
+                _downloadSpeed.Update(0);
             }
 
             long elapsedMillis = _downloadTimer.ElapsedMilliseconds;
@@ -196,7 +197,7 @@ namespace CS2M.UI
                 int bytesDiff = downloadDone - _lastDownloadDone;
                 _downloadTimer.Restart();
                 _lastDownloadDone = downloadDone;
-                _downloadSpeed.Update((int)((bytesDiff / elapsedMillis) * 1000));
+                _downloadSpeed.Update((int)System.Math.Min(int.MaxValue, (long)bytesDiff * 1000 / elapsedMillis));
             }
 
             _downloadDone.Update(downloadDone);

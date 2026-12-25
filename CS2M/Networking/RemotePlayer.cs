@@ -6,6 +6,7 @@ namespace CS2M.Networking
     public class RemotePlayer : Player
     {
         public NetPeer NetPeer { get; }
+        internal WorldUpload Upload { get; set; }
 
         public RemotePlayer(NetPeer peer, int playerId, string username, PlayerType playerType)
         {
@@ -55,6 +56,8 @@ namespace CS2M.Networking
 
         public void HandleDisconnect()
         {
+            Upload?.Cancel();
+            Upload = null;
             PlayerStatus = PlayerStatus.INACTIVE;
         }
     }
