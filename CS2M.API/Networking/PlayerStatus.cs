@@ -11,20 +11,14 @@
         INACTIVE,
 
         /// <summary>
-        ///     The player queries the global server and attempts to get
-        ///     information about the server it is going to connect to
+        ///     The player is preparing a direct connection.
         /// </summary>
         GET_SERVER_INFO,
 
         /// <summary>
-        /// 	The client is trying to connect through NAT hole punching to the server
-        /// </summary>
-        NAT_CONNECT,
-
-        /// <summary>
         ///     The client is trying to connect directly to the server
         /// </summary>
-        DIRECT_CONNECT,
+        DIRECT_CONNECT = 3, // Preserve the published values of the remaining states.
 
         /// <summary>
         /// 	The client connected on network level, but has not joined the game

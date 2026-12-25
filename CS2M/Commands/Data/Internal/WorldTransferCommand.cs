@@ -14,6 +14,7 @@ namespace CS2M.Commands.Data.Internal
     {
         public WorldTransferKind Kind { get; set; }
         public int TransferId { get; set; }
+        public long SnapshotRevision { get; set; }
         public int TotalBytes { get; set; }
         public int BlockIndex { get; set; }
         public bool Compressed { get; set; }

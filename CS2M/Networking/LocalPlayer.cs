@@ -3,11 +3,11 @@ using System.Collections.Generic;
 using System.Linq;
 using Colossal;
 using Colossal.PSI.Common;
+using CS2M.API;
 using CS2M.API.Commands;
 using CS2M.API.Helpers;
 using CS2M.API.Networking;
 using CS2M.Commands;
-using CS2M.Commands.ApiServer;
 using CS2M.Commands.Data.Internal;
 using CS2M.Helpers;
 using CS2M.Mods;
@@ -21,6 +21,8 @@ namespace CS2M.Networking
 {
     public class LocalPlayer : Player
     {
+        private WorldDownloadCache _cache;
+        private System.Threading.Tasks.Task<WorldDownload> _opening;
         private WorldDownload _download;
         private WorldDownload _partial;
         private string _downloadHost;
@@ -32,6 +34,10 @@ namespace CS2M.Networking
         private NetworkManager _networkManager;
         private UISystem _uiSystem;
         private long _lastProgressMs;
+        private long _lastProgressLogMs;
+        private bool _resyncing;
+        internal readonly ConstructionReceiver Construction = new();
+        private readonly System.Diagnostics.Stopwatch _sessionClock = System.Diagnostics.Stopwatch.StartNew();
 
         public LocalPlayer()
         {
@@ -49,101 +55,66 @@ namespace CS2M.Networking
             return _saveLoadHelper;
         }
 
+        internal long NowMs => _sessionClock.ElapsedMilliseconds;
+        private ConnectionConfig _clientConfig;
+        private readonly ReconnectSchedule _retry = new();
+
         public bool GetServerInfo(ConnectionConfig connectionConfig)
         {
-            if (PlayerStatus != PlayerStatus.INACTIVE)
-            {
-                return false;
-            }
+            if (PlayerStatus != PlayerStatus.INACTIVE) return false;
+            _retry.Reset();
+            return StartClient(connectionConfig);
+        }
 
-            string host = connectionConfig.IsTokenBased() ? "token:" + connectionConfig.Token :
-                $"ip:{connectionConfig.HostAddress}:{connectionConfig.Port}";
-            if (_downloadHost != host || DateTime.UtcNow >= _resumeUntil) _partial = null;
-            _downloadHost = host;
-            _transferId = 0;
-            _networkManager = new NetworkManager();
-
-            _networkManager.NatHolePunchSuccessfulEvent += NatConnect;
-            _networkManager.NatHolePunchFailedEvent += DirectConnect;
-            _networkManager.ClientConnectSuccessfulEvent += ConnectionEstablished;
-            _networkManager.ClientConnectFailedEvent += ConnectionFailed;
-            _networkManager.ClientDisconnectEvent += Inactive;
-
-            if (!_networkManager.InitConnect(connectionConfig))
-            {
-                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.ClientFailed");
-                return false;
-            }
-
-            if (!_networkManager.SetupNatConnect())
+        private bool StartClient(ConnectionConfig config)
+        {
+            if (config == null || !config.TryGetEndPoint(out var endpoint))
             {
                 _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.InvalidIP");
                 return false;
             }
-
+            if (_downloadHost != endpoint.ToString() || DateTime.UtcNow >= _resumeUntil) _partial = null;
+            _downloadHost = endpoint.ToString();
+            _transferId = 0;
+            _clientConfig = config;
+            _networkManager = new NetworkManager();
+            _networkManager.ClientConnectSuccessfulEvent += ConnectionEstablished;
+            _networkManager.ClientConnectFailedEvent += () => Disconnected(DisconnectReason.ConnectionFailed);
+            _networkManager.ClientDisconnectEvent += Disconnected;
+            if (!_networkManager.InitConnect(config))
+            {
+                Disconnected(DisconnectReason.ConnectionFailed);
+                return false;
+            }
             PlayerType = PlayerType.CLIENT;
-            PlayerStatus = PlayerStatus.GET_SERVER_INFO;
-
-            // If direct endpoint is immediately ready (loopback / LAN), connect right away
-            if (_networkManager.IsDirectEndpointReady)
-            {
-                return DirectConnect();
-            }
-
-            return true;
-        }
-
-        public bool NatConnect()
-        {
-            if (PlayerStatus != PlayerStatus.GET_SERVER_INFO)
-            {
-                return false;
-            }
-
-            if (!_networkManager.Connect())
-            {
-                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
-                Inactive();
-                return false;
-            }
-
-            PlayerStatus = PlayerStatus.NAT_CONNECT;
-            return true;
-        }
-
-        public bool DirectConnect()
-        {
-            if (PlayerStatus != PlayerStatus.GET_SERVER_INFO &&
-                PlayerStatus != PlayerStatus.NAT_CONNECT)
-            {
-                return false;
-            }
-
-            if (!_networkManager.Connect())
-            {
-                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
-                Inactive();
-                return false;
-            }
-
             PlayerStatus = PlayerStatus.DIRECT_CONNECT;
-            return true;
+            if (_networkManager.Connect()) return true;
+            Disconnected(DisconnectReason.ConnectionFailed);
+            return false;
         }
 
-        public bool ConnectionFailed()
+        private bool Disconnected(DisconnectReason reason)
         {
-            _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
-            Inactive();
+            // Do not start a second LoadGame while the first is running.
+            bool canRetry = PlayerStatus != PlayerStatus.LOADING_MAP && _clientConfig != null &&
+                _retry.Schedule(reason, NowMs, PlayerStatus == PlayerStatus.PLAYING ||
+                    PlayerStatus == PlayerStatus.DOWNLOADING_MAP);
+            if (!canRetry)
+            {
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
+                return Inactive();
+            }
+
+            ResetConnection();
+            PlayerStatus = PlayerStatus.GET_SERVER_INFO;
+            Log.Info($"[Reconnect] {reason}, retry {_retry.Attempt} scheduled.");
+            Chat.Instance?.PrintGameMessage($"Connection lost. Reconnecting ({_retry.Attempt}/4)...");
             return true;
         }
 
         public bool ConnectionEstablished()
         {
-            if (PlayerStatus != PlayerStatus.NAT_CONNECT &&
-                PlayerStatus != PlayerStatus.DIRECT_CONNECT)
-            {
-                return false;
-            }
+            if (PlayerStatus != PlayerStatus.DIRECT_CONNECT) return false;
 
             SendToServer(new PreconditionsCheckCommand
             {
@@ -248,25 +219,26 @@ namespace CS2M.Networking
             {
                 if (cmd.Kind == WorldTransferKind.Manifest)
                 {
-                    if (_download != null || cmd.TransferId <= _transferId) return;
-                    if (PlayerStatus == PlayerStatus.PLAYING)
+                    if (_download != null || _opening != null || cmd.TransferId <= _transferId) return;
+                    _resyncing = PlayerStatus == PlayerStatus.PLAYING;
+                    if (_resyncing)
                         PlayerStatus = PlayerStatus.DOWNLOADING_MAP; // /resync
                     if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP) return;
 
+                    // The manifest and construction commands share the ordered gameplay
+                    // channel. Preserve edits arriving after the snapshot.
+                    ToolSyncState.Reset();
+                    Construction.Reset(cmd.SnapshotRevision);
                     _transferId = cmd.TransferId;
-                    _download = new WorldDownload(cmd.TotalBytes, cmd.Payload, _partial);
+                    _cache ??= new WorldDownloadCache(System.IO.Path.Combine(
+                        UnityEngine.Application.persistentDataPath, "ModsData", "CS2M"));
+                    _opening = _cache.OpenAsync(cmd.TotalBytes, cmd.Payload, _partial);
                     _partial = null;
                     _wireBytes = 0;
                     _lastProgressMs = 0;
+                    _lastProgressLogMs = 0;
                     _downloadClock.Restart();
-                    _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes, true);
-                    Log.Info($"[WorldTransfer] #{_transferId} reusing {_download.ReceivedBytes}/{_download.TotalBytes} bytes.");
-                    SendToServer(new WorldTransferCommand
-                    {
-                        Kind = WorldTransferKind.Have,
-                        TransferId = _transferId,
-                        Payload = _download.GetHaveBitmap()
-                    });
+                    return;
                 }
                 else if (cmd.Kind == WorldTransferKind.Block && cmd.TransferId == _transferId &&
                          _download != null && PlayerStatus == PlayerStatus.DOWNLOADING_MAP)
@@ -275,6 +247,11 @@ namespace CS2M.Networking
                     if (!_download.Add(cmd.BlockIndex, block)) return;
                     _wireBytes += cmd.Payload.Length;
                     long now = _downloadClock.ElapsedMilliseconds;
+                    if (now - _lastProgressLogMs >= 10000)
+                    {
+                        _lastProgressLogMs = now;
+                        Log.Info($"[WorldTransfer] #{_transferId} received {_download.ReceivedBytes}/{_download.TotalBytes} bytes in {now}ms.");
+                    }
                     if (_download.Complete || now - _lastProgressMs >= 100)
                     {
                         _lastProgressMs = now;
@@ -283,12 +260,7 @@ namespace CS2M.Networking
                 }
                 else return;
 
-                if (!_download.Complete) return;
-                Log.Info($"[WorldTransfer] #{_transferId} verified {_download.TotalBytes} bytes " +
-                         $"({_wireBytes} bytes transferred) in {_downloadClock.ElapsedMilliseconds}ms.");
-                var stream = _download.ToStream();
-                _download = null;
-                LoadingMap(stream, _transferId);
+                FinishDownloadIfComplete();
             }
             catch (System.IO.InvalidDataException ex)
             {
@@ -298,9 +270,45 @@ namespace CS2M.Networking
             }
         }
 
+        // Only the active manifest can publish its bitmap, always on the game thread.
+        private void PollDownloadCache()
+        {
+            if (_opening == null || !_opening.IsCompleted || PlayerStatus != PlayerStatus.DOWNLOADING_MAP) return;
+            var opening = _opening;
+            _opening = null;
+            try
+            {
+                _download = opening.GetAwaiter().GetResult();
+                _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes, true);
+                Log.Info($"[WorldTransfer] #{_transferId} reusing {_download.ReceivedBytes}/{_download.TotalBytes} bytes.");
+                SendToServer(new WorldTransferCommand
+                {
+                    Kind = WorldTransferKind.Have,
+                    TransferId = _transferId,
+                    Payload = _download.GetHaveBitmap()
+                });
+                FinishDownloadIfComplete();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Failed to prepare multiplayer save transfer.", ex);
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.DownloadFailed");
+                Inactive();
+            }
+        }
+
+        private void FinishDownloadIfComplete()
+        {
+            if (!_download.Complete) return;
+            Log.Info($"[WorldTransfer] #{_transferId} verified {_download.TotalBytes} bytes " +
+                     $"({_wireBytes} bytes transferred) in {_downloadClock.ElapsedMilliseconds}ms.");
+            var stream = _download.ToStream();
+            _download = null;
+            LoadingMap(stream, _transferId);
+        }
+
         private void LoadingMap(SlicedPacketStream stream, int transferId)
         {
-            ToolSyncState.Reset();
             PlayerStatus = PlayerStatus.LOADING_MAP;
             var connection = _networkManager;
             TaskManager.instance.EnqueueTask("LoadMap", async () =>
@@ -325,7 +333,12 @@ namespace CS2M.Networking
                 if (success)
                 {
                     if (Playing())
+                    {
                         SendToServer(new ClientLevelLoadedCommand { TransferId = transferId });
+                        if (_resyncing)
+                            Chat.Instance?.PrintGameMessage("Host map loaded. Checking city synchronization...");
+                        _resyncing = false;
+                    }
                 }
                 else
                 {
@@ -343,6 +356,7 @@ namespace CS2M.Networking
                 return false;
             }
 
+            _retry.Reset();
             PlayerStatus = PlayerStatus.PLAYING;
             return true;
         }
@@ -355,6 +369,8 @@ namespace CS2M.Networking
                 return false;
             }
 
+            _retry.Reset();
+            _clientConfig = null;
             _networkManager = new NetworkManager();
 
             bool serverStarted = _networkManager.StartServer(connectionConfig);
@@ -374,6 +390,17 @@ namespace CS2M.Networking
 
         public bool Inactive()
         {
+            _retry.Reset();
+            _clientConfig = null;
+            ResetConnection();
+            return true;
+        }
+
+        private void ResetConnection()
+        {
+            _resyncing = false;
+            _opening = null;
+            Construction.Reset(0);
             TransactionHandler.ClearTransactions();
             IgnoreHelper.Instance.ResetIgnore();
             ToolSyncState.Reset();
@@ -393,11 +420,16 @@ namespace CS2M.Networking
             PlayerType = PlayerType.NONE;
             PlayerId = -1;
             Command.LocalPlayerId = -1;
-            return true;
+        }
+
+        internal void PollGameplay()
+        {
+            if (PlayerStatus == PlayerStatus.PLAYING) _networkManager?.PollGameplay();
         }
 
         public void OnUpdate()
         {
+            if (_retry.TakeDue(NowMs)) StartClient(_clientConfig);
             if (_partial != null && DateTime.UtcNow >= _resumeUntil) _partial = null;
             if (_uiSystem == null && World.DefaultGameObjectInjectionWorld != null)
             {
@@ -407,8 +439,29 @@ namespace CS2M.Networking
             if (PlayerStatus != PlayerStatus.INACTIVE && _networkManager != null)
             {
                 _networkManager.ProcessEvents();
+                PollDownloadCache();
+                if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING && ToolSyncState.PendingClientCreated.Count != 0)
+                    ToolSyncState.Outbox.Poll(NowMs, SendToServer, OnActionExpired);
+                if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING &&
+                    Construction.ShouldRequest(_sessionClock.ElapsedMilliseconds))
+                {
+                    Log.Info($"[ToolSync] Requesting missing construction after revision {Construction.ReceivedThrough}.");
+                    SendToServer(new ResyncRequestCommand
+                    {
+                        MissingOnly = true,
+                        AfterRevision = Construction.ReceivedThrough
+                    });
+                }
                 TransactionHandler.FinishSend();
             }
+        }
+
+        private static void OnActionExpired(uint seq)
+        {
+            ToolSyncState.PendingClientCreated.Remove(seq);
+            Log.Warn($"[ToolSync] No construction receipt for #{seq} after 3 retries.");
+            if (ToolSyncState.Guard.ShouldWarn())
+                Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, $"Construction #{seq} was not confirmed by the host.");
         }
 
         public void UpdateUsername(string username)
@@ -475,11 +528,6 @@ namespace CS2M.Networking
                 DeliveryChannel channel = CommandInternal.Instance.GetDeliveryChannel(message);
                 _networkManager?.RelayToOtherJoinedClients(message, excludePeer, channel);
             }
-        }
-
-        public void SendToApiServer(ApiCommandBase message)
-        {
-            _networkManager?.SendToApiServer(message);
         }
 
         public void PlayerStatusChanged(PlayerStatus oldPlayerStatus, PlayerStatus newPlayerStatus)

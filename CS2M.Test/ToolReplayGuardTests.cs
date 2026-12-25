@@ -7,6 +7,46 @@ namespace CS2M.Test
 {
     public class ToolReplayGuardTests
     {
+        [Test]
+        public void DemolitionStopsBeforePreviewIfOneOfTenTargetsIsUnknown()
+        {
+            var guard = new ToolReplayGuard();
+            var cmd = new ToolActionCommand { ActionSeq = 17, ToolName = "Bulldoze Tool" };
+            for (ulong id = 1; id <= 10; id++)
+            {
+                cmd.Definitions.Add(new SerializedToolDefinition
+                {
+                    OriginalNetId = id,
+                    Flags = 4,
+                    ObjectDef = new ObjectDefinitionDto { RotW = 1 }
+                });
+                cmd.References.Add(Reference(id));
+            }
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+            cmd.Definitions[7].OriginalNetId = 0;
+            Assert.That(guard.GetRejection(cmd), Does.Contain("original target"));
+            cmd.Definitions[7].OriginalNetId = 8;
+            cmd.Definitions[7].MissingDeleteDependency = true;
+            Assert.That(guard.GetRejection(cmd), Does.Contain("dependency"));
+            cmd.Definitions[7].MissingDeleteDependency = false;
+            cmd.References.RemoveAt(7);
+            Assert.That(guard.GetRejection(cmd), Does.Contain("identity"));
+            Assert.That(guard.GetRejection(Road()), Is.Null);
+        }
+
+        [Test]
+        public void RoadDemolitionRequiresOriginalButAllowsFreeEndpoints()
+        {
+            var cmd = Road();
+            var guard = new ToolReplayGuard();
+            cmd.Definitions[0].Flags = 4;
+            cmd.Definitions[0].OriginalNetId = 228;
+            cmd.References.Add(Reference(228));
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+            cmd.Definitions[0].NetCourse.Start.EntityNetId = 600;
+            Assert.That(guard.GetRejection(cmd), Does.Contain("endpoint"));
+        }
+
         private static ToolActionCommand Road() => new()
         {
             Definitions =
@@ -24,14 +64,31 @@ namespace CS2M.Test
             }
         };
 
+        private static ToolReplayGuard Diverged()
+        {
+            var guard = new ToolReplayGuard();
+            guard.ObserveChecksum(false);
+            guard.ObserveChecksum(false);
+            return guard;
+        }
+
+        private static EntityNetIdBinding Reference(ulong id) => new()
+        {
+            NetId = id,
+            CanonicalKey = ToolBindingMatcher.PositionKey("Node|Alley", (int)id * 100, 0, 0)
+        };
+
         [Test]
-        public void BlocksMixedCommandFromSecondThroughTenthMismatchUntilChecksumsMatch()
+        public void BlocksOnlyUnverifiedDependenciesFromSecondMismatchUntilChecksumsMatch()
         {
             var guard = new ToolReplayGuard();
             ToolActionCommand mixed = Road();
+            mixed.Definitions[0].NetCourse.End.EntityNetId = 12;
             var building = new SerializedToolDefinition { ObjectDef = new ObjectDefinitionDto() };
             mixed.Definitions.Insert(0, building);
             var buildingOnly = new ToolActionCommand { Definitions = { building } };
+            ToolActionCommand independent = Road();
+            independent.References = null;
 
             guard.ObserveChecksum(false);
             Assert.That(guard.GetRejection(mixed), Is.Null);
@@ -41,6 +98,7 @@ namespace CS2M.Test
                 Assert.That(guard.ConsecutiveMismatches, Is.EqualTo(i));
                 Assert.That(guard.GetRejection(mixed), Is.Not.Null);
                 Assert.That(guard.GetRejection(buildingOnly), Is.Null);
+                Assert.That(guard.GetRejection(independent), Is.Null);
             }
 
             guard.ObserveChecksum(true);
@@ -51,15 +109,87 @@ namespace CS2M.Test
         }
 
         [Test]
-        public void ResetAllowsNewRoadWithUnassignedEndpointIdsAndZeroRotations()
+        public void ResetReleasesDependencyCheck()
         {
-            var guard = new ToolReplayGuard();
-            guard.ObserveChecksum(false);
-            guard.ObserveChecksum(false);
-            Assert.That(guard.GetRejection(Road()), Is.Not.Null);
+            ToolReplayGuard guard = Diverged();
+            ToolActionCommand cmd = Road();
+            cmd.Definitions[0].OriginalNetId = 7;
+            cmd.References = null;
+            Assert.That(guard.GetRejection(cmd), Is.Not.Null);
             guard.Reset();
             Assert.That(guard.ConsecutiveMismatches, Is.Zero);
-            Assert.That(guard.GetRejection(Road()), Is.Null);
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+        }
+
+        [Test]
+        public void EveryDistinctDependencyMustBeCoveredIncludingBothEndpoints()
+        {
+            ToolReplayGuard guard = Diverged();
+            ToolActionCommand cmd = Road();
+            SerializedToolDefinition road = cmd.Definitions[0];
+            road.OriginalNetId = 1;
+            road.OwnerNetId = 2;
+            road.AttachedNetId = 3;
+            road.NetCourse.Start.EntityNetId = 4;
+            road.NetCourse.End.EntityNetId = 5;
+            cmd.Definitions.Add(new SerializedToolDefinition { OwnerNetId = 2, AttachedNetId = 6 });
+            for (ulong id = 1; id <= 6; id++) cmd.References.Add(Reference(id));
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+
+            foreach (EntityNetIdBinding reference in cmd.References)
+            {
+                ulong original = reference.NetId;
+                reference.NetId = 99;
+                Assert.That(guard.GetRejection(cmd), Is.Not.Null, $"Missing dependency {original}");
+                reference.NetId = original;
+            }
+        }
+
+        [Test]
+        public void AssignedBindingsCannotSupplyAMissingTargetIdentity()
+        {
+            ToolReplayGuard guard = Diverged();
+            var cmd = new ToolActionCommand
+            {
+                Definitions = { new SerializedToolDefinition { OriginalNetId = 12 } },
+                AssignedBindings = { Reference(12) }
+            };
+            Assert.That(guard.GetRejection(cmd), Is.Not.Null);
+            cmd.References.Add(Reference(12));
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+        }
+
+        [Test]
+        public void RejectsMalformedAndDuplicateReferencesAfterDivergence()
+        {
+            ToolReplayGuard guard = Diverged();
+            ToolActionCommand cmd = Road();
+            cmd.Definitions[0].NetCourse.Start.EntityNetId = 7;
+            cmd.References.Add(null);
+            Assert.That(guard.GetRejection(cmd), Is.Not.Null);
+            cmd.References[0] = Reference(0);
+            Assert.That(guard.GetRejection(cmd), Is.Not.Null);
+            foreach (string key in new[] { null, "", "  " })
+            {
+                cmd.References[0] = new EntityNetIdBinding { NetId = 7, CanonicalKey = key };
+                Assert.That(guard.GetRejection(cmd), Is.Not.Null);
+            }
+            cmd.References[0] = Reference(7);
+            cmd.References.Add(Reference(7));
+            Assert.That(guard.GetRejection(cmd), Is.Not.Null);
+        }
+
+        [Test]
+        public void IndependentCoursesStillRequireValidGeometry()
+        {
+            ToolReplayGuard guard = Diverged();
+            ToolActionCommand cmd = Road();
+            NetCourseDto course = cmd.Definitions[0].NetCourse;
+            course.Length = -1;
+            Assert.That(guard.GetRejection(cmd), Is.Not.Null);
+            course.Length = 12;
+            course.Start.PosX = float.NaN;
+            Assert.That(guard.GetRejection(cmd), Is.Not.Null);
         }
 
         [Test]

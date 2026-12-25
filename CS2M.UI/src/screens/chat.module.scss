@@ -21,7 +21,7 @@
     color: rgba(28, 44, 76, 1);
     display: flex;
     font-size: var(--fontSizeS);
-    max-width: calc(100% - 50px);
+    max-width: 90%;
     overflow-x: hidden;
     overflow-y: hidden;
     position: relative;
@@ -57,7 +57,7 @@
     display: flex;
     font-size: var(--fontSizeS);
     margin-left: auto;
-    max-width: calc(100% - 50px);
+    max-width: 90%;
     overflow-x: hidden;
     overflow-y: hidden;
     position: relative;
@@ -155,36 +155,63 @@
     width: 100%;
 }
 
+.history {
+    flex-grow: 1;
+    flex-shrink: 1;
+    min-height: 0;
+}
+
 .messageInput {
     --selectAnimation: none;
-    background-color: rgba(28, 44, 76, 1);
-    border-bottom-color: initial;
-    border-bottom-left-radius: var(--toolbarFieldInnerRadius);
-    border-bottom-right-radius: var(--toolbarFieldInnerRadius);
-    border-bottom-style: none;
-    border-bottom-width: medium;
-    border-left-color: initial;
-    border-left-style: none;
-    border-left-width: medium;
-    border-right-color: initial;
-    border-right-style: none;
-    border-right-width: medium;
-    border-top-color: initial;
-    border-top-left-radius: var(--toolbarFieldInnerRadius);
-    border-top-right-radius: var(--toolbarFieldInnerRadius);
-    border-top-style: none;
-    border-top-width: medium;
-    border-image-outset: 0 0 0 0;
-    border-image-repeat: stretch stretch;
-    border-image-slice: 100% 100% 100% 100%;
-    border-image-source: none;
-    border-image-width: 1 1 1 1;
-    color: var(--accentColorLighter);
+    width: 100%;
+    background-color: #1c2c4c;
+    color: #fff;
+    caret-color: #fff;
+    border-color: #4c768d;
+    border-width: var(--stroke1);
+    border-style: solid;
+    border-radius: var(--toolbarFieldInnerRadius);
     font-size: var(--fontSizeM);
     line-height: calc(1em + 4rem);
-    padding-bottom: 5rem;
-    padding-left: 10rem;
-    padding-right: 10rem;
-    padding-top: 5rem;
+    padding: 5rem 10rem;
     text-align: center;
+}
+
+.messageInput:focus,
+.messageInput:active,
+.messageInput:global(.focused) {
+    background-color: #14213a;
+    color: #fff;
+    border-color: #88dded;
+}
+
+// The game's TextInput renders placeholder text as the value with a global class.
+.messageInput:global(.placeholder) {
+    color: #b6cee6;
+}
+
+.floatingProgress {
+    background-color: #1c2c4c;
+    border-radius: var(--toolbarFieldInnerRadius);
+    color: #fff;
+    flex-shrink: 0;
+    font-size: var(--fontSizeS);
+    padding: 6rem 10rem;
+    pointer-events: none;
+    position: absolute;
+    bottom: 0;
+    right: 100%;
+    margin-right: 8rem;
+    width: 315rem;
+}
+
+.progressRow {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+}
+
+.progressRow + .progressRow {
+    margin-top: 3rem;
+    color: #b6cee6;
 }

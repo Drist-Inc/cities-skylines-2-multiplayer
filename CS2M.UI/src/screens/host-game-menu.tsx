@@ -3,6 +3,7 @@ import {bindValue, trigger, useValue} from "cs2/api";
 import mod from "../../mod.json";
 import {FocusBoundary, NavigationScope} from "cs2/input";
 import {useLocalization} from "cs2/l10n";
+import {ExportLogs} from "../util/export-logs";
 import {InputField} from "../util/input-field";
 import {setVal} from "../api";
 
@@ -61,6 +62,7 @@ export const HostGameSettings = () => {
                                     onChange={(val: any) => {
                                         setVal("SetUsername", val)
                                     }}></InputField>
+                        <ExportLogs/>
                     </NavigationScope>
                 </div>
                 <div className={GameOptionsCSS.infoColumn}>

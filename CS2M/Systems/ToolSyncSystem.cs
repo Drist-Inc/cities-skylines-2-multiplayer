@@ -36,6 +36,8 @@ namespace CS2M.Systems
         public static ToolActionCommand PendingRemoteAction;
         public static bool RemoteFrame;
         public static uint NextActionSeq = 1;
+        public static int Session { get; private set; }
+        public static readonly ConstructionOutbox Outbox = new();
         public static ToolActionCommand PendingLocalAction;
         public static Entity PendingServiceDistrictOwner;
         public static readonly Dictionary<uint, List<(Entity entity, string key)>> PendingClientCreated = new();
@@ -51,6 +53,8 @@ namespace CS2M.Systems
         public static void Reset()
         {
             // Keep RemotePreview until PostTool clears the Temp objects or the map unloads.
+            Session++;
+            Outbox.Reset();
             Guard.Reset();
             Incoming.Clear();
             PendingRemoteAction = null;
@@ -142,6 +146,26 @@ namespace CS2M.Systems
 
             if (cmd.Definitions.Count > 0)
             {
+                var referenced = new HashSet<ulong>();
+                void Remember(ulong id)
+                {
+                    if (id != 0 && referenced.Add(id) && _registry.TryGetEntity(id, out var item))
+                        cmd.References.Add(new EntityNetIdBinding { NetId = id, CanonicalKey = _registry.GetCanonicalKey(item) });
+                }
+                foreach (var def in cmd.Definitions)
+                {
+                    Remember(def.OriginalNetId);
+                    Remember(def.OwnerNetId);
+                    Remember(def.AttachedNetId);
+                    if (def.NetCourse != null)
+                    {
+                        Remember(def.NetCourse.Start.EntityNetId);
+                        Remember(def.NetCourse.End.EntityNetId);
+                    }
+                }
+                int missing = cmd.Definitions.FindAll(d => d.MissingDeleteDependency).Count;
+                if (missing > 0)
+                    Log.Warn($"[ToolSync] {cmd.ToolName} seq={cmd.ActionSeq} has {missing} unresolved deletion dependencies.");
                 ToolSyncState.PendingLocalAction = cmd;
                 SerializedToolDefinition first = cmd.Definitions[0];
                 Log.Info($"[ToolSync] Captured {cmd.Definitions.Count} definitions from {cmd.ToolName} (seq={cmd.ActionSeq}, firstPrefab={first.Prefab?.Name}, flags={first.Flags}, hasNet={first.NetCourse != null}, hasObj={first.ObjectDef != null}).");
@@ -175,6 +199,14 @@ namespace CS2M.Systems
                 RandomSeed = cd.m_RandomSeed
             };
 
+            bool deleting = (cd.m_Flags & CreationFlags.Delete) != 0;
+            if (deleting)
+            {
+                dto.MissingDeleteDependency = originalNetId == 0 ||
+                    (cd.m_Owner != Entity.Null && ownerNetId == 0) ||
+                    (cd.m_Attached != Entity.Null && attachedNetId == 0);
+            }
+
             if (EntityManager.HasComponent<NetCourse>(e))
             {
                 NetCourse nc = EntityManager.GetComponentData<NetCourse>(e);
@@ -190,6 +222,10 @@ namespace CS2M.Systems
                     Length = nc.m_Length,
                     FixedIndex = nc.m_FixedIndex
                 };
+                if (deleting)
+                    dto.MissingDeleteDependency |=
+                        (nc.m_StartPosition.m_Entity != Entity.Null && dto.NetCourse.Start.EntityNetId == 0) ||
+                        (nc.m_EndPosition.m_Entity != Entity.Null && dto.NetCourse.End.EntityNetId == 0);
             }
 
             if (EntityManager.HasComponent<ObjectDefinition>(e))
@@ -389,19 +425,18 @@ namespace CS2M.Systems
                 return;
             }
 
-            _registry.PurgeDestroyed();
-            List<Entity> created = _registry.GetCanonicalCreatedEntities();
+            var created = _registry.CollectCreated();
 
             if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
             {
                 pending.AssignedBindings = new List<EntityNetIdBinding>(created.Count);
-                foreach (Entity e in created)
+                foreach (var (e, key) in created)
                 {
                     ulong netId = _registry.RegisterEntity(e);
                     pending.AssignedBindings.Add(new EntityNetIdBinding
                     {
                         NetId = netId,
-                        CanonicalKey = _registry.GetCanonicalKey(e)
+                        CanonicalKey = key
                     });
                 }
 
@@ -410,15 +445,10 @@ namespace CS2M.Systems
             }
             else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
-                var localList = new List<(Entity, string)>(created.Count);
-                foreach (Entity e in created)
-                {
-                    localList.Add((e, _registry.GetCanonicalKey(e)));
-                }
-
-                ToolSyncState.PendingClientCreated[pending.ActionSeq] = localList;
+                ToolSyncState.PendingClientCreated[pending.ActionSeq] = created;
+                ToolSyncState.Outbox.Track(pending, NetworkInterface.Instance.LocalPlayer.NowMs);
                 CommandInternal.Instance.SendToServer(pending);
-                Log.Debug($"[ToolSync] Client sent {pending.ToolName} seq={pending.ActionSeq} ({localList.Count} local entities awaiting NetId bind).");
+                Log.Debug($"[ToolSync] Client sent {pending.ToolName} seq={pending.ActionSeq} ({created.Count} local entities awaiting NetId bind).");
             }
         }
     }
@@ -473,22 +503,49 @@ namespace CS2M.Systems
             base.OnGameLoadingComplete(purpose, mode);
             // Entity indices from the previous world can be reused by the new one.
             _spawnedDefinitions.Clear();
+            _repairs.Clear();
+            ClearInventory();
             _clearing = null;
             ToolSyncState.RemotePreview = null;
         }
 
         public void EnqueueToolAction(ToolActionCommand cmd)
         {
-            if (cmd != null) ToolSyncState.Incoming.Enqueue(cmd);
+            if (cmd == null) return;
+            var network = NetworkInterface.Instance;
+            if (network.LocalPlayer.PlayerType == PlayerType.CLIENT)
+            {
+                if (!network.LocalPlayer.Construction.Accept(cmd.Revision)) return;
+            }
+            else
+            {
+                var player = network.GetPlayerById(cmd.SenderId);
+                if (player == null || cmd.ActionSeq == 0) return;
+                if (cmd.ActionSeq <= player.LastAcceptedAction)
+                {
+                    if (network.Journal.TryGetReceipt(player.PlayerId, cmd.ActionSeq, out var receipt))
+                        player.SendConstruction(receipt);
+                    return;
+                }
+                player.LastAcceptedAction = cmd.ActionSeq;
+                cmd.Revision = 0;
+            }
+            ToolSyncState.Incoming.Enqueue(cmd);
         }
 
         public void EnqueueBindings(EntityNetIdBindCommand cmd)
         {
-            if (cmd != null) ToolSyncState.Incoming.Enqueue(cmd);
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (cmd == null || local.PlayerType != PlayerType.CLIENT) return;
+            // A rejected request has no world revision but releases the local preview.
+            if (cmd.Revision != 0 && !local.Construction.Accept(cmd.Revision)) return;
+            ToolSyncState.Outbox.Acknowledge(cmd.ActionSeq);
+            ToolSyncState.Incoming.Enqueue(cmd);
         }
 
         protected override void OnUpdate()
         {
+            PollBindingRepairs();
             var queue = ToolSyncState.Incoming;
             bool reserved = ToolSyncState.RemoteFrame;
             ToolSyncState.RemoteFrame = false;
@@ -519,15 +576,20 @@ namespace CS2M.Systems
                 try
                 {
                     string reason = ToolSyncState.Guard.GetRejection(cmd) ?? ValidateReferences(cmd);
+                    if (reason != null && ToolSyncState.RemotePreview == null && AwaitBindingRepair(cmd))
+                    {
+                        keepQueued = true;
+                        return;
+                    }
                     if (reason != null)
                     {
                         Reject(cmd, reason);
                     }
                     else if (ToolSyncState.RemotePreview == cmd)
                     {
-                        if (_tempQuery.IsEmpty && cmd.Definitions.Exists(d => d.NetCourse != null))
+                        if (_tempQuery.IsEmpty && cmd.Definitions.Exists(d => d.NetCourse != null || d.ObjectDef != null))
                         {
-                            Reject(cmd, "No network preview was generated");
+                            Reject(cmd, "No construction preview was generated");
                         }
                         else if (!_errorQuery.IsEmptyIgnoreFilter || _originalDeleted.GetOriginalDeletedResult(0))
                         {
@@ -623,8 +685,9 @@ namespace CS2M.Systems
             Log.Warn($"[ToolSync] Skipped {cmd.ToolName} seq={cmd.ActionSeq}: {reason}.");
             if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
-                Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
-                    "Remote construction skipped. Type /resync to reload the host's city.");
+                if (ToolSyncState.Guard.ShouldWarn())
+                    Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
+                        "Remote construction skipped. Type /resync to reload the host's city.");
             }
             else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
             {
@@ -633,6 +696,11 @@ namespace CS2M.Systems
                 {
                     // Release the sender's pending local list even when the action was rejected.
                     CommandInternal.Instance.SendToClient(sender, new EntityNetIdBindCommand { ActionSeq = cmd.ActionSeq });
+                    CommandInternal.Instance.SendToClient(sender, new CS2M.Commands.Data.Internal.ChatMessageCommand
+                    {
+                        Username = Mod.Name,
+                        Message = $"Host skipped construction #{cmd.ActionSeq}. {reason}. Type /resync to reload the host's city."
+                    });
                 }
             }
         }
@@ -664,47 +732,30 @@ namespace CS2M.Systems
 
         internal void CompleteReplay(ToolActionCommand cmd)
         {
-            _registry.PurgeDestroyed();
-            List<Entity> created = _registry.GetCanonicalCreatedEntities();
+            var created = _registry.CollectCreated();
 
             if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
             {
                 var bindings = new List<EntityNetIdBinding>(created.Count);
-                foreach (Entity e in created)
+                foreach (var (e, key) in created)
                 {
                     ulong netId = _registry.RegisterEntity(e);
                     bindings.Add(new EntityNetIdBinding
                     {
                         NetId = netId,
-                        CanonicalKey = _registry.GetCanonicalKey(e)
+                        CanonicalKey = key
                     });
                 }
 
-                // Send authoritative NetIds back to the originating client
+                // The journal assigns one revision to both the receipt and the replay.
                 RemotePlayer sender = NetworkInterface.Instance.GetPlayerById(cmd.SenderId);
-                if (sender != null)
-                {
-                    CommandInternal.Instance.SendToClient(sender, new EntityNetIdBindCommand
-                    {
-                        ActionSeq = cmd.ActionSeq,
-                        Bindings = bindings
-                    });
-                }
-
-                // Relay authoritative action + NetIds to all other joined clients
                 cmd.AssignedBindings = bindings;
                 CommandInternal.Instance.SendToOtherClients(cmd, sender);
                 Log.Debug($"[ToolSync] Server replayed client #{cmd.SenderId} {cmd.ToolName} seq={cmd.ActionSeq}, assigned {bindings.Count} NetIds.");
             }
             else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
-                var createdWithKeys = new List<(Entity, string)>(created.Count);
-                foreach (Entity e in created)
-                {
-                    createdWithKeys.Add((e, _registry.GetCanonicalKey(e)));
-                }
-
-                BindEntitiesToServerIds(createdWithKeys, cmd.AssignedBindings);
+                BindEntitiesToServerIds(created, cmd.AssignedBindings);
             }
 
             Log.Info($"[ToolSync] Completed {cmd.ToolName} seq={cmd.ActionSeq}, created={created.Count}.");
@@ -712,27 +763,6 @@ namespace CS2M.Systems
 
         private bool IsLive(Entity entity) => entity != Entity.Null && EntityManager.Exists(entity) &&
             !EntityManager.HasComponent<Deleted>(entity) && !EntityManager.HasComponent<Temp>(entity);
-
-        private void BindEntitiesToServerIds(List<(Entity entity, string key)> localCreated, List<EntityNetIdBinding> bindings)
-        {
-            int matched = 0;
-            var keys = localCreated.ConvertAll(item => item.key);
-            foreach (var (index, id) in ToolBindingMatcher.Match(keys, bindings))
-            {
-                Entity entity = localCreated[index].entity;
-                if (!IsLive(entity) ||
-                    (_registry.TryGetNetId(entity, out ulong priorId) && priorId != id) ||
-                    (_registry.TryGetEntity(id, out Entity priorEntity) && priorEntity != entity))
-                    continue;
-
-                _registry.RegisterWithExplicitId(entity, id);
-                matched++;
-            }
-
-            int expected = bindings?.Count ?? 0;
-            if (matched != expected || matched != localCreated.Count)
-                Log.Warn($"[ToolSync] Incomplete bindings: matched={matched}, local={localCreated.Count}, host={expected}.");
-        }
 
         private bool CanResolve(ulong id) =>
             id == 0 || (_registry.TryGetEntity(id, out Entity entity) && IsLive(entity));
@@ -745,8 +775,22 @@ namespace CS2M.Systems
         // before ApplyTool because the simulation ran between the two frames.
         private string ValidateReferences(ToolActionCommand cmd)
         {
+            if (cmd.References != null)
+            {
+                foreach (var reference in cmd.References)
+                {
+                    if (reference == null || !_registry.TryGetEntity(reference.NetId, out Entity target) || !IsLive(target))
+                        return $"Missing target #{reference?.NetId}";
+                    if (!ToolBindingMatcher.Equivalent(reference.CanonicalKey, _registry.GetCanonicalKey(target)))
+                        return $"Changed target #{reference.NetId}";
+                }
+            }
             foreach (var dto in cmd.Definitions)
             {
+                if ((dto.Flags & (uint)CreationFlags.Delete) != 0 &&
+                    (!_registry.TryGetEntity(dto.OriginalNetId, out Entity victim) || !IsLive(victim) ||
+                     !EntityManager.HasComponent<PrefabRef>(victim)))
+                    return $"Unsafe demolition target #{dto.OriginalNetId}";
                 if (!CanResolve(dto.Prefab) || !CanResolve(dto.SubPrefab) ||
                     !CanResolve(dto.OwnerDef?.Prefab) || !CanResolve(dto.BrushDef?.ToolPrefab))
                     return "Unresolved tool prefab";

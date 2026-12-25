@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using CS2M.Commands.Data.Tools;
 
 namespace CS2M.Systems
@@ -5,6 +6,14 @@ namespace CS2M.Systems
     internal sealed class ToolReplayGuard
     {
         public int ConsecutiveMismatches { get; private set; }
+        private bool _warningShown;
+
+        public bool ShouldWarn()
+        {
+            if (_warningShown) return false;
+            _warningShown = true;
+            return true;
+        }
 
         public void ObserveChecksum(bool matched)
         {
@@ -18,7 +27,11 @@ namespace CS2M.Systems
             }
         }
 
-        public void Reset() => ConsecutiveMismatches = 0;
+        public void Reset()
+        {
+            ConsecutiveMismatches = 0;
+            _warningShown = false;
+        }
 
         // Validate the entire batch before any definition reaches the game.
         public string GetRejection(ToolActionCommand cmd)
@@ -28,7 +41,27 @@ namespace CS2M.Systems
                 return "Missing tool definitions";
             }
 
-            bool hasCourse = false;
+            // After repeated divergence, require an identity for every dependency. The
+            // replay system checks those identities against live entities before applying.
+            const uint delete = (uint)Game.Tools.CreationFlags.Delete;
+            bool deleting = cmd.Definitions.Exists(d => d != null && (d.Flags & delete) != 0);
+            bool requireReferences = ConsecutiveMismatches >= 2 || deleting;
+            HashSet<ulong> references = null;
+            if (requireReferences && cmd.References != null && cmd.References.Count > 0)
+            {
+                references = new HashSet<ulong>();
+                foreach (EntityNetIdBinding reference in cmd.References)
+                {
+                    if (reference == null || reference.NetId == 0 || string.IsNullOrWhiteSpace(reference.CanonicalKey) ||
+                        !references.Add(reference.NetId))
+                    {
+                        return "Invalid or duplicate tool reference";
+                    }
+                }
+            }
+
+            bool Missing(ulong id) => id != 0 && references?.Contains(id) != true;
+
             foreach (SerializedToolDefinition definition in cmd.Definitions)
             {
                 if (definition == null)
@@ -36,10 +69,21 @@ namespace CS2M.Systems
                     return "Null tool definition";
                 }
 
+                if ((definition.Flags & delete) != 0)
+                {
+                    if (definition.OriginalNetId == 0) return "Cannot delete without an original target";
+                    if (definition.MissingDeleteDependency) return "Unregistered dependency in demolition";
+                }
+
+                if (requireReferences && (Missing(definition.OriginalNetId) || Missing(definition.OwnerNetId) ||
+                                          Missing(definition.AttachedNetId)))
+                {
+                    return "Missing tool target identity";
+                }
+
                 NetCourseDto course = definition.NetCourse;
                 if (course == null) continue;
 
-                hasCourse = true;
                 if (definition.Prefab?.IsValid != true && definition.OriginalNetId == 0)
                 {
                     return "Network course has no valid prefab or original entity";
@@ -54,11 +98,19 @@ namespace CS2M.Systems
                 {
                     return "Non-finite network course geometry";
                 }
+
+                if (course.Length < 0)
+                {
+                    return "Negative network course length";
+                }
+
+                if (requireReferences && (Missing(course.Start.EntityNetId) || Missing(course.End.EntityNetId)))
+                {
+                    return "Missing course endpoint identity";
+                }
             }
 
-            return hasCourse && ConsecutiveMismatches >= 2
-                ? "Network course blocked after repeated world checksum mismatches"
-                : null;
+            return null;
         }
 
         private static bool IsFinite(NetCourseDto c) =>

@@ -92,6 +92,7 @@ namespace CS2M.Systems
 
         public int RegisteredCount => _entityToNetId.Count;
         public ulong NextNetId => _nextNetId;
+        internal event Action SnapshotWritten;
 
         protected override void OnCreate()
         {
@@ -312,29 +313,23 @@ namespace CS2M.Systems
             return added;
         }
 
-        /// <summary>
-        ///     Collects newly Created persistent entities in canonical order.
-        /// </summary>
-        public List<Entity> GetCanonicalCreatedEntities()
+        // Called before the game's normal cleanup. Visit only this frame's deletes and
+        // creations here. Saves and checksums already remove any older stale entries.
+        public List<(Entity entity, string key)> CollectCreated()
         {
+            PurgeMarkedDeletedFast();
             using NativeArray<Entity> entities = _createdQuery.ToEntityArray(Allocator.Temp);
-            var list = new List<(Entity entity, string sortKey)>(entities.Length);
-
+            var results = new List<(Entity entity, string key)>(entities.Length);
             for (int i = 0; i < entities.Length; i++)
             {
                 Entity e = entities[i];
-                list.Add((e, BuildCanonicalSortKey(e)));
+                results.Add((e, BuildCanonicalSortKey(e)));
             }
-
-            list.Sort((a, b) => string.CompareOrdinal(a.sortKey, b.sortKey));
-            var result = new List<Entity>(list.Count);
-            foreach ((Entity e, string _) in list)
-            {
-                result.Add(e);
-            }
-
-            return result;
+            ToolBindingMatcher.RefineDuplicates(results, Describe);
+            return results;
         }
+
+        internal string Describe(Entity e) => ToolEntityIdentity.Describe(EntityManager, e, _prefabTable);
 
         public string GetCanonicalKey(Entity e)
         {
@@ -354,7 +349,27 @@ namespace CS2M.Systems
             int qx = (int)math.round(pos.x * 100f);
             int qy = (int)math.round(pos.y * 100f);
             int qz = (int)math.round(pos.z * 100f);
-            return $"{prefabName}|{qx:D9}|{qy:D9}|{qz:D9}";
+            // A node, a segment and a lane-side object can share a prefab and center.
+            // Use geometry to distinguish coincident objects before trying nearby positions.
+            string shape = string.Empty;
+            if (EntityManager.HasComponent<Block>(e))
+            {
+                var block = EntityManager.GetComponentData<Block>(e);
+                shape = FormattableString.Invariant($"z{block.m_Size.x},{block.m_Size.y},{(int)math.round(block.m_Direction.x * 10)},{(int)math.round(block.m_Direction.y * 10)}");
+            }
+            else if (EntityManager.HasComponent<Edge>(e) && EntityManager.HasComponent<Game.Net.Curve>(e))
+            {
+                var curve = EntityManager.GetComponentData<Game.Net.Curve>(e).m_Bezier;
+                float3 d = curve.d - curve.a;
+                shape = FormattableString.Invariant($"e{(int)math.round(d.x)},{(int)math.round(d.z)}");
+            }
+            else if (EntityManager.HasComponent<Transform>(e))
+            {
+                float3 forward = math.forward(EntityManager.GetComponentData<Transform>(e).m_Rotation);
+                shape = FormattableString.Invariant($"t{(int)math.round(forward.x * 10)},{(int)math.round(forward.z * 10)}");
+            }
+            byte kind = ClassifyEntity(e);
+            return ToolBindingMatcher.PositionKey($"{kind}|{shape}|{prefabName}", qx, qy, qz);
         }
 
         private float3 GetEntityPosition(Entity e)
@@ -389,6 +404,17 @@ namespace CS2M.Systems
             if (EntityManager.HasComponent<Position>(e))
             {
                 return EntityManager.GetComponentData<Position>(e).m_Position;
+            }
+
+            if (EntityManager.HasBuffer<Game.Areas.Node>(e))
+            {
+                var nodes = EntityManager.GetBuffer<Game.Areas.Node>(e, true);
+                if (nodes.Length > 0)
+                {
+                    double3 sum = default;
+                    for (int i = 0; i < nodes.Length; ++i) sum += (double3)nodes[i].m_Position;
+                    return (float3)(sum / nodes.Length);
+                }
             }
 
             return float3.zero;
@@ -540,6 +566,7 @@ namespace CS2M.Systems
                 writer.Write(kv.Key);
             }
 
+            SnapshotWritten?.Invoke();
             Log.Debug($"[NetRegistry] Serialized {_entityToNetId.Count} entities (nextId={_nextNetId}).");
         }
 
@@ -574,7 +601,7 @@ namespace CS2M.Systems
                 }
             }
 
-            Log.Info($"[NetRegistry] Deserialized {_entityToNetId.Count} entities (nextId={_nextNetId}).");
+            Log.Info($"[NetRegistry] Deserialized {_entityToNetId.Count}/{count} entities (nextId={_nextNetId}).");
         }
 
         public List<ulong> GetRecentEdgeNetIds(int max)

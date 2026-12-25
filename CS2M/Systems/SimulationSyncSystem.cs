@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 using CS2M.API.Commands;
 using CS2M.API.Helpers;
 using CS2M.API.Networking;
@@ -21,7 +20,7 @@ namespace CS2M.Systems
     {
         private const float SpeedEpsilon = 0.01f;
         private const uint HeartbeatIntervalFrames = 30u;
-        private const uint ChecksumIntervalFrames = 300u;
+        private const long ChecksumIntervalMs = 5000;
         private const int MaxClientLeadFrames = 12;
 
         private SimulationSystem _simulationSystem;
@@ -35,7 +34,7 @@ namespace CS2M.Systems
         private bool _joinBarrierActive;
         private bool _throttledByServerFrame;
         private uint _lastHeartbeatSentFrame;
-        private uint _lastChecksumSentFrame;
+        private readonly System.Diagnostics.Stopwatch _checksumClock = System.Diagnostics.Stopwatch.StartNew();
         private uint _lastServerFrame;
 
         protected override void OnCreate()
@@ -76,12 +75,11 @@ namespace CS2M.Systems
 
         private void UpdateServer()
         {
-            bool anyPeerLoading = NetworkInterface.Instance.PlayerListConnected.Any(p =>
-                p is RemotePlayer &&
-                (p.PlayerStatus == PlayerStatus.DOWNLOADING_MAP || p.PlayerStatus == PlayerStatus.LOADING_MAP));
-
-            if (anyPeerLoading)
+            if (NetworkInterface.Instance.IsTransferringWorld)
             {
+                if (_joinBarrierActive && _simulationSystem.selectedSpeed != 0f)
+                    SetSpeedInternally(0f);
+
                 if (!_joinBarrierActive)
                 {
                     _joinBarrierActive = true;
@@ -161,12 +159,14 @@ namespace CS2M.Systems
                 });
             }
 
-            if (frame >= _lastChecksumSentFrame + ChecksumIntervalFrames && _registry != null)
+            if (_checksumClock.ElapsedMilliseconds >= ChecksumIntervalMs && _registry != null &&
+                NetworkInterface.Instance.PlayerListJoined.Count > 1 && ToolSyncState.CanCompareWorld)
             {
-                _lastChecksumSentFrame = frame;
+                _checksumClock.Restart();
                 WorldChecksumReport report = _registry.ComputeWorldChecksum();
                 CommandInternal.Instance.SendToClients(new WorldChecksumCommand
                 {
+                    Revision = NetworkInterface.Instance.Journal.Revision,
                     RegisteredCount = report.RegisteredCount,
                     Hash = report.Hash,
                     FrameIndex = report.FrameIndex,

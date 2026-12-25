@@ -1,11 +1,14 @@
 using Colossal.UI.Binding;
 using CS2M.API;
+using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.Internal;
 using CS2M.Networking;
+using CS2M.Util;
 using Game.UI.InGame;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace CS2M.UI
 {
@@ -47,6 +50,10 @@ namespace CS2M.UI
         public ValueBinding<string> LocalChatMessage { get; }
         public TriggerBinding SendChatMessage { get; }
         public TriggerBinding<string> SetLocalChatMessage { get; }
+        internal ValueBinding<int> ResyncWaitSeconds { get; } = new(Mod.Name, nameof(ResyncWaitSeconds), 0);
+
+        private const int ResyncTimeoutSeconds = 60;
+        private readonly Stopwatch _resyncWait = new();
 
         public override LayoutPosition position => LayoutPosition.Right;
 
@@ -76,6 +83,59 @@ namespace CS2M.UI
             }
         }
 
+        internal void RequestResync() => RequestResync("toolbar");
+
+        private void RequestResync(string source)
+        {
+            Log.Info($"[Resync] Local request from {source}.");
+            var player = NetworkInterface.Instance.LocalPlayer;
+            if (_resyncWait.IsRunning || player.PlayerStatus == PlayerStatus.DOWNLOADING_MAP ||
+                player.PlayerStatus == PlayerStatus.LOADING_MAP)
+                return;
+
+            if (player.PlayerType != PlayerType.CLIENT || player.PlayerStatus != PlayerStatus.PLAYING)
+            {
+                PrintGameMessage("CS2M.UI.Resync.ClientOnly".Translate());
+                return;
+            }
+
+            // Both the button and /resync can fire before the UI receives a binding update.
+            _resyncWait.Restart();
+            ResyncWaitSeconds.Update(ResyncTimeoutSeconds);
+            try
+            {
+                CommandInternal.Instance.SendToServer(new ResyncRequestCommand());
+            }
+            catch (Exception ex)
+            {
+                ResetResyncWait();
+                Log.Error("Failed to request a city reload", ex);
+                PrintGameMessage("CS2M.UI.Resync.Failed".Translate());
+            }
+        }
+
+        internal void ResetResyncWait()
+        {
+            if (!_resyncWait.IsRunning) return;
+            _resyncWait.Reset();
+            ResyncWaitSeconds.Update(0);
+        }
+
+        internal void TickResyncWait()
+        {
+            if (!_resyncWait.IsRunning) return;
+            int seconds = ResyncTimeoutSeconds - (int)(_resyncWait.ElapsedMilliseconds / 1000);
+            if (seconds <= 0)
+            {
+                ResetResyncWait();
+                PrintGameMessage("CS2M.UI.Resync.Timeout".Translate());
+            }
+            else if (seconds != ResyncWaitSeconds.value)
+            {
+                ResyncWaitSeconds.Update(seconds);
+            }
+        }
+
         private void SendMessage()
         {
             string text = (LocalChatMessage.value ?? string.Empty).Trim();
@@ -87,15 +147,7 @@ namespace CS2M.UI
 
             if (text.Equals("/resync", StringComparison.OrdinalIgnoreCase))
             {
-                if (NetworkInterface.Instance.LocalPlayer.PlayerType == API.Networking.PlayerType.CLIENT)
-                {
-                    PrintGameMessage("Requesting full world resync from host...");
-                    CommandInternal.Instance.SendToServer(new ResyncRequestCommand());
-                }
-                else
-                {
-                    PrintGameMessage("Only connected clients can run /resync.");
-                }
+                RequestResync("chat");
                 LocalChatMessage.Update(string.Empty);
                 return;
             }

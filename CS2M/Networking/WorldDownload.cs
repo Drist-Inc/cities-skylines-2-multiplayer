@@ -13,7 +13,7 @@ namespace CS2M.Networking
     internal sealed class WorldDownload
     {
         public const int BlockSize = 32768;
-        private const int HashSize = 32;
+        internal const int HashSize = 32;
 
         private readonly byte[] _manifest;
         private readonly byte[][] _blocks;
@@ -21,6 +21,12 @@ namespace CS2M.Networking
         public int ReceivedBytes { get; private set; }
         public int TotalBytes { get; }
         public bool Complete => ReceivedBytes == TotalBytes;
+
+        internal int Count => _blocks.Length;
+        internal byte[] Manifest => _manifest;
+        internal byte[] GetBlock(int index) => _blocks[index];
+        internal int ExpectedLength(int index) => BlockLength(TotalBytes, index);
+        internal Action<int, byte[]> BlockAccepted { private get; set; }
 
         public static byte[] BuildManifest(IReadOnlyList<byte[]> blocks, int totalBytes)
         {
@@ -100,6 +106,18 @@ namespace CS2M.Networking
                 throw new InvalidDataException($"Checksum mismatch for world block {index}.");
             }
 
+            return Accept(index, block);
+        }
+
+        // The disk cache is optional. Treat damaged slots as missing and fetch them normally.
+        internal bool RestoreBlock(int index, byte[] block, SHA256 sha)
+        {
+            return block.Length == ExpectedLength(index) &&
+                   HashMatches(index, sha.ComputeHash(block), 0) && Accept(index, block);
+        }
+
+        private bool Accept(int index, byte[] block)
+        {
             if (_blocks[index] != null)
             {
                 return false;
@@ -107,6 +125,7 @@ namespace CS2M.Networking
 
             _blocks[index] = block;
             ReceivedBytes += block.Length;
+            BlockAccepted?.Invoke(index, block);
             return true;
         }
 
@@ -146,7 +165,7 @@ namespace CS2M.Networking
             }
         }
 
-        private bool HashMatches(int index, byte[] hashes, int offset)
+        internal bool HashMatches(int index, byte[] hashes, int offset)
         {
             int start = index * HashSize;
             for (int i = 0; i < HashSize; i++)

@@ -83,7 +83,10 @@ namespace CS2M.UI
             AddBinding(_password = new ValueBinding<string>(Mod.Name, "Password", ""));
             AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", "Player"));
 
-            AddBinding(_playerStatus = new ValueBinding<string>(Mod.Name, "PlayerStatus", "INACTIVE"));
+            var player = NetworkInterface.Instance.LocalPlayer;
+            AddBinding(_playerStatus = new ValueBinding<string>(Mod.Name, "PlayerStatus", player.PlayerStatus.ToString()));
+            var isClient = new ValueBinding<bool>(Mod.Name, "IsClient", player.PlayerType == PlayerType.CLIENT);
+            AddBinding(isClient);
             AddBinding(_downloadDone = new ValueBinding<int>(Mod.Name, "DownloadDone", 0));
             AddBinding(_downloadRemaining = new ValueBinding<int>(Mod.Name, "DownloadRemaining", 0));
             AddBinding(_downloadSpeed = new ValueBinding<int>(Mod.Name, "DownloadSpeed", 0));
@@ -93,9 +96,19 @@ namespace CS2M.UI
                 new List<string>(), new ListWriter<string>()));
 
             RegisterChatPanelBindings();
+            RegisterLogExport();
 
-            NetworkInterface.Instance.LocalPlayer.PlayerStatusChangedEvent += (_, status) =>
+            player.PlayerTypeChangedEvent += (_, type) =>
             {
+                isClient.Update(type == PlayerType.CLIENT);
+                if (type != PlayerType.CLIENT) ChatPanel.ResetResyncWait();
+            };
+            player.PlayerStatusChangedEvent += (_, status) =>
+            {
+                if (status != PlayerStatus.PLAYING) ChatPanel.ResetResyncWait();
+                // A resync enters DOWNLOADING_MAP before the cache has supplied a new byte count.
+                if (status == PlayerStatus.DOWNLOADING_MAP || status == PlayerStatus.INACTIVE)
+                    SetLoadProgress(0, 0);
                 _playerStatus.Update(status.ToString());
                 RefreshConnectedPlayers();
                 if (status == PlayerStatus.LOADING_MAP)
@@ -180,6 +193,8 @@ namespace CS2M.UI
             AddBinding(ChatPanel.LocalChatMessage);
             AddBinding(ChatPanel.SendChatMessage);
             AddBinding(ChatPanel.SetLocalChatMessage);
+            AddBinding(ChatPanel.ResyncWaitSeconds);
+            AddBinding(new TriggerBinding(Mod.Name, "RequestResync", ChatPanel.RequestResync));
         }
 
         public void SetLoadProgress(int downloadDone, int downloadRemaining, bool reset = false)

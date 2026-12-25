@@ -7,7 +7,6 @@ using CS2M.API;
 using CS2M.API.Commands;
 using CS2M.API.Networking;
 using CS2M.Commands;
-using CS2M.Commands.ApiServer;
 using CS2M.Commands.Data.Internal;
 using CS2M.Helpers;
 using CS2M.Systems;
@@ -24,6 +23,7 @@ namespace CS2M.Networking
         public delegate void OnPlayerLeft(Player player);
 
         private int _nextTransferId;
+        internal ConstructionJournal Journal { get; } = new();
 
         private static NetworkInterface _instance;
         private int _nextPlayerId = 1;
@@ -39,6 +39,7 @@ namespace CS2M.Networking
         ///     Players actively joined in gameplay.
         /// </summary>
         public List<Player> PlayerListJoined = new();
+        internal bool IsTransferringWorld => PlayerListConnected.Any(p => p is RemotePlayer { Upload: not null });
 
         public NetworkInterface()
         {
@@ -54,6 +55,7 @@ namespace CS2M.Networking
 
         public void ResetPlayerLists()
         {
+            Journal.Clear();
             foreach (var remote in PlayerListConnected.OfType<RemotePlayer>()) remote.Upload?.Cancel();
             PlayerListConnected.Clear();
             PlayerListJoined.Clear();
@@ -114,11 +116,6 @@ namespace CS2M.Networking
         public void SendToServer(CommandBase message)
         {
             LocalPlayer.SendToServer(message);
-        }
-
-        public void SendToApiServer(ApiCommandBase message)
-        {
-            LocalPlayer.SendToApiServer(message);
         }
 
         public void SendToClients(CommandBase message)
@@ -186,10 +183,9 @@ namespace CS2M.Networking
                 try
                 {
                     var world = World.DefaultGameObjectInjectionWorld;
-                    world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
-                        .EnsureAllPersistentEntitiesRegistered();
                     var helper = world.GetOrCreateSystemManaged<SaveLoadHelper>();
-                    var stream = await helper.SaveGame(WorldDownload.BlockSize);
+                    var stream = await helper.SaveGame(WorldDownload.BlockSize,
+                        () => upload.MarkSnapshotWritten(Journal.Revision));
                     if (player.Upload != upload) return;
 
                     var blocks = stream.GetSlices();
@@ -253,15 +249,15 @@ namespace CS2M.Networking
                 return;
             }
 
-            if (player.Upload?.Id != transferId || !player.Upload.Ready) return;
-            player.Upload.Cancel();
-            player.Upload = null;
-            if (!PlayerListJoined.Contains(player))
-            {
-                PlayerListJoined.Add(player);
-            }
+            // Queue the backlog on the same ordered channel as live commands, before
+            // advertising the player as joined or releasing the simulation barrier.
+            if (!player.FinishWorldTransfer(transferId, out int sent)) return;
+            player.JoinedThrough = Journal.Revision;
+            player.ReplayCooldown.Reset();
+            Log.Info($"[WorldTransfer] #{transferId} sent {sent} construction actions after map load.");
+            if (PlayerListJoined.Contains(player)) return;
+            PlayerListJoined.Add(player);
 
-            player.SetStatus(PlayerStatus.PLAYING);
             Log.Info($"Player '{player.Username}' (PlayerId={player.PlayerId}) finished loading and joined gameplay.");
             Chat.Instance?.PrintGameMessage($"{player.Username} joined the game.");
 

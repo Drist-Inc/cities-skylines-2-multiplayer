@@ -9,6 +9,7 @@ namespace CS2M.Commands.Data.Tools
     public class EntityNetIdBindCommand : CommandBase
     {
         public uint ActionSeq { get; set; }
+        public long Revision { get; set; }
         public List<EntityNetIdBinding> Bindings { get; set; } = new();
     }
 }

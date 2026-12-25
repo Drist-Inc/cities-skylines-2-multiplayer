@@ -1,43 +1,39 @@
-# CS2M — Cities: Skylines II Multiplayer
+# CS2M — Cities: Skylines II Multiplayer 1.2.1
 
-Co-op multiplayer mod for **Cities: Skylines II** using a listen-server architecture over LiteNetLib (UDP), MessagePack serialization, and unified Unity DOTS/ECS synchronization.
+CS2M lets players build and manage one city together. The host runs the city and shares construction, zoning, budgets, policies, simulation speed and pause over UDP. In-game chat, colored cursors and temporary road and building previews help players coordinate.
 
-## Features
+[Подключение, синхронизация строительства и восстановление на русском](docs/construction-sync.ru.md)
 
-- **Multiplayer Networking & Fast World Transfer**
-  - Direct connect (LAN / IP / VPN) and NAT hole-punching fallback on UDP port `4230` (configurable), optional server password, and multi-player server relay.
-  - Separate gameplay and cursor channels. City downloads use one to four reliable channels, depending on latency and loss. Each 32 KiB block uses LZ4 only when it reduces the payload.
-  - If a download is interrupted, reconnect to the same address and port (or token) within five minutes without closing the game. The client keeps one partial save in memory and reuses blocks whose index, length and SHA-256 match the host's new snapshot.
-  - The simulation pauses during joins. Translations are loaded directly from `lang/*.json`.
-- **Unified ECS World & Tool Synchronization**
-  - Captures and replays `CreationDefinition` actions natively through the game's `Modification` + `ApplyTool` pipeline with server-authoritative `NetId` bindings (`NetworkEntityRegistrySystem`).
-  - Synchronizes roads, highways, bridges, tunnels, transit tracks, pipes, power lines, upgrades, buildings, sub-upgrades, props, trees, bulldozing, zoning/dezoning, districts/areas, transit routes, and terrain brushes.
-- **Full City Management Synchronization**
-  - Taxes (area, residential job level, commercial/industrial/office resources), service budgets, service fees, loans, development tree unlocks, map tile purchases, city/district/building/route policies (including ticket prices, vehicle counts, building toggles, emptying, day/night schedules), service district assignments, transit vehicle models, route colors/deletion, and custom names.
-- **Simulation, UX & Desync Recovery**
-  - Synchronized game speed/pause, frame-lead throttling, authoritative treasury and weather/climate sync, in-game chat, live remote player cursors via `OverlayRenderSystem`, periodic `O(N)` world checksum checks, and live `/resync` chat command.
+## Install on Windows
 
-## Installation (Windows)
+**Update the host and every client to the same 1.2.1 build.** Game versions and the sets of required DLCs and mods must also match.
 
-Install the same build on the host and all clients. The 1.1.0 map protocol requires all players to update together.
+1. Back up the host's city and close the game.
+2. Extract the `CS2M` folder from `CS2M-1.2.1-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that the DLL is at `Mods\CS2M\CS2M.dll`.
+3. Start the game. The host loads a city and opens **Multiplayer** from the pause menu. Set a name, UDP port (default `4230`) and optional password, then start the server.
+4. Clients open **Multiplayer** from the main menu. Use distinct player names and enter the host's IP and UDP port in separate fields.
 
-1. Download the latest `CS2M-*-win-x64.zip` from Releases.
-2. Extract the `CS2M` folder into:
-   ```text
-   %USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods\CS2M
-   ```
-3. Launch **Cities: Skylines II** — no additional mod dependencies are required.
-4. Ensure UDP port `4230` (or your chosen port) is allowed through Windows Firewall on the host machine.
+CS2M connects directly without a NAT traversal API. Allow incoming traffic on the chosen UDP port in the host firewall.
 
-## Building from Source
+| Network | Address for clients |
+| --- | --- |
+| LAN | Host's local IP |
+| Radmin VPN or Hamachi | Host's virtual IP in the same VPN network |
+| Public IP | Host's public IP. If a router handles NAT, forward the UDP port to the host PC. With carrier-grade NAT, use a VPN. |
 
-### Prerequisites
-- [.NET 8 SDK](https://dotnet.microsoft.com/) (targets `net472` for the mod and `net8.0;net472` for tests)
-- [Node.js 20+](https://nodejs.org/) for `CS2M.UI`
-- Local installation of **Cities: Skylines II** (for `Cities2_Data/Managed/*.dll` reference assemblies)
+## Synchronization and recovery
 
-### Configure Managed Assembly Path
-Pass `-p:CSII_MANAGED_PATH="..."` to `dotnet build`, or create a gitignored `Directory.Build.props.user` in the repository root:
+- Moving cursors use smoothing. A road preview shows up to 14 segments in the player's color and expires if updates stop. Building previews show the rotated lot and its front edge. Only a separate construction action can change the city.
+- The host numbers construction actions and keeps a rolling journal limited to 512 entries and 16 MiB. Clients request missing revisions and compare the object registry in the background at matching revisions. On a mismatch the client compares pages of host IDs and requests details for missing bindings. It will only bind an existing unregistered entity when the match is unique. A separate 16 MiB queue per joining client holds edits made during loading. Overflow disconnects that client.
+- City downloads use one to four reliable channels and 32 KiB blocks, with LZ4 when smaller. A local disk cache of up to 256 MiB survives restarts. On the next download, the client discards cache files older than 24 hours and reuses blocks matching the host's index, length and SHA-256.
+- After network loss during play or download, the client makes up to four reconnect attempts with successive delays of 2, 5, 10 and 20 seconds. After a game crash, restart and reconnect manually.
+- If construction diverges or history runs out, stop building and click **Resync** using the circular arrow just below the client's chat icon or type `/resync`. **Reloading the host's city discards unconfirmed local edits.** Check the result before rebuilding anything. Keep separate host saves in case the host's city is already affected.
+
+For diagnostics, choose **Export logs** in the host or join menu and select a local ZIP destination. Review the logs for player names, IP addresses and file paths before sharing.
+
+## Build from source
+
+Use the [.NET 8 SDK](https://dotnet.microsoft.com/), [Node.js 20+](https://nodejs.org/) and the game's local `Cities2_Data/Managed` reference assemblies. Set the `CSII_MANAGED_PATH` environment variable or create a local `Directory.Build.props.user` in the repository root.
 
 ```xml
 <Project>
@@ -47,18 +43,18 @@ Pass `-p:CSII_MANAGED_PATH="..."` to `dotnet build`, or create a gitignored `Dir
 </Project>
 ```
 
-### Build, Test & Package
+The packaging scripts build the mod and UI, run the tests and write the Windows ZIP to `dist`. Windows runs the `net8.0` and `net472` suites. Linux and macOS run `net8.0`.
 
-**Windows (PowerShell):**
+### Windows PowerShell
+
 ```powershell
-.\scripts\package-release.ps1 -Configuration Release -Version 1.1.0
+.\scripts\package-release.ps1 -Configuration Release -Version 1.2.1
 ```
 
-**Linux / macOS (cross-compile & test):**
+### Linux or macOS
+
 ```bash
-dotnet build CS2M.sln -c Release -p:SkipUIBuild=true
-dotnet test CS2M.Test/CS2M.Test.csproj -c Release -f net8.0 --no-build
-./scripts/package-release.sh 1.1.0
+./scripts/package-release.sh 1.2.1
 ```
 
 ## License

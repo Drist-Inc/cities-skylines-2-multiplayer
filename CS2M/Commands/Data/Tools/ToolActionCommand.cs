@@ -8,6 +8,7 @@ namespace CS2M.Commands.Data.Tools
     {
         public ulong NetId { get; set; }
         public string CanonicalKey { get; set; }
+        public string Detail { get; set; }
     }
 
     public class CoursePosDto
@@ -161,6 +162,9 @@ namespace CS2M.Commands.Data.Tools
         public ulong OriginalNetId { get; set; }
         public ulong OwnerNetId { get; set; }
         public ulong AttachedNetId { get; set; }
+        // Zero normally means an optional reference. Preserve the difference when
+        // a real demolition dependency could not be translated on the sender.
+        public bool MissingDeleteDependency { get; set; }
         public uint Flags { get; set; }
         public int RandomSeed { get; set; }
 
@@ -180,6 +184,8 @@ namespace CS2M.Commands.Data.Tools
     /// </summary>
     public class ToolActionCommand : CommandBase
     {
+        public long Revision { get; set; }
+        public List<EntityNetIdBinding> References { get; set; } = new();
         public uint ActionSeq { get; set; }
         public string ToolName { get; set; }
         public List<SerializedToolDefinition> Definitions { get; set; } = new();

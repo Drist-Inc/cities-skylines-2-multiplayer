@@ -1,7 +1,6 @@
-﻿using System.Reflection;
+using System.Reflection;
 using Colossal.IO.AssetDatabase;
 using CS2M.Commands;
-using CS2M.Commands.ApiServer;
 using CS2M.Helpers;
 using CS2M.Mods;
 using CS2M.Networking;
@@ -65,7 +64,6 @@ namespace CS2M
             Log.Info("Configured and initialised mod settings");
 
             CommandInternal.Instance = new CommandInternal();
-            ApiCommand.Instance = new ApiCommand();
 
             NetDebug.Logger = new NetLogWrapper();
 
@@ -83,10 +81,13 @@ namespace CS2M
 
             updateSystem.UpdateBefore<NetworkingSystem>(SystemUpdatePhase.PreSimulation);
             updateSystem.UpdateAfter<SimulationSyncSystem>(SystemUpdatePhase.PreSimulation);
+            updateSystem.UpdateBefore<PreToolNetworkSystem>(SystemUpdatePhase.PreTool);
             updateSystem.UpdateAfter<ToolSyncReplaySystem>(SystemUpdatePhase.PostTool);
             updateSystem.UpdateBefore<ToolSyncCaptureSystem>(SystemUpdatePhase.ApplyTool);
             updateSystem.UpdateBefore<ToolSyncCommitSystem>(SystemUpdatePhase.ModificationEnd);
             updateSystem.UpdateAt<PlayerCursorSystem>(SystemUpdatePhase.Rendering);
+            updateSystem.UpdateAt<RoadPreviewSystem>(SystemUpdatePhase.Rendering);
+            updateSystem.UpdateAt<BuildingPreviewSystem>(SystemUpdatePhase.Rendering);
             updateSystem.UpdateAt<UISystem>(SystemUpdatePhase.UIUpdate);
 
             // Optional opt-in local E2E test pipe (active only when CS2M_TEST_PIPE env var is set)

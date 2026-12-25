@@ -17,16 +17,56 @@ namespace CS2M.Networking
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly CancellationTokenSource _stop = new();
         private int _bitmapLength;
+        // Only the main thread records and delivers edits. The map sender runs separately.
+        private readonly Queue<byte[]> _edits = new();
+        private const int MaxEditBytes = 16 * 1024 * 1024;
+        private int _queuedBytes;
+        private bool _snapshotWritten;
+        public long SnapshotRevision { get; private set; }
 
         public int Id { get; }
         public bool Ready => _have.Task.Status == TaskStatus.RanToCompletion;
 
         public WorldUpload(int id) => Id = id;
 
+        public void MarkSnapshotWritten(long revision = 0)
+        {
+            if (_snapshotWritten) return;
+            SnapshotRevision = revision;
+            _snapshotWritten = true;
+        }
+
+        public bool QueueEdit(byte[] packet)
+        {
+            // Until the registry is serialized, committed edits are part of the save.
+            if (!_snapshotWritten || _stop.IsCancellationRequested) return true;
+            if (packet.Length > MaxEditBytes - _queuedBytes) return false;
+            _edits.Enqueue(packet);
+            _queuedBytes += packet.Length;
+            return true;
+        }
+
+        public bool Finish(int transferId, Action<byte[]> send, out int sent)
+        {
+            sent = 0;
+            if (transferId != Id || !Ready || !_snapshotWritten || _stop.IsCancellationRequested)
+                return false;
+
+            while (_edits.Count > 0)
+            {
+                send(_edits.Dequeue());
+                sent++;
+            }
+            Cancel();
+            return true;
+        }
+
         public void Cancel()
         {
             _stop.Cancel();
             _have.TrySetCanceled();
+            _edits.Clear();
+            _queuedBytes = 0;
         }
 
         public void AcceptHave(WorldTransferCommand cmd)
@@ -47,6 +87,7 @@ namespace CS2M.Networking
             return new WorldTransferCommand
             {
                 Kind = WorldTransferKind.Manifest,
+                SnapshotRevision = SnapshotRevision,
                 TransferId = Id,
                 TotalBytes = length,
                 Payload = hashes

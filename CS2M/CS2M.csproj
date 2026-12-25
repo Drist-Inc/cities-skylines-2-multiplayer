@@ -1,12 +1,12 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <OutputType>Library</OutputType>
         <TargetFramework>net472</TargetFramework>
-        <Version>1.1.1</Version>
+        <Version>1.2.1</Version>
         <FileVersion>$(Version).0</FileVersion>
-        <!-- The multiplayer handshake uses AssemblyVersion. This patch keeps the 1.1.0 protocol. -->
-        <AssemblyVersion>1.1.0.0</AssemblyVersion>
+        <!-- Building previews and binding inventory messages require both peers to upgrade. -->
+        <AssemblyVersion>1.2.1.0</AssemblyVersion>
         <Configurations>Debug;Release</Configurations>
 
         <!--The file where mod information which is required for publishing mod on PDX mods are stored-->
@@ -21,6 +21,7 @@
     <Import Project="$(CSII_TOOLPATH)\Mod.targets" Condition="'$(HasModdingToolchain)' == 'true' And Exists('$(CSII_TOOLPATH)/Mod.targets')"/>
 
     <ItemGroup>
+        <Reference Include="System.IO.Compression" Condition="'$(TargetFramework)' == 'net472'" Private="false" />
         <Reference Include="Colossal.UI.Binding">
             <Private>false</Private>
         </Reference>

@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using CS2M.API;
@@ -7,32 +8,35 @@ using CS2M.API.Commands;
 using CS2M.API.Helpers;
 using CS2M.API.Networking;
 using CS2M.Commands;
-using CS2M.Commands.ApiServer;
 using CS2M.Commands.Data.Internal;
+using CS2M.Commands.Data.Tools;
 using CS2M.Commands.Handler.Internal;
 using CS2M.Util;
 using LiteNetLib;
-using Timer = System.Timers.Timer;
 
 namespace CS2M.Networking
 {
     public class NetworkManager
     {
-        private const string ConnectionKey = "CSM";
+        // MessagePack subtype IDs can change when a command is added. Reject a different
+        // protocol before either side tries to deserialize the first handshake command.
+        private static readonly string ConnectionKey = "CSM/" + VersionUtil.GetModVersion();
         // Gameplay (0), first map lane (1), transient updates (2), additional map lanes (3..5).
         private const int ChannelCount = 2 + WorldTransferPacer.MaxLanes;
         private const int DefaultDisconnectTimeoutMs = 60000;
         private const int FastUpdateTimeMs = 1;
 
+        private const int HandshakeTimeoutMs = 10000;
         private readonly NetManager _netManager;
-        private readonly ApiServer _apiServer;
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        private readonly List<(NetPeer Peer, long Deadline)> _pendingHandshakes = new();
         private ConnectionConfig _connectionConfig;
         private IPEndPoint _connectEndpoint;
-        private Timer _timeout;
-        private bool _pollNatEvent;
+        private NetPeer _serverPeer;
+        private long _connectDeadline;
+        private bool _isServer;
+        private bool _stopped;
 
-        public event OnNatHolePunchSuccessful NatHolePunchSuccessfulEvent;
-        public event OnNatHolePunchFailed NatHolePunchFailedEvent;
         public event OnClientConnectSuccessful ClientConnectSuccessfulEvent;
         public event OnClientConnectFailed ClientConnectFailedEvent;
         public event OnClientDisconnect ClientDisconnectEvent;
@@ -42,8 +46,6 @@ namespace CS2M.Networking
             EventBasedNetListener listener = new EventBasedNetListener();
             _netManager = new NetManager(listener)
             {
-                NatPunchEnabled = true,
-                UnconnectedMessagesEnabled = true,
                 MtuDiscovery = true,
                 AutoRecycle = true,
                 EnableStatistics = true,
@@ -52,7 +54,6 @@ namespace CS2M.Networking
                 DisconnectTimeout = DefaultDisconnectTimeoutMs,
                 UpdateTime = FastUpdateTimeMs,
             };
-            _apiServer = new ApiServer(_netManager);
 
             listener.NetworkReceiveEvent += ListenerOnNetworkReceiveEvent;
             listener.NetworkErrorEvent += ListenerOnNetworkErrorEvent;
@@ -62,182 +63,37 @@ namespace CS2M.Networking
             listener.ConnectionRequestEvent += ListenerOnConnectionRequestEvent;
         }
 
-        private static bool IsLocalOrLanAddress(IPAddress address)
+        public bool InitConnect(ConnectionConfig connectionConfig)
         {
-            if (IPAddress.IsLoopback(address))
-            {
-                return true;
-            }
+            if (_stopped || _connectionConfig != null || connectionConfig == null ||
+                !connectionConfig.TryGetEndPoint(out _connectEndpoint))
+                return false;
 
-            if (address.AddressFamily == AddressFamily.InterNetwork)
-            {
-                byte[] b = address.GetAddressBytes();
-                if (b[0] == 10) return true;
-                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
-                if (b[0] == 192 && b[1] == 168) return true;
-                if (b[0] == 169 && b[1] == 254) return true;
-            }
-
+            _connectionConfig = connectionConfig;
+            if (_netManager.Start()) return true;
+            Log.Error("The client failed to start.");
+            Stop();
             return false;
         }
 
-        private void ClearTimeout()
-        {
-            if (_timeout != null)
-            {
-                _timeout.Stop();
-                _timeout.Dispose();
-                _timeout = null;
-            }
-        }
-
-        public bool InitConnect(ConnectionConfig connectionConfig)
-        {
-            Log.Trace("NetworkManager: InitConnect");
-
-            if (connectionConfig.IsTokenBased())
-            {
-                Log.Info($"Initialize connect to server {connectionConfig.Token}...");
-            }
-            else
-            {
-                Log.Info($"Initialize connect to server at {connectionConfig.HostAddress}:{connectionConfig.Port}...");
-            }
-
-            _connectionConfig = connectionConfig;
-
-            bool result = _netManager.Start();
-            if (!result)
-            {
-                Log.Error("The client failed to start.");
-                return false;
-            }
-
-            return true;
-        }
-
-        public bool SetupNatConnect()
-        {
-            Log.Trace("NetworkManager: Setting up connect");
-
-            IPEndPoint directEndpoint = null;
-            if (!_connectionConfig.IsTokenBased())
-            {
-                try
-                {
-                    directEndpoint = IPUtil.CreateIPEndPoint(_connectionConfig.HostAddress, _connectionConfig.Port);
-                }
-                catch
-                {
-                    return false;
-                }
-
-                // Skip NAT hole-punch wait for loopback and LAN targets
-                if (directEndpoint != null && IsLocalOrLanAddress(directEndpoint.Address))
-                {
-                    Log.Debug($"Local/LAN target {directEndpoint}, using immediate direct connect.");
-                    _pollNatEvent = false;
-                    _connectEndpoint = directEndpoint;
-                    return true;
-                }
-            }
-
-            _pollNatEvent = true;
-
-            EventBasedNatPunchListener natPunchListener = new EventBasedNatPunchListener();
-            ClearTimeout();
-            _timeout = new Timer
-            {
-                Interval = 5000,
-                AutoReset = false
-            };
-            _timeout.Elapsed += (sender, args) =>
-            {
-                Log.Debug("NAT hole punch failed, trying direct connect");
-                _pollNatEvent = false;
-                _connectEndpoint = directEndpoint;
-                NatHolePunchFailedEvent?.Invoke();
-            };
-
-            natPunchListener.NatIntroductionSuccess += (point, type, token) =>
-            {
-                Log.Debug($"NAT hole punch successful ({point.Address}:{point.Port})");
-                _pollNatEvent = false;
-                _connectEndpoint = point;
-                bool? eventResult = NatHolePunchSuccessfulEvent?.Invoke();
-                if (eventResult != null && eventResult.Value)
-                {
-                    ClearTimeout();
-                }
-            };
-
-            string connect = "";
-            if (_connectionConfig.IsTokenBased())
-            {
-                connect = "token:" + _connectionConfig.Token;
-            }
-            else if (directEndpoint != null)
-            {
-                connect = "ip:" + directEndpoint.Address;
-            }
-
-            _netManager.NatPunchModule.Init(natPunchListener);
-            try
-            {
-                Log.Trace("NetworkManager: Start NAT hole punch");
-                _netManager.NatPunchModule.SendNatIntroduceRequest(
-                    IPUtil.CreateIP4EndPoint(Mod.Instance.Settings.ApiServer, Mod.Instance.Settings.GetApiServerPort()),
-                    connect);
-                _timeout.Start();
-            }
-            catch (Exception e)
-            {
-                Log.Warn(
-                    $"Could not send NAT introduction request to API server at {Mod.Instance.Settings.ApiServer}:{Mod.Instance.Settings.ApiServerPort}: {e}");
-                _pollNatEvent = false;
-                _connectEndpoint = directEndpoint;
-                NatHolePunchFailedEvent?.Invoke();
-            }
-
-            return true;
-        }
-
-        public bool IsDirectEndpointReady => _connectEndpoint != null && !_pollNatEvent;
-
         public bool Connect()
         {
-            if (_connectEndpoint == null)
-            {
-                Log.Error("No valid endpoint to connect to.");
-                return false;
-            }
+            if (_stopped || _connectEndpoint == null || _serverPeer != null) return false;
 
-            Log.Debug($"Connect to {_connectEndpoint.Address}:{_connectEndpoint.Port}");
-
+            Log.Debug($"Connecting directly to {_connectEndpoint}");
             try
             {
-                ClearTimeout();
-                _timeout = new Timer
-                {
-                    Interval = 10000,
-                    AutoReset = false
-                };
-                _timeout.Elapsed += (sender, args) =>
-                {
-                    Log.Debug($"Connect to {_connectEndpoint.Address}:{_connectEndpoint.Port} timed out");
-                    ClientConnectFailedEvent?.Invoke();
-                };
+                _serverPeer = _netManager.Connect(_connectEndpoint, ConnectionKey);
+                if (_serverPeer == null) return false;
 
-                _netManager.Connect(_connectEndpoint, ConnectionKey);
-                _timeout.Start();
+                _connectDeadline = _clock.ElapsedMilliseconds + HandshakeTimeoutMs;
+                return true;
             }
             catch (Exception ex)
             {
-                Log.Error($"Failed to connect to {_connectEndpoint.Address}:{_connectEndpoint.Port}", ex);
+                Log.Error($"Failed to connect to {_connectEndpoint}", ex);
                 return false;
             }
-
-            return true;
         }
 
         public string GetConnectionPassword()
@@ -257,6 +113,8 @@ namespace CS2M.Networking
         private void ListenerOnNetworkReceiveEvent(NetPeer peer, NetPacketReader reader, byte channel,
             DeliveryMethod deliveryMethod)
         {
+            if (_stopped || (!_isServer && !ReferenceEquals(peer, _serverPeer))) return;
+
             try
             {
                 byte[] payload = reader.GetRemainingBytes();
@@ -285,29 +143,31 @@ namespace CS2M.Networking
 
                 if (command is PreconditionsCheckCommand preconditionsCmd)
                 {
-                    if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
+                    if (_isServer)
                     {
                         ((PreconditionsCheckHandler)handler).HandleOnServer(preconditionsCmd, peer);
                     }
                     return;
                 }
 
-                bool isServer = NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER;
-                RemotePlayer senderPlayer = null;
-                if (isServer)
+                if (_isServer)
                 {
-                    senderPlayer = NetworkInterface.Instance.GetPlayerByPeer(peer);
+                    RemotePlayer senderPlayer = NetworkInterface.Instance.GetPlayerByPeer(peer);
                     if (senderPlayer == null)
                     {
                         Log.Warn($"Ignoring {command.GetType().Name} from unregistered peer {peer.Id}");
                         return;
                     }
 
-                    if (!handler.AllowBeforeJoined && !NetworkInterface.Instance.IsPeerJoined(peer))
+                    if (!handler.AllowBeforeJoined &&
+                        (senderPlayer.Upload != null || !NetworkInterface.Instance.IsPeerJoined(peer)))
                     {
                         Log.Warn($"Ignoring {command.GetType().Name} from peer {peer.Id} before join completion");
                         return;
                     }
+
+                    if (command is SpeedPauseCommand && NetworkInterface.Instance.IsTransferringWorld)
+                        return;
 
                     // Always enforce authoritative sender id on server
                     command.SenderId = senderPlayer.PlayerId;
@@ -322,7 +182,7 @@ namespace CS2M.Networking
                     }
                 }
 
-                if (isServer && handler.RelayOnServer)
+                if (!_stopped && _isServer && handler.RelayOnServer)
                 {
                     RelayToOtherJoinedClients(command, peer, handler.Channel);
                 }
@@ -335,6 +195,12 @@ namespace CS2M.Networking
 
         public void RelayToOtherJoinedClients(CommandBase command, NetPeer excludePeer, DeliveryChannel channel)
         {
+            if (command is ToolActionCommand action)
+            {
+                SendConstruction(action);
+                return;
+            }
+
             List<Player> joined = NetworkInterface.Instance.PlayerListJoined;
             bool hasRecipient = false;
             for (int i = 0; i < joined.Count; i++)
@@ -379,68 +245,59 @@ namespace CS2M.Networking
 
         private void ListenerOnPeerConnectedEvent(NetPeer peer)
         {
+            if (_stopped) return;
+
             Log.Trace($"NetworkManager: OnPeerConnectedEvent [PeerId: {peer.Id}]");
-            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
+            if (_isServer)
             {
-                ClearTimeout();
-                ClientConnectSuccessfulEvent?.Invoke();
+                _pendingHandshakes.Add((peer, _clock.ElapsedMilliseconds + HandshakeTimeoutMs));
             }
-            else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
+            else if (_connectDeadline != 0 && ReferenceEquals(peer, _serverPeer))
             {
-                Timer registrationTimeout = new Timer
-                {
-                    Interval = 10000,
-                    AutoReset = false
-                };
-                registrationTimeout.Elapsed += (sender, args) =>
-                {
-                    registrationTimeout.Dispose();
-                    if (NetworkInterface.Instance.GetPlayerByPeer(peer) == null &&
-                        peer.ConnectionState == ConnectionState.Connected)
-                    {
-                        Log.Warn($"Client peer {peer.Id} did not complete handshake in time. Disconnecting.");
-                        peer.Disconnect();
-                    }
-                };
-                registrationTimeout.Start();
+                _connectDeadline = 0;
+                ClientConnectSuccessfulEvent?.Invoke();
             }
         }
 
         private void ListenerOnPeerDisconnectedEvent(NetPeer peer, DisconnectInfo disconnectInfo)
         {
+            if (_stopped) return;
+
             Log.Info($"NetworkManager: OnPeerDisconnectedEvent [PeerId: {peer.Id}, Reason: {disconnectInfo.Reason}]");
-            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
+            if (_isServer)
             {
-                ClearTimeout();
-                ClientDisconnectEvent?.Invoke();
-            }
-            else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
-            {
+                _pendingHandshakes.RemoveAll(entry => ReferenceEquals(entry.Peer, peer));
                 RemotePlayer player = NetworkInterface.Instance.GetPlayerByPeer(peer);
                 if (player != null)
                 {
                     NetworkInterface.Instance.HandlePlayerDisconnected(player, disconnectInfo.Reason.ToString());
                 }
             }
+            else if (ReferenceEquals(peer, _serverPeer))
+            {
+                _connectDeadline = 0;
+                _serverPeer = null;
+                ClientDisconnectEvent?.Invoke(disconnectInfo.Reason);
+            }
         }
 
         private void ListenerOnNetworkErrorEvent(IPEndPoint endpoint, SocketError socketError)
         {
+            if (_stopped) return;
             string source = endpoint != null ? $"{endpoint.Address}:{endpoint.Port}" : "<Unconnected>";
             Log.Error($"Received an error from {source}. Code: {socketError}");
         }
 
         private void ListenerOnNetworkLatencyUpdateEvent(NetPeer peer, int latency)
         {
-            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
+            if (_stopped) return;
+
+            if (_isServer)
             {
                 RemotePlayer player = NetworkInterface.Instance.GetPlayerByPeer(peer);
-                if (player != null)
-                {
-                    player.Latency = latency;
-                }
+                if (player != null) player.Latency = latency;
             }
-            else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
+            else if (ReferenceEquals(peer, _serverPeer))
             {
                 NetworkInterface.Instance.LocalPlayer.Latency = latency;
             }
@@ -448,29 +305,76 @@ namespace CS2M.Networking
 
         private void ListenerOnConnectionRequestEvent(ConnectionRequest request)
         {
-            Log.Trace("NetworkManager: OnConnectionRequestEvent");
-            request.AcceptIfKey(ConnectionKey);
+            if (_stopped) return;
+            if (_isServer) request.AcceptIfKey(ConnectionKey);
+            else request.Reject();
         }
 
-        public delegate bool OnNatHolePunchSuccessful();
-        public delegate bool OnNatHolePunchFailed();
         public delegate bool OnClientConnectSuccessful();
         public delegate bool OnClientConnectFailed();
-        public delegate bool OnClientDisconnect();
+        public delegate bool OnClientDisconnect(DisconnectReason reason);
+
+        internal void PollGameplay()
+        {
+            if (!_stopped) _netManager.PollEvents();
+        }
 
         public void ProcessEvents()
         {
-            if (_pollNatEvent)
+            // Dispatch queued results before checking the clock, including after a long loading frame.
+            PollGameplay();
+            if (_stopped) return;
+
+            long now = _clock.ElapsedMilliseconds;
+            if (_connectDeadline != 0 && now >= _connectDeadline)
             {
-                _netManager.NatPunchModule.PollEvents();
+                Log.Debug($"Connect to {_connectEndpoint} timed out");
+                Stop();
+                ClientConnectFailedEvent?.Invoke();
+                return;
             }
 
-            _netManager.PollEvents();
-            _apiServer.KeepAlive(_connectionConfig);
+            for (int i = _pendingHandshakes.Count - 1; i >= 0; i--)
+            {
+                var (peer, deadline) = _pendingHandshakes[i];
+                if (now < deadline) continue;
+                _pendingHandshakes.RemoveAt(i);
+
+                if (peer.ConnectionState == ConnectionState.Connected &&
+                    NetworkInterface.Instance.GetPlayerByPeer(peer) == null)
+                {
+                    Log.Warn($"Client peer {peer.Id} did not complete handshake in time. Disconnecting.");
+                    peer.Disconnect();
+                }
+            }
+        }
+
+        // Both host builds and accepted client builds must reach players still loading.
+        private static void SendConstruction(ToolActionCommand command)
+        {
+            var entry = NetworkInterface.Instance.Journal.Append(command, CommandInternal.Instance.Serialize);
+            foreach (var target in NetworkInterface.Instance.PlayerListConnected)
+            {
+                if (target is not RemotePlayer player || player.NetPeer?.ConnectionState != ConnectionState.Connected)
+                    continue;
+
+                var data = player.Upload != null ? entry.Action : entry.ForPlayer(player.PlayerId, player.JoinedThrough);
+                if (!player.DeliverConstruction(data, null))
+                {
+                    Log.Warn($"[WorldTransfer] #{player.Upload.Id} too many pending construction edits. Reconnect for a fresh map.");
+                    player.Disconnect();
+                }
+            }
         }
 
         public void SendToAllClients(CommandBase message)
         {
+            if (message is ToolActionCommand action)
+            {
+                SendConstruction(action);
+                return;
+            }
+
             CommandHandler handler = CommandInternal.Instance.GetCommandHandler(message.GetType());
             bool allowBeforeJoined = handler != null && handler.AllowBeforeJoined;
             List<Player> targets = allowBeforeJoined
@@ -530,13 +434,13 @@ namespace CS2M.Networking
 
         public void SendToServer(CommandBase message)
         {
-            if (_netManager.ConnectedPeersCount == 0)
+            NetPeer server = _serverPeer;
+            if (_stopped || server?.ConnectionState != ConnectionState.Connected)
             {
                 Log.Warn($"Cannot send {message.GetType().Name}: not connected to server");
                 return;
             }
 
-            NetPeer server = _netManager.ConnectedPeerList[0];
             DeliveryChannel channel = CommandInternal.Instance.GetDeliveryChannel(message);
             byte[] data = CommandInternal.Instance.Serialize(message);
             server.Send(data, (byte)channel, GetDeliveryMethod(channel));
@@ -544,14 +448,12 @@ namespace CS2M.Networking
             Log.Debug($"Sending {message.GetType().Name} to server");
         }
 
-        public void SendToApiServer(ApiCommandBase message)
-        {
-            _apiServer.SendCommand(message);
-            Log.Debug($"Sending {message.GetType().Name} to api server");
-        }
-
         public bool StartServer(ConnectionConfig connectionConfig)
         {
+            if (_stopped || _connectionConfig != null || connectionConfig == null || !connectionConfig.HasValidPort)
+                return false;
+
+            _isServer = true;
             _connectionConfig = connectionConfig;
 
             Log.Info($"Attempting to start server on port {_connectionConfig.Port}...");
@@ -572,8 +474,13 @@ namespace CS2M.Networking
 
         public void Stop()
         {
-            ClearTimeout();
-            _pollNatEvent = false;
+            if (_stopped) return;
+
+            // LiteNetLib can still dispatch queued events after a handler stops this session.
+            _stopped = true;
+            _connectDeadline = 0;
+            _serverPeer = null;
+            _pendingHandshakes.Clear();
             _netManager.Stop();
             Log.Info("NetworkManager stopped.");
         }

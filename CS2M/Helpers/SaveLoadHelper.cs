@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Threading.Tasks;
 using Colossal.IO.AssetDatabase;
 using Colossal.Serialization.Entities;
+using CS2M.Systems;
 using Game;
 using Game.SceneFlow;
 using Game.Serialization;
@@ -197,6 +198,7 @@ namespace CS2M.Helpers
     public partial class SaveLoadHelper : GameSystemBase
     {
         private SaveGameSystem _saveGameSystem;
+        private bool _savingWorld;
 
         protected override void OnCreate()
         {
@@ -205,10 +207,10 @@ namespace CS2M.Helpers
             Enabled = false;
         }
 
-        public async Task<SlicedPacketStream> SaveGame(int sliceLength)
+        public async Task<SlicedPacketStream> SaveGame(int sliceLength, Action snapshotWritten = null)
         {
             // See GameManager::Save
-            while (_saveGameSystem.Enabled)
+            while (_savingWorld || _saveGameSystem.Enabled)
             {
                 await Task.Delay(10);
             }
@@ -216,9 +218,13 @@ namespace CS2M.Helpers
             var watch = new Stopwatch();
             watch.Start();
 
+            var registry = World.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            registry.EnsureAllPersistentEntitiesRegistered();
             // Disable auto-save so it doesn't collide with our save process
             bool autoSaveEnabled = SharedSettings.instance.general.autoSave;
             SharedSettings.instance.general.autoSave = false;
+            _savingWorld = true;
+            registry.SnapshotWritten += snapshotWritten;
 
             try
             {
@@ -232,6 +238,8 @@ namespace CS2M.Helpers
             }
             finally
             {
+                registry.SnapshotWritten -= snapshotWritten;
+                _savingWorld = false;
                 SharedSettings.instance.general.autoSave = autoSaveEnabled;
             }
         }

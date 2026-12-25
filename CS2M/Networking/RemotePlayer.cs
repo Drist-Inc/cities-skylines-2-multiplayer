@@ -1,4 +1,5 @@
 ﻿using CS2M.API.Networking;
+using CS2M.API.Commands;
 using LiteNetLib;
 
 namespace CS2M.Networking
@@ -7,6 +8,33 @@ namespace CS2M.Networking
     {
         public NetPeer NetPeer { get; }
         internal WorldUpload Upload { get; set; }
+        internal long JoinedThrough { get; set; }
+        internal uint LastAcceptedAction { get; set; }
+        internal readonly System.Diagnostics.Stopwatch ReplayCooldown = new();
+        internal readonly System.Diagnostics.Stopwatch BindingRefreshCooldown = new();
+
+        internal bool DeliverConstruction(byte[] packet, NetPeer origin)
+        {
+            if (NetPeer?.ConnectionState != ConnectionState.Connected) return true;
+            // A resync replaces even an originating client's local preview.
+            if (Upload != null) return Upload.QueueEdit(packet);
+            if (PlayerStatus == PlayerStatus.PLAYING && NetPeer != origin)
+                SendConstruction(packet);
+            return true;
+        }
+
+        internal void SendConstruction(byte[] packet) =>
+            NetPeer.Send(packet, (byte)DeliveryChannel.Gameplay, DeliveryMethod.ReliableOrdered);
+
+        internal bool FinishWorldTransfer(int transferId, out int sent)
+        {
+            sent = 0;
+            if (Upload == null || !Upload.Finish(transferId, SendConstruction, out sent))
+                return false;
+            Upload = null;
+            SetStatus(PlayerStatus.PLAYING);
+            return true;
+        }
 
         public RemotePlayer(NetPeer peer, int playerId, string username, PlayerType playerType)
         {
