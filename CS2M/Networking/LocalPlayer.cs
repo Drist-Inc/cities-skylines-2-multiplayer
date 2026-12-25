@@ -300,6 +300,7 @@ namespace CS2M.Networking
 
         private void LoadingMap(SlicedPacketStream stream, int transferId)
         {
+            ToolSyncState.Reset();
             PlayerStatus = PlayerStatus.LOADING_MAP;
             var connection = _networkManager;
             TaskManager.instance.EnqueueTask("LoadMap", async () =>

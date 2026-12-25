@@ -10,8 +10,6 @@ namespace CS2M.Commands.Handler.Internal
 {
     public class WorldChecksumHandler : CommandHandler<WorldChecksumCommand>
     {
-        private int _consecutiveMismatches;
-
         public WorldChecksumHandler()
         {
             TransactionCmd = false;
@@ -21,24 +19,25 @@ namespace CS2M.Commands.Handler.Internal
 
         protected override void Handle(WorldChecksumCommand cmd)
         {
-            if (NetworkInterface.Instance.LocalPlayer.PlayerType != PlayerType.CLIENT)
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType != PlayerType.CLIENT ||
+                NetworkInterface.Instance.LocalPlayer.PlayerStatus != PlayerStatus.PLAYING)
             {
                 return;
             }
+
+            // A host checksum can already include the action currently being previewed.
+            if (!ToolSyncState.CanCompareWorld) return;
 
             var registry = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
             if (registry == null) return;
 
             WorldChecksumReport local = registry.ComputeWorldChecksum();
-            if (local.RegisteredCount == cmd.RegisteredCount && local.Hash == cmd.Hash)
-            {
-                _consecutiveMismatches = 0;
-                return;
-            }
+            var guard = ToolSyncState.Guard;
+            guard.ObserveChecksum(local.RegisteredCount == cmd.RegisteredCount && local.Hash == cmd.Hash);
+            if (guard.ConsecutiveMismatches == 0) return;
 
-            _consecutiveMismatches++;
-            Log.Warn($"[DesyncCheck] Mismatch #{_consecutiveMismatches}: local=(cnt={local.RegisteredCount}, hash={local.Hash:x16}) server=(cnt={cmd.RegisteredCount}, hash={cmd.Hash:x16})");
-            if (_consecutiveMismatches == 2)
+            Log.Warn($"[DesyncCheck] Mismatch #{guard.ConsecutiveMismatches}: local=(cnt={local.RegisteredCount}, hash={local.Hash:x16}) server=(cnt={cmd.RegisteredCount}, hash={cmd.Hash:x16})");
+            if (guard.ConsecutiveMismatches == 2)
             {
                 Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
                     "World desync detected. Type /resync in chat to re-synchronize with the host.");

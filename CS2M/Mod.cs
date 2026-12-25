@@ -48,7 +48,8 @@ namespace CS2M
         {
             // Set instance reference.
             Instance = this;
-            Log.Info($"Loading {Name} version {Assembly.GetExecutingAssembly().GetName().Version}");
+            var assembly = Assembly.GetExecutingAssembly();
+            Log.Info($"Loading {Name} version {assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version} (protocol {assembly.GetName().Version})");
 
             // Load built-in localization files without requiring external localization mods
             LocaleLoader.LoadLocales();
@@ -82,7 +83,7 @@ namespace CS2M
 
             updateSystem.UpdateBefore<NetworkingSystem>(SystemUpdatePhase.PreSimulation);
             updateSystem.UpdateAfter<SimulationSyncSystem>(SystemUpdatePhase.PreSimulation);
-            updateSystem.UpdateBefore<ToolSyncReplaySystem>(SystemUpdatePhase.PreTool);
+            updateSystem.UpdateAfter<ToolSyncReplaySystem>(SystemUpdatePhase.PostTool);
             updateSystem.UpdateBefore<ToolSyncCaptureSystem>(SystemUpdatePhase.ApplyTool);
             updateSystem.UpdateBefore<ToolSyncCommitSystem>(SystemUpdatePhase.ModificationEnd);
             updateSystem.UpdateAt<PlayerCursorSystem>(SystemUpdatePhase.Rendering);

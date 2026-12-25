@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using Colossal.Mathematics;
+using Colossal.Serialization.Entities;
+using CS2M.API;
 using CS2M.API.Commands;
 using CS2M.API.Helpers;
 using CS2M.API.Networking;
@@ -15,6 +17,7 @@ using Game.Net;
 using Game.Prefabs;
 using Game.Routes;
 using Game.Tools;
+using HarmonyLib;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -27,13 +30,31 @@ namespace CS2M.Systems
     /// </summary>
     internal static class ToolSyncState
     {
+        public static readonly ToolReplayGuard Guard = new();
+        public static readonly Queue<CommandBase> Incoming = new();
+        public static ToolActionCommand RemotePreview;
+        public static ToolActionCommand PendingRemoteAction;
+        public static bool RemoteFrame;
         public static uint NextActionSeq = 1;
         public static ToolActionCommand PendingLocalAction;
         public static Entity PendingServiceDistrictOwner;
         public static readonly Dictionary<uint, List<(Entity entity, string key)>> PendingClientCreated = new();
 
+        public static bool CanCompareWorld => Incoming.Count == 0 && PendingRemoteAction == null && RemotePreview == null;
+
+        public static bool ReserveRemoteFrame(bool playing)
+        {
+            RemoteFrame = RemotePreview != null || (playing && Incoming.Count > 0 && Incoming.Peek() is ToolActionCommand);
+            return RemoteFrame;
+        }
+
         public static void Reset()
         {
+            // Keep RemotePreview until PostTool clears the Temp objects or the map unloads.
+            Guard.Reset();
+            Incoming.Clear();
+            PendingRemoteAction = null;
+            RemoteFrame = false;
             PendingLocalAction = null;
             PendingServiceDistrictOwner = Entity.Null;
             PendingClientCreated.Clear();
@@ -329,6 +350,26 @@ namespace CS2M.Systems
 
         protected override void OnUpdate()
         {
+            if (IgnoreHelper.Instance.IsIgnored()) return;
+
+            var remote = ToolSyncState.PendingRemoteAction;
+            if (remote != null)
+            {
+                ToolSyncState.PendingRemoteAction = null;
+                using (IgnoreHelper.Instance.Scope())
+                {
+                    try
+                    {
+                        World.GetExistingSystemManaged<ToolSyncReplaySystem>().CompleteReplay(remote);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error($"[ToolSync] Could not bind {remote.ToolName} seq={remote.ActionSeq}", ex);
+                    }
+                }
+                return;
+            }
+
             if (ToolSyncState.PendingServiceDistrictOwner != Entity.Null)
             {
                 Entity owner = ToolSyncState.PendingServiceDistrictOwner;
@@ -382,24 +423,35 @@ namespace CS2M.Systems
         }
     }
 
+    // The local tool and the remote tool share one Temp preview. Reserve only the
+    // frames needed by a queued action, leaving the normal main loop and render pass intact.
+    [HarmonyPatch(typeof(ToolSystem), "ToolUpdate")]
+    internal static class RemoteToolFramePatch
+    {
+        private static bool Prefix()
+        {
+            if (ToolSyncState.Incoming.Count == 0 && ToolSyncState.RemotePreview == null) return true;
+            return !ToolSyncState.ReserveRemoteFrame(NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.PLAYING);
+        }
+    }
+
     /// <summary>
-    ///     Replays incoming remote ToolActionCommands through Cities: Skylines II's native
-    ///     Modification1..End + ApplyTool pipeline, and applies server-authoritative NetId bindings.
+    ///     Each preview and apply step runs on its own frame. The game runs Modification,
+    ///     rendering and cleanup once per frame, as it does for a local tool.
     /// </summary>
     public partial class ToolSyncReplaySystem : GameSystemBase
     {
-        private readonly Queue<ToolActionCommand> _incomingActions = new();
-        private readonly Queue<EntityNetIdBindCommand> _incomingBindings = new();
-
         private UpdateSystem _updateSystem;
         private ToolSystem _toolSystem;
         private ToolOutputBarrier _toolOutputBarrier;
-        private ModificationSystem _modificationSystem;
-        private PrepareCleanUpSystem _prepareCleanUpSystem;
-        private CleanUpSystem _cleanUpSystem;
+        private OriginalDeletedSystem _originalDeleted;
         private PrefabTableSystem _prefabTable;
         private NetworkEntityRegistrySystem _registry;
-        private EntityQuery _tempOrDefQuery;
+        private EntityQuery _tempQuery;
+        private EntityQuery _definitionQuery;
+        private EntityQuery _errorQuery;
+        private readonly List<Entity> _spawnedDefinitions = new();
+        private ToolActionCommand _clearing;
 
         protected override void OnCreate()
         {
@@ -407,138 +459,211 @@ namespace CS2M.Systems
             _updateSystem = World.GetOrCreateSystemManaged<UpdateSystem>();
             _toolSystem = World.GetOrCreateSystemManaged<ToolSystem>();
             _toolOutputBarrier = World.GetOrCreateSystemManaged<ToolOutputBarrier>();
-            _modificationSystem = World.GetOrCreateSystemManaged<ModificationSystem>();
-            _prepareCleanUpSystem = World.GetOrCreateSystemManaged<PrepareCleanUpSystem>();
-            _cleanUpSystem = World.GetOrCreateSystemManaged<CleanUpSystem>();
+            _originalDeleted = World.GetOrCreateSystemManaged<OriginalDeletedSystem>();
             _prefabTable = World.GetOrCreateSystemManaged<PrefabTableSystem>();
             _registry = World.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+            _tempQuery = GetEntityQuery(ComponentType.ReadOnly<Temp>(), ComponentType.Exclude<Deleted>());
+            _definitionQuery = GetEntityQuery(ComponentType.ReadOnly<CreationDefinition>(),
+                ComponentType.Exclude<Updated>(), ComponentType.Exclude<Deleted>());
+            _errorQuery = GetEntityQuery(ComponentType.ReadOnly<Error>());
+        }
 
-            _tempOrDefQuery = GetEntityQuery(ComponentType.ReadOnly<Temp>());
+        protected override void OnGameLoadingComplete(Purpose purpose, GameMode mode)
+        {
+            base.OnGameLoadingComplete(purpose, mode);
+            // Entity indices from the previous world can be reused by the new one.
+            _spawnedDefinitions.Clear();
+            _clearing = null;
+            ToolSyncState.RemotePreview = null;
         }
 
         public void EnqueueToolAction(ToolActionCommand cmd)
         {
-            if (cmd != null)
-            {
-                _incomingActions.Enqueue(cmd);
-            }
+            if (cmd != null) ToolSyncState.Incoming.Enqueue(cmd);
         }
 
         public void EnqueueBindings(EntityNetIdBindCommand cmd)
         {
-            if (cmd != null)
-            {
-                _incomingBindings.Enqueue(cmd);
-            }
+            if (cmd != null) ToolSyncState.Incoming.Enqueue(cmd);
         }
 
         protected override void OnUpdate()
         {
-            while (_incomingBindings.Count > 0)
-            {
-                ApplyBindings(_incomingBindings.Dequeue());
-            }
+            var queue = ToolSyncState.Incoming;
+            bool reserved = ToolSyncState.RemoteFrame;
+            ToolSyncState.RemoteFrame = false;
+            if (queue.Count == 0 && ToolSyncState.RemotePreview == null) return;
 
-            if (_incomingActions.Count == 0)
+            bool playing = NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.PLAYING;
+            if (ToolSyncState.RemotePreview != null &&
+                (!playing || queue.Count == 0 || !ReferenceEquals(ToolSyncState.RemotePreview, queue.Peek())))
             {
+                using (IgnoreHelper.Instance.Scope()) CancelPreview();
                 return;
             }
+            if (!playing) return;
 
-            if (NetworkInterface.Instance.LocalPlayer.PlayerStatus != PlayerStatus.PLAYING)
+            // Keep acknowledgements in network order relative to construction commands.
+            while (queue.Count > 0 && queue.Peek() is EntityNetIdBindCommand bind)
             {
-                return;
+                queue.Dequeue();
+                ApplyBindings(bind);
             }
 
+            if (!reserved || queue.Count == 0) return;
+
+            var cmd = (ToolActionCommand)queue.Peek();
+            bool keepQueued = false;
             using (IgnoreHelper.Instance.Scope())
             {
-                while (_incomingActions.Count > 0)
+                try
                 {
-                    ToolActionCommand cmd = _incomingActions.Dequeue();
-                    try
+                    string reason = ToolSyncState.Guard.GetRejection(cmd) ?? ValidateReferences(cmd);
+                    if (reason != null)
                     {
-                        ReplayToolAction(cmd);
+                        Reject(cmd, reason);
                     }
-                    catch (Exception ex)
+                    else if (ToolSyncState.RemotePreview == cmd)
                     {
-                        Log.Error($"[ToolSync] Exception replaying remote {cmd.ToolName} (seq={cmd.ActionSeq})", ex);
+                        if (_tempQuery.IsEmpty && cmd.Definitions.Exists(d => d.NetCourse != null))
+                        {
+                            Reject(cmd, "No network preview was generated");
+                        }
+                        else if (!_errorQuery.IsEmptyIgnoreFilter || _originalDeleted.GetOriginalDeletedResult(0))
+                        {
+                            Reject(cmd, "Game rejected the preview or an original entity was deleted");
+                        }
+                        else
+                        {
+                            Log.Info($"[ToolSync] Applying {cmd.ToolName} seq={cmd.ActionSeq}.");
+                            RunToolPhase(SystemUpdatePhase.ApplyTool);
+                            ToolSyncState.PendingRemoteAction = cmd;
+                        }
+                    }
+                    else if (!_tempQuery.IsEmpty || HasLocalDefinitions())
+                    {
+                        if (_clearing == cmd)
+                        {
+                            Reject(cmd, "Local preview was not cleared");
+                        }
+                        else
+                        {
+                            _clearing = cmd;
+                            RunToolPhase(SystemUpdatePhase.ClearTool);
+                            ClearLocalDefinitions();
+                            keepQueued = true;
+                        }
+                    }
+                    else
+                    {
+                        // PostTool already ran CourseSplitSystem. These definitions were
+                        // captured from the host after splitting and must not be split again.
+                        Log.Info($"[ToolSync] Preview {cmd.ToolName} seq={cmd.ActionSeq}, definitions={cmd.Definitions.Count}, network={cmd.Definitions.Exists(d => d.NetCourse != null)}.");
+                        ToolSyncState.RemotePreview = cmd;
+                        foreach (var dto in cmd.Definitions) SpawnDefinition(dto);
+                        keepQueued = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"[ToolSync] Replay failed for {cmd.ToolName} seq={cmd.ActionSeq}", ex);
+                    Reject(cmd, "Replay exception");
+                }
+                finally
+                {
+                    _toolSystem.RequireFullUpdate();
+                    if (!keepQueued)
+                    {
+                        if (queue.Count > 0 && ReferenceEquals(queue.Peek(), cmd)) queue.Dequeue();
+                        _clearing = null;
+                        if (ToolSyncState.PendingRemoteAction == cmd)
+                            DestroySpawnedDefinitions();
+                        else if (ToolSyncState.RemotePreview == cmd)
+                            CancelPreview();
                     }
                 }
             }
+        }
+
+        private bool HasLocalDefinitions()
+        {
+            using var definitions = _definitionQuery.ToComponentDataArray<CreationDefinition>(Allocator.Temp);
+            for (int i = 0; i < definitions.Length; i++)
+                if ((definitions[i].m_Flags & CreationFlags.Permanent) == 0) return true;
+            return false;
+        }
+
+        private void ClearLocalDefinitions()
+        {
+            using var entities = _definitionQuery.ToEntityArray(Allocator.Temp);
+            foreach (Entity e in entities)
+            {
+                var definition = EntityManager.GetComponentData<CreationDefinition>(e);
+                if ((definition.m_Flags & CreationFlags.Permanent) == 0)
+                    EntityManager.DestroyEntity(e);
+            }
+        }
+
+        private void CancelPreview()
+        {
+            try
+            {
+                if (!_tempQuery.IsEmpty) RunToolPhase(SystemUpdatePhase.ClearTool);
+            }
+            finally
+            {
+                _clearing = null;
+                DestroySpawnedDefinitions();
+                _toolSystem.RequireFullUpdate();
+            }
+        }
+
+        private void Reject(ToolActionCommand cmd, string reason)
+        {
+            Log.Warn($"[ToolSync] Skipped {cmd.ToolName} seq={cmd.ActionSeq}: {reason}.");
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
+            {
+                Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
+                    "Remote construction skipped. Type /resync to reload the host's city.");
+            }
+            else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
+            {
+                var sender = NetworkInterface.Instance.GetPlayerById(cmd.SenderId);
+                if (sender != null)
+                {
+                    // Release the sender's pending local list even when the action was rejected.
+                    CommandInternal.Instance.SendToClient(sender, new EntityNetIdBindCommand { ActionSeq = cmd.ActionSeq });
+                }
+            }
+        }
+
+        private void RunToolPhase(SystemUpdatePhase phase)
+        {
+            _toolOutputBarrier.AllowUsage();
+            _updateSystem.Update(phase);
+            _toolOutputBarrier.Update();
+        }
+
+        private void DestroySpawnedDefinitions()
+        {
+            ToolSyncState.RemotePreview = null;
+            foreach (Entity e in _spawnedDefinitions)
+            {
+                if (EntityManager.Exists(e) && EntityManager.HasComponent<CreationDefinition>(e))
+                    EntityManager.DestroyEntity(e);
+            }
+            _spawnedDefinitions.Clear();
         }
 
         private void ApplyBindings(EntityNetIdBindCommand bindCmd)
         {
-            if (!ToolSyncState.PendingClientCreated.TryGetValue(bindCmd.ActionSeq, out List<(Entity entity, string key)> created))
-            {
-                Log.Debug($"[ToolSync] Received NetId bindings for seq={bindCmd.ActionSeq}, no local pending list.");
-                return;
-            }
-
+            if (!ToolSyncState.PendingClientCreated.TryGetValue(bindCmd.ActionSeq, out var created)) return;
             ToolSyncState.PendingClientCreated.Remove(bindCmd.ActionSeq);
             BindEntitiesToServerIds(created, bindCmd.Bindings);
-            Log.Debug($"[ToolSync] Bound {bindCmd.Bindings.Count} client entities for seq={bindCmd.ActionSeq}.");
         }
 
-        private void ReplayToolAction(ToolActionCommand cmd)
+        internal void CompleteReplay(ToolActionCommand cmd)
         {
-            if (cmd.Definitions == null || cmd.Definitions.Count == 0)
-            {
-                return;
-            }
-
-            // 1. Clear any active local hover preview so ApplyTool only commits remote definitions
-            if (!_tempOrDefQuery.IsEmpty)
-            {
-                _toolOutputBarrier.AllowUsage();
-                _updateSystem.Update(SystemUpdatePhase.ClearTool);
-                _toolOutputBarrier.Update();
-                _modificationSystem.Update();
-                FlushCleanUp();
-            }
-
-            // 2. Spawn remote CreationDefinition entities
-            var spawnedDefs = new List<Entity>(cmd.Definitions.Count);
-            foreach (SerializedToolDefinition dto in cmd.Definitions)
-            {
-                Entity e = SpawnDefinition(dto);
-                if (e != Entity.Null)
-                {
-                    spawnedDefs.Add(e);
-                }
-            }
-
-            if (spawnedDefs.Count == 0)
-            {
-                return;
-            }
-
-            // 3. Generate Temp entities via native Modification1..End and clean up Created/Updated tags
-            _modificationSystem.Update();
-            FlushCleanUp();
-
-            // 4. Commit Temp entities via native ApplyTool + flush ToolOutputBarrier
-            _toolOutputBarrier.AllowUsage();
-            _updateSystem.Update(SystemUpdatePhase.ApplyTool);
-            _toolOutputBarrier.Update();
-
-            // 5. Destroy our temporary CreationDefinition entities before finalizing
-            for (int i = 0; i < spawnedDefs.Count; i++)
-            {
-                if (EntityManager.Exists(spawnedDefs[i]))
-                {
-                    EntityManager.DestroyEntity(spawnedDefs[i]);
-                }
-            }
-
-            // 6. Run Modification1..5 to initialize real entities, capture Created before Cleanup
-            _updateSystem.Update(SystemUpdatePhase.Modification1);
-            _updateSystem.Update(SystemUpdatePhase.Modification2);
-            _updateSystem.Update(SystemUpdatePhase.Modification2B);
-            _updateSystem.Update(SystemUpdatePhase.Modification3);
-            _updateSystem.Update(SystemUpdatePhase.Modification4);
-            _updateSystem.Update(SystemUpdatePhase.Modification4B);
-            _updateSystem.Update(SystemUpdatePhase.Modification5);
-
             _registry.PurgeDestroyed();
             List<Entity> created = _registry.GetCanonicalCreatedEntities();
 
@@ -580,74 +705,90 @@ namespace CS2M.Systems
                 }
 
                 BindEntitiesToServerIds(createdWithKeys, cmd.AssignedBindings);
-                Log.Debug($"[ToolSync] Client replayed {cmd.ToolName} seq={cmd.ActionSeq}, bound {cmd.AssignedBindings?.Count ?? 0} NetIds.");
             }
 
-            // 7. Finish ModificationEnd, flush cleanup so MainLoop ModificationSystem won't re-add Created entities,
-            //    and ask local ToolSystem to refresh its hover preview
-            _updateSystem.Update(SystemUpdatePhase.ModificationEnd);
-            FlushCleanUp();
-            _toolSystem?.RequireFullUpdate();
+            Log.Info($"[ToolSync] Completed {cmd.ToolName} seq={cmd.ActionSeq}, created={created.Count}.");
         }
 
-        private void FlushCleanUp()
-        {
-            _prepareCleanUpSystem.Update();
-            _cleanUpSystem.Update();
-        }
+        private bool IsLive(Entity entity) => entity != Entity.Null && EntityManager.Exists(entity) &&
+            !EntityManager.HasComponent<Deleted>(entity) && !EntityManager.HasComponent<Temp>(entity);
 
         private void BindEntitiesToServerIds(List<(Entity entity, string key)> localCreated, List<EntityNetIdBinding> bindings)
         {
-            if (bindings == null || bindings.Count == 0 || localCreated == null || localCreated.Count == 0)
+            int matched = 0;
+            var keys = localCreated.ConvertAll(item => item.key);
+            foreach (var (index, id) in ToolBindingMatcher.Match(keys, bindings))
             {
-                return;
+                Entity entity = localCreated[index].entity;
+                if (!IsLive(entity) ||
+                    (_registry.TryGetNetId(entity, out ulong priorId) && priorId != id) ||
+                    (_registry.TryGetEntity(id, out Entity priorEntity) && priorEntity != entity))
+                    continue;
+
+                _registry.RegisterWithExplicitId(entity, id);
+                matched++;
             }
 
-            var usedLocal = new bool[localCreated.Count];
-            var unmatchedBindings = new List<EntityNetIdBinding>();
+            int expected = bindings?.Count ?? 0;
+            if (matched != expected || matched != localCreated.Count)
+                Log.Warn($"[ToolSync] Incomplete bindings: matched={matched}, local={localCreated.Count}, host={expected}.");
+        }
 
-            // First pass: exact canonical key match
-            foreach (EntityNetIdBinding b in bindings)
+        private bool CanResolve(ulong id) =>
+            id == 0 || (_registry.TryGetEntity(id, out Entity entity) && IsLive(entity));
+
+        private bool CanResolve(NetPrefabKey key) =>
+            key == null || (_prefabTable.TryResolvePrefab(key, out Entity entity) &&
+                            IsLive(entity) && EntityManager.HasComponent<PrefabData>(entity));
+
+        // Check the whole batch before changing the local preview. Check it again
+        // before ApplyTool because the simulation ran between the two frames.
+        private string ValidateReferences(ToolActionCommand cmd)
+        {
+            foreach (var dto in cmd.Definitions)
             {
-                bool matched = false;
-                for (int i = 0; i < localCreated.Count; i++)
+                if (!CanResolve(dto.Prefab) || !CanResolve(dto.SubPrefab) ||
+                    !CanResolve(dto.OwnerDef?.Prefab) || !CanResolve(dto.BrushDef?.ToolPrefab))
+                    return "Unresolved tool prefab";
+
+                if (!CanResolve(dto.OriginalNetId) || !CanResolve(dto.OwnerNetId) || !CanResolve(dto.AttachedNetId))
+                    return "Missing or deleted tool target";
+
+                if (dto.RouteWaypoints != null)
                 {
-                    if (!usedLocal[i] && string.Equals(localCreated[i].key, b.CanonicalKey, StringComparison.Ordinal))
+                    foreach (var wp in dto.RouteWaypoints)
                     {
-                        _registry.RegisterWithExplicitId(localCreated[i].entity, b.NetId);
-                        usedLocal[i] = true;
-                        matched = true;
-                        break;
+                        if (wp == null || !CanResolve(wp.ConnectionNetId) || !CanResolve(wp.OriginalNetId))
+                            return "Unresolved route waypoint";
                     }
                 }
 
-                if (!matched)
+                var course = dto.NetCourse;
+                if (course == null) continue;
+                if (!CanResolve(course.Start.EntityNetId) || !CanResolve(course.End.EntityNetId))
+                    return "Missing or deleted course endpoint";
+
+                if (dto.OriginalNetId != 0)
                 {
-                    unmatchedBindings.Add(b);
+                    if (!_registry.TryGetEntity(dto.OriginalNetId, out Entity original) ||
+                        !EntityManager.HasComponent<PrefabRef>(original) ||
+                        (!EntityManager.HasComponent<Game.Net.Node>(original) && !EntityManager.HasComponent<Edge>(original)))
+                        return "Invalid network original";
+
+                    Entity source = EntityManager.GetComponentData<PrefabRef>(original).m_Prefab;
+                    if (!IsLive(source) || !EntityManager.HasComponent<PrefabData>(source) ||
+                        !EntityManager.HasComponent<NetData>(source))
+                        return "Invalid original network prefab";
                 }
+
+                if (dto.Prefab != null && (!_prefabTable.TryResolvePrefab(dto.Prefab, out Entity prefab) ||
+                    !EntityManager.HasComponent<NetData>(prefab)))
+                    return "Invalid network prefab";
             }
-
-            // Second pass: canonical ordinal fallback if minor float rounding differed
-            int localIdx = 0;
-            foreach (EntityNetIdBinding b in unmatchedBindings)
-            {
-                while (localIdx < localCreated.Count && usedLocal[localIdx])
-                {
-                    localIdx++;
-                }
-
-                if (localIdx >= localCreated.Count)
-                {
-                    break;
-                }
-
-                _registry.RegisterWithExplicitId(localCreated[localIdx].entity, b.NetId);
-                usedLocal[localIdx] = true;
-                localIdx++;
-            }
+            return null;
         }
 
-        private Entity SpawnDefinition(SerializedToolDefinition dto)
+        private void SpawnDefinition(SerializedToolDefinition dto)
         {
             _prefabTable.TryResolvePrefab(dto.Prefab, out Entity prefab);
             _prefabTable.TryResolvePrefab(dto.SubPrefab, out Entity subPrefab);
@@ -656,6 +797,7 @@ namespace CS2M.Systems
             _registry.TryGetEntity(dto.AttachedNetId, out Entity attached);
 
             Entity e = EntityManager.CreateEntity();
+            _spawnedDefinitions.Add(e);
             EntityManager.AddComponentData(e, new CreationDefinition
             {
                 m_Prefab = prefab,
@@ -788,8 +930,6 @@ namespace CS2M.Systems
                     });
                 }
             }
-
-            return e;
         }
 
         private CoursePos DeserializeCoursePos(CoursePosDto dto)
