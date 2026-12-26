@@ -1,0 +1,267 @@
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using Colossal.Serialization.Entities;
+using Colossal.UI.Binding;
+using CS2M.API.Networking;
+using CS2M.Mods;
+using CS2M.Networking;
+using CS2M.Settings;
+using Game;
+using Game.UI;
+using Game.UI.InGame;
+
+namespace CS2M.UI
+{
+    public partial class UISystem : UISystemBase
+    {
+        private ValueBinding<GameScreenUISystem.GameScreen> _activeGameScreenBinding;
+        private ValueBinding<int> _activeMenuScreenBinding;
+        private ValueBinding<int> _downloadDone;
+        private ValueBinding<int> _downloadRemaining;
+        private ValueBinding<int> _downloadSpeed;
+        private ValueBinding<string> _downloadTransport;
+
+        private GameMode _gameMode = GameMode.Other;
+        private ValueBinding<bool> _hostMenuVisible;
+        private ValueBinding<int> _hostPort;
+
+        private ValueBinding<string> _joinIPAddress;
+        private ValueBinding<bool> _joinMenuVisible;
+        private ValueBinding<int> _joinPort;
+        private ValueBinding<string> _password;
+        private ValueBinding<List<string>> _joinErrorMessage;
+        private ValueBinding<List<string>> _connectedPlayers;
+
+        private ValueBinding<List<ModSupportStatus>> _modSupportStatus;
+        private ValueBinding<string> _playerStatus;
+
+        private ValueBinding<string> _username;
+        private PlayerNameStore _playerNames;
+        private readonly Stopwatch _nameEdited = new();
+
+        private readonly Stopwatch _downloadTimer = new();
+        private int _lastDownloadDone = 0;
+
+        private ChatPanel ChatPanel { get; } = new();
+
+        protected override void OnStartRunning()
+        {
+            base.OnStartRunning();
+            _activeMenuScreenBinding = BindingsHelper.GetValueBinding<int>("menu", "activeScreen");
+            _activeGameScreenBinding =
+                BindingsHelper.GetValueBinding<GameScreenUISystem.GameScreen>("game", "activeScreen");
+
+            GamePanelUISystem gameChatPanel = World.GetOrCreateSystemManaged<GamePanelUISystem>();
+            gameChatPanel.SetDefaultArgs(ChatPanel);
+            ChatPanel.WelcomeChatMessage();
+        }
+
+        protected override void OnCreate()
+        {
+            base.OnCreate();
+
+            AddBinding(new TriggerBinding(Mod.Name, "ShowMultiplayerMenu", ShowMultiplayerMenu));
+            AddBinding(new TriggerBinding(Mod.Name, "HideJoinGameMenu", HideJoinGameMenu));
+            AddBinding(new TriggerBinding(Mod.Name, "HideHostGameMenu", HideHostGameMenu));
+
+            AddBinding(new TriggerBinding<string>(Mod.Name, "SetJoinIpAddress", ip => { _joinIPAddress.Update(ip); }));
+            AddBinding(new TriggerBinding<int>(Mod.Name, "SetJoinPort", port => { _joinPort.Update(port); }));
+            AddBinding(new TriggerBinding<int>(Mod.Name, "SetHostPort", port => { _hostPort.Update(port); }));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "SetPassword", password => { _password.Update(password); }));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "SetUsername", username =>
+            {
+                _username.Update(username ?? "");
+                _nameEdited.Restart();
+            }));
+
+            AddBinding(new TriggerBinding(Mod.Name, "JoinGame", JoinGame));
+            AddBinding(new TriggerBinding(Mod.Name, "HostGame", HostGame));
+            AddBinding(new TriggerBinding(Mod.Name, "StopServer", StopServer));
+
+            AddBinding(_joinMenuVisible = new ValueBinding<bool>(Mod.Name, "JoinMenuVisible", false));
+            AddBinding(_hostMenuVisible = new ValueBinding<bool>(Mod.Name, "HostMenuVisible", false));
+            AddBinding(_modSupportStatus = new ValueBinding<List<ModSupportStatus>>(Mod.Name, "modSupport",
+                new List<ModSupportStatus>(), new ListWriter<ModSupportStatus>(new ValueWriter<ModSupportStatus>())));
+
+            AddBinding(_joinIPAddress = new ValueBinding<string>(Mod.Name, "JoinIpAddress", "127.0.0.1"));
+            AddBinding(_joinPort = new ValueBinding<int>(Mod.Name, "JoinPort", 4230));
+            AddBinding(_hostPort = new ValueBinding<int>(Mod.Name, "HostPort", 4230));
+            AddBinding(_password = new ValueBinding<string>(Mod.Name, "Password", ""));
+            _playerNames = new PlayerNameStore(UnityEngine.Application.persistentDataPath);
+            AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", _playerNames.Load()));
+
+            var player = NetworkInterface.Instance.LocalPlayer;
+            AddBinding(_playerStatus = new ValueBinding<string>(Mod.Name, "PlayerStatus", player.PlayerStatus.ToString()));
+            var isClient = new ValueBinding<bool>(Mod.Name, "IsClient", player.PlayerType == PlayerType.CLIENT);
+            AddBinding(isClient);
+            AddBinding(_downloadDone = new ValueBinding<int>(Mod.Name, "DownloadDone", 0));
+            AddBinding(_downloadRemaining = new ValueBinding<int>(Mod.Name, "DownloadRemaining", 0));
+            AddBinding(_downloadSpeed = new ValueBinding<int>(Mod.Name, "DownloadSpeed", 0));
+            AddBinding(_downloadTransport = new ValueBinding<string>(Mod.Name, "DownloadTransport", ""));
+            AddBinding(_joinErrorMessage = new ValueBinding<List<string>>(Mod.Name, "JoinErrorMessage",
+                new List<string>(), new ListWriter<string>()));
+            AddBinding(_connectedPlayers = new ValueBinding<List<string>>(Mod.Name, "ConnectedPlayers",
+                new List<string>(), new ListWriter<string>()));
+
+            RegisterChatPanelBindings();
+            RegisterCoopBindings();
+            RegisterLogExport();
+            RegisterUpdates();
+
+            player.PlayerTypeChangedEvent += (_, type) =>
+            {
+                isClient.Update(type == PlayerType.CLIENT);
+                if (type != PlayerType.CLIENT) ChatPanel.ResetResyncWait();
+            };
+            player.PlayerStatusChangedEvent += (_, status) =>
+            {
+                if (status != PlayerStatus.PLAYING)
+                {
+                    ChatPanel.ResetResyncWait();
+                    SetCoopVisible(false);
+                }
+                else ChatPanel.CurrentUsername.Update(player.Username ?? string.Empty);
+                // A resync enters DOWNLOADING_MAP before the cache has supplied a new byte count.
+                if (status == PlayerStatus.DOWNLOADING_MAP || status == PlayerStatus.INACTIVE)
+                {
+                    SetLoadProgress(0, 0);
+                    SetDownloadTransport("");
+                }
+                _playerStatus.Update(status.ToString());
+                RefreshConnectedPlayers();
+                if (status == PlayerStatus.LOADING_MAP)
+                {
+                    _joinMenuVisible.Update(false);
+                }
+            };
+            NetworkInterface.Instance.PlayerJoinedEvent += _ => RefreshConnectedPlayers();
+            NetworkInterface.Instance.PlayerLeftEvent += _ => RefreshConnectedPlayers();
+            NetworkInterface.Instance.PlayerDisconnectedEvent += _ => RefreshConnectedPlayers();
+        }
+
+        private void RefreshModSupport()
+        {
+            _modSupportStatus.Update(DlcCompat.GetDlcSupport().Concat(ModCompat.GetModSupport()).ToList());
+        }
+
+        private void ShowMultiplayerMenu()
+        {
+            CheckUpdates(false);
+            RefreshModSupport();
+            if (_gameMode == GameMode.MainMenu)
+            {
+                if (!HostRecovery.IsRestoring)
+                {
+                    _restoreStatus.Update("");
+                    _checkpoints.Update(HostRecovery.List());
+                }
+                _activeMenuScreenBinding.Update(99);
+                _joinMenuVisible.Update(true);
+            }
+            else if (_gameMode == GameMode.Game)
+            {
+                _activeGameScreenBinding.Update((GameScreenUISystem.GameScreen)99);
+                _hostMenuVisible.Update(true);
+            }
+        }
+
+        private void HideJoinGameMenu()
+        {
+            if (HostRecovery.IsRestoring) return;
+            RememberUsername();
+            _activeMenuScreenBinding.Update(0);
+            _activeGameScreenBinding.Update(GameScreenUISystem.GameScreen.PauseMenu);
+            _joinMenuVisible.Update(false);
+        }
+
+        private void HideHostGameMenu()
+        {
+            RememberUsername();
+            _activeMenuScreenBinding.Update(0);
+            _activeGameScreenBinding.Update(GameScreenUISystem.GameScreen.PauseMenu);
+            _hostMenuVisible.Update(false);
+        }
+
+        private void RefreshConnectedPlayers()
+        {
+            _connectedPlayers?.Update(
+                NetworkInterface.Instance.PlayerListJoined
+                    .Select(p => $"{p.Username} (#{p.PlayerId})")
+                    .ToList());
+        }
+
+        private void RememberUsername()
+        {
+            _nameEdited.Reset();
+            _username.Update(_playerNames.Save(_username.value));
+        }
+
+        private void JoinGame()
+        {
+            if (HostRecovery.IsRestoring) return;
+            RememberUsername();
+            NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
+            NetworkInterface.Instance.Connect(new ConnectionConfig(_joinIPAddress.value, _joinPort.value, _password.value));
+        }
+
+        private void HostGame()
+        {
+            RememberUsername();
+            NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
+            NetworkInterface.Instance.StartServer(new ConnectionConfig(_hostPort.value, _password.value));
+        }
+
+        private void StopServer()
+        {
+            NetworkInterface.Instance.StopServer();
+        }
+
+        protected override void OnGameLoadingComplete(Purpose purpose, GameMode mode)
+        {
+            base.OnGameLoadingComplete(purpose, mode);
+            _gameMode = mode;
+            if (mode == GameMode.Game) _joinMenuVisible.Update(false);
+        }
+
+        private void RegisterChatPanelBindings()
+        {
+            AddBinding(ChatPanel.ChatMessages);
+            AddBinding(ChatPanel.CurrentUsername);
+            AddBinding(ChatPanel.LocalChatMessage);
+            AddBinding(ChatPanel.SendChatMessage);
+            AddBinding(ChatPanel.SetLocalChatMessage);
+            AddBinding(ChatPanel.ResyncWaitSeconds);
+            AddBinding(new TriggerBinding(Mod.Name, "RequestResync", ChatPanel.RequestResync));
+        }
+
+        public void SetDownloadTransport(string value) => _downloadTransport.Update(value);
+
+        public void SetLoadProgress(int downloadDone, int downloadRemaining, bool reset = false)
+        {
+            if (reset || downloadDone == 0)
+            {
+                _downloadTimer.Restart();
+                _lastDownloadDone = downloadDone;
+                _downloadSpeed.Update(0);
+            }
+
+            long elapsedMillis = _downloadTimer.ElapsedMilliseconds;
+            if (elapsedMillis > 500)
+            {
+                int bytesDiff = downloadDone - _lastDownloadDone;
+                _downloadTimer.Restart();
+                _lastDownloadDone = downloadDone;
+                _downloadSpeed.Update((int)System.Math.Min(int.MaxValue, (long)bytesDiff * 1000 / elapsedMillis));
+            }
+
+            _downloadDone.Update(downloadDone);
+            _downloadRemaining.Update(downloadRemaining);
+        }
+
+        public void SetJoinErrors(params string[] errorMessageKey)
+        {
+            _joinErrorMessage.Update(errorMessageKey.ToList());
+        }
+    }
+}
