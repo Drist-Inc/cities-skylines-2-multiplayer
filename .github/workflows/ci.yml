@@ -1,0 +1,138 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main, "dev/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cs2m-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-build:
+    name: UI Build (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: CS2M.UI/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: CS2M.UI
+        run: npm ci
+
+      - name: Build UI bundle
+        working-directory: CS2M.UI
+        shell: pwsh
+        run: |
+          $stage = Join-Path "${{ github.workspace }}" "artifacts\ui-stage"
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "Mods\CS2M") | Out-Null
+          $env:CSII_USERDATAPATH = $stage
+          npm run build
+          foreach ($f in @("CS2M.mjs", "CS2M.css")) {
+            $p = Join-Path $stage "Mods\CS2M\$f"
+            if (-not (Test-Path $p)) { throw "Missing expected UI output: $p" }
+          }
+
+      - name: Upload UI bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2m-ui-bundle
+          path: artifacts/ui-stage/Mods/CS2M
+          retention-days: 14
+
+  mod-build-and-test:
+    name: Mod Build, Tests & Package (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check managed reference assemblies availability
+        id: managed
+        shell: pwsh
+        env:
+          ARCHIVE_URL: ${{ secrets.CSII_MANAGED_ARCHIVE_URL }}
+          LOCAL_PATH: ${{ vars.CSII_MANAGED_PATH }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:LOCAL_PATH) -and (Test-Path $env:LOCAL_PATH)) {
+            "available=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "path=$env:LOCAL_PATH" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:ARCHIVE_URL)) {
+            $dest = Join-Path $env:RUNNER_TEMP "cs2-managed"
+            $zip = Join-Path $env:RUNNER_TEMP "cs2-managed.zip"
+            Invoke-WebRequest -Uri $env:ARCHIVE_URL -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $dllDir = (Get-ChildItem -Path $dest -Recurse -Filter "Game.dll" | Select-Object -First 1).DirectoryName
+            if (-not $dllDir) { throw "Game.dll not found inside CSII_MANAGED_ARCHIVE_URL archive" }
+            "available=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "path=$dllDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "::notice::CSII_MANAGED_ARCHIVE_URL secret / CSII_MANAGED_PATH var not configured; skipping C# build and tests."
+            "available=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Setup .NET 8 SDK
+        if: steps.managed.outputs.available == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Node.js 20
+        if: steps.managed.outputs.available == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: CS2M.UI/package-lock.json
+
+      - name: Build solution (Release)
+        if: steps.managed.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          dotnet build CS2M.sln -c Release -p:SkipUIBuild=true -p:CSII_MANAGED_PATH="${{ steps.managed.outputs.path }}"
+
+      - name: Run NUnit tests (net8.0 & net472)
+        if: steps.managed.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path TestResults | Out-Null
+          dotnet test CS2M.Test/CS2M.Test.csproj -c Release -f net8.0 --no-build --results-directory TestResults --logger "trx;LogFileName=tests-net8.0.trx" --logger "console;verbosity=normal"
+          dotnet test CS2M.Test/CS2M.Test.csproj -c Release -f net472 --no-build --results-directory TestResults --logger "trx;LogFileName=tests-net472.trx" --logger "console;verbosity=normal"
+
+      - name: Package Windows mod archive
+        if: steps.managed.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          .\scripts\package-release.ps1 `
+            -Configuration Release `
+            -Version "0.0.0-ci.${{ github.run_number }}" `
+            -ManagedPath "${{ steps.managed.outputs.path }}" `
+            -SkipTests
+
+      - name: Upload test results
+        if: always() && steps.managed.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-windows
+          path: TestResults/*.trx
+          retention-days: 14
+
+      - name: Upload Windows mod package
+        if: steps.managed.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2m-win-x64-ci
+          path: |
+            dist/CS2M-*-win-x64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14

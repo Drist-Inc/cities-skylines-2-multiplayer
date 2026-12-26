@@ -1,0 +1,96 @@
+name: Release (Windows)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build, Test & Publish Release (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}".TrimStart("v")
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          }
+          if ([string]::IsNullOrWhiteSpace($v)) { throw "Could not determine release version" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release version: $v"
+
+      - name: Resolve managed reference assemblies
+        id: managed
+        shell: pwsh
+        env:
+          ARCHIVE_URL: ${{ secrets.CSII_MANAGED_ARCHIVE_URL }}
+          LOCAL_PATH: ${{ vars.CSII_MANAGED_PATH }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:LOCAL_PATH) -and (Test-Path $env:LOCAL_PATH)) {
+            "path=$env:LOCAL_PATH" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:ARCHIVE_URL)) {
+            $dest = Join-Path $env:RUNNER_TEMP "cs2-managed"
+            $zip = Join-Path $env:RUNNER_TEMP "cs2-managed.zip"
+            Invoke-WebRequest -Uri $env:ARCHIVE_URL -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $dllDir = (Get-ChildItem -Path $dest -Recurse -Filter "Game.dll" | Select-Object -First 1).DirectoryName
+            if (-not $dllDir) { throw "Game.dll not found inside CSII_MANAGED_ARCHIVE_URL archive" }
+            "path=$dllDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            throw "Release requires CSII_MANAGED_ARCHIVE_URL secret or CSII_MANAGED_PATH variable."
+          }
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: CS2M.UI/package-lock.json
+
+      - name: Build, test & package release
+        shell: pwsh
+        run: |
+          .\scripts\package-release.ps1 `
+            -Configuration Release `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -ManagedPath "${{ steps.managed.outputs.path }}"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2m-${{ steps.ver.outputs.version }}-win-x64
+          path: |
+            dist/CS2M-${{ steps.ver.outputs.version }}-win-x64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/CS2M-${{ steps.ver.outputs.version }}-win-x64.zip
+            dist/SHA256SUMS.txt

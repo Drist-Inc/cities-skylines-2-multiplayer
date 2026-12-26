@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFrameworks>net8.0;net472</TargetFrameworks>
+
+        <IsPackable>false</IsPackable>
+        <IsTestProject>true</IsTestProject>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
+    <Import Project="$(CSII_TOOLPATH)\Mod.props" Condition="'$(HasModdingToolchain)' == 'true'"/>
+
+    <ItemGroup>
+        <PackageReference Include="MessagePack" Version="3.1.12">
+            <Aliases>MsgPack</Aliases>
+        </PackageReference>
+        <PackageReference Include="MessagePack.Attributeless" Version="1.0.1">
+            <Aliases>MsgPack</Aliases>
+        </PackageReference>
+        <PackageReference Include="MessagePack.UnityShims" Version="3.1.12" Aliases="MsgPack"/>
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0"/>
+        <PackageReference Include="NUnit" Version="4.3.2"/>
+        <PackageReference Include="NUnit3TestAdapter" Version="5.0.0"/>
+        <PackageReference Include="NUnit.Analyzers" Version="4.6.0">
+            <PrivateAssets>all</PrivateAssets>
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+        </PackageReference>
+        <PackageReference Include="coverlet.collector" Version="6.0.4">
+            <PrivateAssets>all</PrivateAssets>
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+        </PackageReference>
+        <PackageReference Include="protobuf-net" Version="3.2.46"/>
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\CS2M.API\CS2M.API.csproj"/>
+        <ProjectReference Include="..\CS2M\CS2M.csproj" Aliases="global,ModAssembly"/>
+    </ItemGroup>
+
+    <ItemGroup>
+        <Reference Include="System.IO.Compression" Condition="'$(TargetFramework)' == 'net472'" Private="false" />
+        <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' == 'net472'" />
+        <Reference Include="Colossal.Core">
+        </Reference>
+        <Reference Include="Colossal.PSI.Common">
+        </Reference>
+        <Reference Include="Unity.Collections">
+        </Reference>
+        <Reference Include="Unity.Entities">
+        </Reference>
+        <Reference Include="Unity.Mathematics" />
+        <Reference Include="UnityEngine">
+        </Reference>
+        <Reference Include="UnityEngine.CoreModule">
+            <Aliases>UnityCore</Aliases>
+        </Reference>
+    </ItemGroup>
+
+</Project>

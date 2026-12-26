@@ -1,0 +1,29 @@
+using CS2M.API.Commands;
+
+namespace CS2M.Commands.Data.Internal
+{
+    public enum WorldTransferKind : byte
+    {
+        Manifest = 1,
+        Have = 2,
+        Block = 3
+    }
+
+    // Control messages travel in order with the handshake. Data blocks may arrive in any order.
+    public class WorldTransferCommand : CommandBase
+    {
+        public WorldTransferKind Kind { get; set; }
+        public int TransferId { get; set; }
+        public long SnapshotRevision { get; set; }
+        public int TotalBytes { get; set; }
+        public int BlockIndex { get; set; }
+        public bool Compressed { get; set; }
+
+        // A manifest may offer a one-use connection on the existing server port.
+        // No endpoint supplied by this command is used for the connection.
+        public byte[] TcpToken { get; set; }
+
+        // Manifest: one SHA-256 per block. Have: little-endian bitmap. Block: raw or LZ4 data.
+        public byte[] Payload { get; set; }
+    }
+}

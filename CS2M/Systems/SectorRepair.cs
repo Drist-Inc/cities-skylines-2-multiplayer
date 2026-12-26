@@ -1,0 +1,346 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+using CS2M.API;
+using CS2M.API.Networking;
+using CS2M.Commands.Data.Internal;
+using CS2M.Networking;
+using Unity.Mathematics;
+
+namespace CS2M.Systems
+{
+    internal static class SectorRepair
+    {
+        private static readonly Queue<(ulong page, ulong digest)> Pages = new();
+        private static readonly List<SectorRecord> Remote = new();
+        private static readonly List<SectorRecord> Here = new();
+        private static readonly SectorAgreement Agreement = new();
+        private static uint _survey;
+        private static long _revision, _sendAt, _timeout;
+        private static ulong _hostHash, _localHash, _expected, _hostMax;
+        private static int _hostCount;
+        private static SectorCommand _request;
+        private static NetworkEntityRegistrySystem _registry;
+        private static float3? _focus;
+        private static bool _reported;
+        private static long _checkingRevision = -1;
+        private static int _matches;
+
+        internal static int Status { get; private set; }
+        internal static int DifferenceCount { get; private set; }
+        internal static bool NeedsAttention => Status == 2 && !Equivalent &&
+            NetworkInterface.Instance.LocalPlayer.Recovery.Confirmed && ToolSyncState.Guard.ConsecutiveMismatches >= 6;
+        internal static bool Equivalent
+        {
+            get
+            {
+                if (!Agreement.Confirmed) return false;
+                var stream = NetworkInterface.Instance.LocalPlayer.Construction;
+                return stream.ReceivedThrough == _revision && !stream.HasGap && stream.FailedRevision == 0;
+            }
+        }
+        internal static bool TryGetFocus(out float3 position)
+        {
+            position = _focus.GetValueOrDefault();
+            return _focus.HasValue;
+        }
+
+        private static void End()
+        {
+            Pages.Clear();
+            Remote.Clear();
+            Here.Clear();
+            _request = null;
+            _registry = null;
+        }
+
+        internal static void Reset()
+        {
+            End();
+            Agreement.Reset();
+            _reported = false;
+            _checkingRevision = -1;
+            _matches = 0;
+            _focus = null;
+            Status = DifferenceCount = 0;
+        }
+
+        internal static bool CanInspect(NetworkInterface net) =>
+            net.LocalPlayer.PlayerStatus == PlayerStatus.PLAYING && !net.IsTransferringWorld &&
+            ToolSyncState.CanCompareWorld && ToolSyncState.PendingLocalAction == null &&
+            ToolSyncState.PendingClientCreated.Count == 0 && ToolSyncState.Outbox.Count == 0;
+
+        internal static void Observe(NetworkEntityRegistrySystem registry, WorldChecksumCommand host,
+            bool matches, int consecutive)
+        {
+            var stream = NetworkInterface.Instance.LocalPlayer.Construction;
+            if (matches)
+            {
+                NetworkInterface.Instance.LocalPlayer.Recovery.Clear();
+                bool wasDifferent = Status == 1 || Status == 2;
+                End();
+                Agreement.Reset();
+                _focus = null;
+                _reported = false;
+                DifferenceCount = 0;
+                Status = wasDifferent ? 3 : 0;
+                // This comparison covers object bindings, not arbitrary tools.
+                // Never acknowledge a rejected edit merely because its count matches.
+                if (stream.FailedRevision != 0 && stream.FailureReason == ConstructionReceiver.IncompleteBindings)
+                {
+                    if (_checkingRevision != host.Revision) _matches = 0;
+                    _checkingRevision = host.Revision;
+                    if (++_matches >= 2 && stream.ConfirmCompleteBindings(host.Revision))
+                    {
+                        Status = 3;
+                        ToolSyncState.History.Recovered(host.Revision);
+                    }
+                }
+                return;
+            }
+
+            _matches = 0;
+            if (registry.RegisteredCount != host.RegisteredCount) Agreement.Reset();
+            bool same = _revision == host.Revision && _hostHash == host.Hash &&
+                _localHash == registry.Sectors.WorldHash && _hostCount == host.RegisteredCount;
+            if (!same)
+            {
+                NetworkInterface.Instance.LocalPlayer.Recovery.Clear();
+                End();
+                _reported = false;
+                _focus = null;
+                DifferenceCount = 0;
+            }
+            if (Agreement.Current(registry.Sectors, host.Revision, host.RegisteredCount, host.Hash) && Equivalent) return;
+            if (consecutive < 2) { Status = 1; return; }
+            if (_request != null && _registry == registry) return;
+            End();
+            Status = 2;
+            if (!CanInspect(NetworkInterface.Instance)) return;
+            if (++_survey == 0) ++_survey;
+            _revision = host.Revision;
+            _localHash = registry.Sectors.WorldHash;
+            _hostHash = host.Hash;
+            _hostCount = host.RegisteredCount;
+            _registry = registry;
+            Schedule(true, 0);
+        }
+
+        private static void Schedule(bool summary, ulong page)
+        {
+            _request = new SectorCommand
+            {
+                Revision = _revision, WorldHash = _hostHash, Page = page, Survey = _survey,
+                Summary = summary, Values = summary ? null : _registry.Sectors.Values(page)
+            };
+            _timeout = 0;
+            _sendAt = NetworkInterface.Instance.LocalPlayer.NowMs + 110;
+        }
+
+        private static bool Current(LocalPlayer local) => local.PlayerType == PlayerType.CLIENT &&
+            local.Construction.ReceivedThrough == _revision && !local.Construction.HasGap &&
+            _registry != null && _registry.Sectors.Revision == _revision &&
+            _registry.Sectors.WorldHash == _localHash && CanInspect(NetworkInterface.Instance);
+
+        internal static void Poll(LocalPlayer local)
+        {
+            if (_request == null) return;
+            if (!Current(local) || _timeout != 0 && local.NowMs > _timeout)
+            {
+                End();
+                return;
+            }
+            if (_timeout != 0 || local.NowMs < _sendAt) return;
+            _timeout = local.NowMs + 3500;
+            local.SendToServer(_request);
+        }
+
+        internal static void Receive(NetworkEntityRegistrySystem registry, SectorCommand cmd)
+        {
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (_request == null || _timeout == 0 || _registry != registry || !Current(local) || !cmd.Reply ||
+                cmd.Survey != _survey || cmd.WorldHash != _hostHash || cmd.Revision != _revision ||
+                cmd.Page != _request.Page || cmd.Summary != _request.Summary ||
+                cmd.MaxPage > SectorPlan.LastPage) return;
+            var table = registry.Sectors;
+            if (cmd.Summary && cmd.Page == 0) _hostMax = cmd.MaxPage;
+            else if (_hostMax != cmd.MaxPage) { End(); return; }
+            if (cmd.Summary)
+            {
+                if (cmd.Values?.Length != SectorTable.Window || cmd.Rows != null) return;
+                if (!SectorPlan.CanSurvey(table.MaxPage, cmd.MaxPage)) { End(); return; }
+                for (int i = 0; i < cmd.Values.Length; ++i)
+                {
+                    ulong page = cmd.Page + (ulong)i;
+                    if (cmd.Values[i] != table.Digest(page)) Pages.Enqueue((page, cmd.Values[i]));
+                }
+                ulong next = cmd.Page + SectorTable.Window;
+                if (next <= Math.Max(table.MaxPage, cmd.MaxPage))
+                {
+                    Schedule(true, next);
+                    return;
+                }
+            }
+            else
+            {
+                if (!SectorPlan.ValidatePage(cmd, _request.Values, table.Digest(cmd.Page), _expected))
+                {
+                    End();
+                    return;
+                }
+                foreach (var other in cmd.Rows)
+                {
+                    if (Remote.Count == SectorTable.Limit) { Complete(false); return; }
+                    var mine = registry.ReadSectorRecord(other.Id, _request.Values[(other.Id - 1) % SectorTable.Width]);
+                    if (mine == null) { End(); return; }
+                    Remote.Add(other);
+                    Here.Add(mine);
+                }
+            }
+            if (Pages.Count == 0) { Complete(true); return; }
+            var detail = Pages.Dequeue();
+            _expected = detail.digest;
+            Schedule(false, detail.page);
+        }
+
+        private static void Complete(bool complete)
+        {
+            try
+            {
+                DifferenceCount = Remote.Count;
+                bool full = complete && Pages.Count == 0 && _hostMax == _registry.Sectors.MaxPage &&
+                    _registry.RegisteredCount == _hostCount;
+                bool rounding = Agreement.Verify(_registry.Sectors, _revision, _hostCount, _hostHash, Here, Remote, full);
+                if (Remote.Count == 0) return;
+                // Terrain readback can update already committed road furniture on
+                // later frames. Repair only a verified child, never its parent road.
+                if (!rounding && _registry.AlignSectorDecorations(Here, Remote) > 0)
+                {
+                    Status = 1;
+                    NetworkInterface.Instance.LocalPlayer.Recovery.Clear();
+                    Log.Info($"[Sector] Restored road furniture from host at revision {_revision}. Awaiting verification.");
+                    return;
+                }
+                var first = Remote[0].Fingerprint != 0 ? Remote[0] : Here[0];
+                _focus = new float3(first.X, first.Y, first.Z);
+                if (!_reported)
+                {
+                    _reported = true;
+                    RecordIncident(complete);
+                }
+                if (rounding)
+                {
+                    NetworkInterface.Instance.LocalPlayer.Recovery.Clear();
+                    if (Equivalent)
+                    {
+                        Status = DifferenceCount = 0;
+                        _focus = null;
+                        Log.Info($"[Sector] Confirmed {Remote.Count} rounding differences in two full surveys at revision {_revision}. No bindings changed.");
+                    }
+                    else Status = 1;
+                    return;
+                }
+                if (!complete)
+                {
+                    // A saturated survey cannot prove equivalence or justify a
+                    // partial edit. A repeated count mismatch or a known missed
+                    // commit still warrants a complete, authoritative snapshot.
+                    if (_registry.RegisteredCount != _hostCount ||
+                        NetworkInterface.Instance.LocalPlayer.Construction.FailedRevision != 0)
+                        CheckRecovery();
+                    return;
+                }
+                // Replay only when a single skipped action accounts for the entire
+                // difference. Do not mix a binding change and a tool replay in one pass.
+                if (Here.TrueForAll(row => row.Fingerprint == 0))
+                {
+                    var replay = _registry.World.GetExistingSystemManaged<ToolSyncReplaySystem>();
+                    if (replay?.RetrySkippedCreation(Remote) == true) Status = 1;
+                    else CheckRecovery();
+                    return;
+                }
+                var before = new List<SectorRecord>();
+                var after = new List<SectorRecord>();
+                for (int i = 0; i < Here.Count; i++)
+                {
+                    // A change to a node ID also changes its adjacent edges' checksums.
+                    if (Here[i].Key == Remote[i].Key && Here[i].Detail == Remote[i].Detail) continue;
+                    before.Add(Here[i]);
+                    after.Add(Remote[i]);
+                }
+                if (!_registry.ApplySectorPlan(before, after))
+                {
+                    CheckRecovery();
+                    return;
+                }
+                // Keep the warning until an independent, fresh checksum from the host.
+                Log.Info($"[Sector] Reassigned {before.Count} verified bindings at revision {_revision}. Awaiting verification.");
+                Status = 1;
+            }
+            finally { End(); }
+        }
+
+        private static void CheckRecovery()
+        {
+            var local = NetworkInterface.Instance.LocalPlayer;
+            bool material = local.Construction.FailedRevision != 0;
+            for (int i = 0; !material && i < Here.Count; i++)
+            {
+                var a = Here[i];
+                var b = Remote[i];
+                double dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
+                material = a.Fingerprint == 0 || b.Fingerprint == 0 ||
+                    dx * dx + dy * dy + dz * dz > 0.02 * 0.02 ||
+                    a.Curve != null && b.Curve != null && SectorPrecision.CurveDelta(a.Curve, b.Curve) > 0.02;
+            }
+            if (!local.Recovery.Observe(local.NowMs, _revision, _localHash, _hostHash, Current(local), material))
+                return;
+            if (Chat.Instance is UI.ChatPanel panel)
+            {
+                Log.Warn($"[Sector] Confirmed construction mismatch at revision {_revision}. Requesting one host snapshot.");
+                panel.RecoverConstruction();
+            }
+        }
+
+        private static void RecordIncident(bool complete)
+        {
+            var stream = NetworkInterface.Instance.LocalPlayer.Construction;
+            Log.Warn($"[Sector] Revision {_revision}, differences={Remote.Count}, complete={complete}, localCount={_registry.RegisteredCount}, hostCount={_hostCount}.");
+            // Persist only numeric evidence and outcomes. No chat, names, credentials or save data.
+            var b = new StringBuilder();
+            b.AppendLine($"UTC={DateTime.UtcNow:O} received={stream.ReceivedThrough} applied={stream.AppliedThrough} failed={stream.FailedRevision}");
+            b.AppendLine($"local={_localHash:x16} host={_hostHash:x16} complete={complete}");
+            foreach (var e in ToolSyncState.History.Entries)
+                b.AppendLine($"revision={e.Revision} playerId={e.Author} seq={e.ActionSeq} result={e.Result}");
+            for (int i = 0; i < Remote.Count; i++)
+            {
+                var a = Here[i];
+                var b2 = Remote[i];
+                string delta = FormattableString.Invariant(
+                    $"id={a.Id} class={SectorPrecision.Classify(a, b2)} deltaXYZ=({b2.X - (double)a.X:F7},{b2.Y - (double)a.Y:F7},{b2.Z - (double)a.Z:F7}) maxCurveDelta={SectorPrecision.CurveDelta(a.Curve, b2.Curve):F7}");
+                if (i < 3) Log.Info("[Sector] " + delta);
+                b.Append(delta).AppendLine(FormattableString.Invariant(
+                    $" local={a.Fingerprint:x16} at={a.X:G9},{a.Y:G9},{a.Z:G9} host={b2.Fingerprint:x16} at={b2.X:G9},{b2.Y:G9},{b2.Z:G9} sameKey={a.Key == b2.Key} sameContext={a.Detail == b2.Detail}"));
+                if (a.Links != null || b2.Links != null)
+                    b.AppendLine($"  links local={Links(a)} host={Links(b2)}");
+            }
+            static string Links(SectorRecord row) => row.Links == null ? "unknown" : string.Join(",", row.Links);
+            var directory = Path.Combine(UnityEngine.Application.persistentDataPath, "Logs");
+            var report = b.ToString();
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    if (!Directory.Exists(directory) ||
+                        (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return;
+                    string path = Path.Combine(directory, "CS2M-Desync.txt");
+                    if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+                    File.WriteAllText(path, report);
+                }
+                catch (Exception ex) { Log.Warn("[Sector] Cannot save diagnostics: " + ex.Message); }
+            });
+        }
+    }
+}

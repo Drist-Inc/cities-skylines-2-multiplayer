@@ -1,0 +1,144 @@
+extern alias MsgPack;
+using System;
+using CS2M.API.Commands;
+using CS2M.Networking;
+using CS2M.Systems;
+using MsgPack::MessagePack;
+using MsgPack::MessagePack.Attributeless;
+using NUnit.Framework;
+using Unity.Mathematics;
+
+namespace CS2M.Test
+{
+    public sealed class ConstructionRecoveryTests
+    {
+        [Test]
+        public void HistoryKeepsTheLastHundredAcrossResyncWithoutDuplicatingConfirmations()
+        {
+            var history = new ConstructionHistory();
+            for (uint i = 1; i <= 350; ++i)
+            {
+                var cmd = new CS2M.Commands.Data.Tools.ToolActionCommand { SenderId = 1, ActionSeq = i };
+                history.Record(cmd, "pending");
+                if (i < 350) history.Record(cmd, "applied");
+            }
+            history.OnResync();
+            Assert.That(history.Entries.Count, Is.EqualTo(100));
+            Assert.That(history.Entries[0].ActionSeq, Is.EqualTo(251));
+            Assert.That(history.Entries[99].Result, Is.EqualTo("expired"));
+            Assert.That(history.Entries[98].Result, Is.EqualTo("applied"));
+            history.Clear();
+            Assert.That(history.Entries, Is.Empty);
+        }
+
+        [Test]
+        public void ReusedCabinetsMatchByUniquePlacementAcrossDifferentSurvivingIds()
+        {
+            var host = new[]
+            {
+                new RoadDecoration { OwnerId = 204509, Id = 204543, Prefab = "box", Qw = 1, X = 874, Z = 212 },
+                new RoadDecoration { OwnerId = 204509, Id = 204544, Prefab = "box", Qw = 1, X = 879, Z = 196 }
+            };
+            var positions = new[] { new float3(879, .03f, 196), new float3(874, -.15f, 212) };
+            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.EqualTo(new[] { 1, 0 }));
+            host[1].OwnerId++;
+            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.Null);
+            host[1].OwnerId--;
+            host[1].Id--;
+            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.Null);
+            host[1].Id++;
+            positions[0] = positions[1];
+            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.Null);
+        }
+
+        [Test]
+        public void RoadObjectPoseRequiresSameOwnerPrefabAndFiniteLocalChange()
+        {
+            var row = new RoadDecoration { OwnerId = 3, Id = 14, Prefab = "lamp", Qw = 1, Y = 0.3f };
+            Assert.That(row.CanAlign(3, "lamp", default), Is.True);
+            Assert.That(row.CanAlign(4, "lamp", default), Is.False);
+            Assert.That(row.CanAlign(3, "sign", default), Is.False);
+            Assert.That(row.CanAlign(3, "lamp", new float3(10, 0, 0)), Is.False);
+            row.Qw = float.PositiveInfinity;
+            Assert.That(row.CanAlign(3, "lamp", default), Is.False);
+            row.Qw = 1;
+            row.X = float.NaN;
+            Assert.That(row.CanAlign(3, "lamp", default), Is.False);
+        }
+
+        [Test]
+        public void NewWorkOrNewEvidenceRestartsQuietSurvey()
+        {
+            var gate = new ConstructionRecovery();
+            Assert.That(gate.Observe(1000, 3, 10, 11, true, true), Is.False);
+            Assert.That(gate.Observe(6000, 4, 10, 11, true, true), Is.False);
+            Assert.That(gate.Observe(11000, 4, 10, 12, true, true), Is.False);
+            Assert.That(gate.Observe(16000, 4, 10, 12, false, true), Is.False);
+            Assert.That(gate.Observe(21000, 4, 10, 12, true, true), Is.False);
+            Assert.That(gate.Observe(22000, 4, 10, 12, true, true), Is.False);
+            Assert.That(gate.Observe(26000, 4, 10, 12, true, true), Is.True);
+            Assert.That(gate.Observe(900000, 4, 10, 12, true, true), Is.False);
+        }
+
+        [Test]
+        public void NoReloadLoopAfterSnapshotOrRounding()
+        {
+            var gate = new ConstructionRecovery();
+            for (int i = 1; i < 10; i++)
+                Assert.That(gate.Observe(i * 5000, 2, 1, 2, true, false), Is.False);
+            Assert.That(gate.Observe(50000, 2, 1, 2, true, true), Is.False);
+            Assert.That(gate.Observe(55000, 2, 1, 2, true, true), Is.True);
+            gate.Snapshot(3);
+            Assert.That(gate.Observe(60000, 3, 1, 2, true, true), Is.False);
+            Assert.That(gate.Observe(65000, 3, 1, 2, true, true), Is.False);
+            Assert.That(gate.Observe(70000, 4, 1, 2, true, true), Is.False);
+            Assert.That(gate.Observe(75000, 4, 1, 2, true, true), Is.False);
+            gate.Disconnect();
+            Assert.That(gate.Observe(80000, 1, 1, 2, true, true), Is.False);
+            Assert.That(gate.Observe(85000, 1, 1, 2, true, true), Is.True);
+        }
+
+        [Test]
+        public void PreviewRotatesBoundedPacketsAndClearsAfterDemolition()
+        {
+            var batch = new ToolPreviewBatch();
+            for (int i = 0; i < 150; i++) batch.Point(new float3(i, 2, 3), 2, true);
+            Assert.That(batch.Count, Is.EqualTo(144));
+            var model = MessagePackSerializerOptions.Standard.Configure()
+                .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(PlayerToolPreviewCommand).Assembly)
+                .Build();
+            for (int i = 0; i < 12; i++)
+            {
+                var message = batch.Update(i * .05);
+                Assert.That(message.Page, Is.EqualTo(i));
+                Assert.That(message.IsValid(), Is.True);
+                Assert.That(message.Data[0], Is.Negative);
+                var bytes = MessagePackSerializer.Serialize<CommandBase>(message, model);
+                Assert.That(bytes.Length, Is.LessThan(1000));
+                var copy = (PlayerToolPreviewCommand)MessagePackSerializer.Deserialize<CommandBase>(bytes, model);
+                Assert.That(copy.Data, Is.EqualTo(message.Data));
+            }
+            batch.Begin();
+            Assert.That(batch.Update(1).IsValid(), Is.True);
+            Assert.That(batch.Update(2), Is.Null);
+        }
+
+        [Test]
+        public void MalformedPreviewIsRejectedBeforeDrawing()
+        {
+            var packet = new PlayerToolPreviewCommand();
+            Assert.That(packet.IsValid(), Is.False);
+            packet.Data = Array.Empty<float>();
+            Assert.That(packet.IsValid(), Is.True);
+            var batch = new ToolPreviewBatch();
+            batch.Lot(default, 0, 4, 8, false);
+            packet = batch.Update(1);
+            Assert.That(packet.IsValid(), Is.True);
+            packet.Page = 1;
+            Assert.That(packet.IsValid(), Is.False);
+            packet.Page = 0;
+            packet.Data[2] = float.NaN;
+            Assert.That(packet.IsValid(), Is.False);
+        }
+    }
+}
