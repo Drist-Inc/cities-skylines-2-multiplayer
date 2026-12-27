@@ -2,13 +2,14 @@
 # Cross-platform build, test, and Windows release archive packager for CS2M.
 set -euo pipefail
 
-VERSION="${1:-1.3.2}"
+VERSION="${1:-1.3.4}"
 CONFIG="${2:-Release}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGE_ROOT="$REPO_ROOT/artifacts/release-stage"
 MOD_DIR="$STAGE_ROOT/Mods/CS2M"
 DIST_DIR="$REPO_ROOT/dist"
 
+node "$REPO_ROOT/scripts/check-release-version.cjs" "$VERSION"
 rm -rf "$STAGE_ROOT"
 mkdir -p "$MOD_DIR" "$DIST_DIR"
 

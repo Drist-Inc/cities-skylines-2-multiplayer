@@ -1,7 +1,7 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [string]$Version = "1.3.2",
+    [string]$Version = "1.3.4",
     [string]$ManagedPath = "",
     [string]$OutputDir = "dist",
     [switch]$SkipTests
@@ -13,6 +13,9 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $StageRoot = Join-Path $RepoRoot "artifacts\release-stage"
 $ModDir = Join-Path $StageRoot "Mods\CS2M"
 $DistDir = Join-Path $RepoRoot $OutputDir
+
+& node (Join-Path $PSScriptRoot "check-release-version.cjs") $Version
+if ($LASTEXITCODE -ne 0) { throw "Release version mismatch" }
 
 if (Test-Path $StageRoot) { Remove-Item -Recurse -Force $StageRoot }
 New-Item -ItemType Directory -Force -Path $ModDir | Out-Null
@@ -75,6 +78,11 @@ foreach ($doc in @("LICENSE", "README.md")) {
 foreach ($uiFile in @("CS2M.mjs", "CS2M.css")) {
     $uiPath = Join-Path $ModDir $uiFile
     if (-not (Test-Path $uiPath)) { throw "Missing UI bundle output: $uiPath" }
+}
+
+foreach ($binary in @("CS2M.dll", "CS2M.Updater.exe")) {
+    $identity = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $ModDir $binary))
+    if ($identity.Version.ToString() -ne "$Version.0") { throw "Incorrect version in $binary" }
 }
 
 $ZipName = "CS2M-$Version-win-x64.zip"

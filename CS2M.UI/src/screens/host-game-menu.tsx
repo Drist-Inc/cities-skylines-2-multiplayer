@@ -66,8 +66,8 @@ export const HostGameSettings = () => {
                                         setVal("SetUsername", val)
                                     }}></InputField>
                         <ExportLogs/>
-                        <MarkerSettings username={usernameValue}/>
                         <ModUpdates/>
+                        <MarkerSettings username={usernameValue}/>
                     </NavigationScope>
                 </Scrollable>
                 <div className={GameOptionsCSS.infoColumn}>

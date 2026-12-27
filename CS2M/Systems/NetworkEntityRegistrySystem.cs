@@ -394,6 +394,10 @@ namespace CS2M.Systems
 
         internal string Describe(Entity e) => ToolEntityIdentity.Describe(EntityManager, e, _prefabTable);
 
+        internal string SelectionDetail(Entity entity) => EntityManager.HasComponent<Game.Routes.TransportLine>(entity)
+            ? DistrictDeletePatch.Detail(EntityManager, this, entity, CS2M.Commands.Data.Tools.AreaRemoval.TransportLine)
+            : Describe(entity);
+
         public string GetCanonicalKey(Entity e)
         {
             return BuildCanonicalSortKey(e);

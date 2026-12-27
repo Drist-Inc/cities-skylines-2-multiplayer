@@ -25,13 +25,16 @@ jobs:
       - name: Resolve release version
         id: ver
         shell: pwsh
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $v = "${{ inputs.version }}".TrimStart("v")
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+            $v = $env:DISPATCH_VERSION.TrimStart("v")
           } else {
-            $v = "${{ github.ref_name }}".TrimStart("v")
+            $v = $env:GITHUB_REF_NAME.TrimStart("v")
           }
-          if ([string]::IsNullOrWhiteSpace($v)) { throw "Could not determine release version" }
+          node scripts/check-release-version.cjs $v
+          if ($LASTEXITCODE) { throw "Version mismatch" }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Release version: $v"
 
@@ -52,6 +55,9 @@ jobs:
             $dllDir = (Get-ChildItem -Path $dest -Recurse -Filter "Game.dll" | Select-Object -First 1).DirectoryName
             if (-not $dllDir) { throw "Game.dll not found inside CSII_MANAGED_ARCHIVE_URL archive" }
             "path=$dllDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } elseif ($env:GITHUB_EVENT_NAME -eq "push") {
+            Write-Host "Using the Windows package built by Flow for this tag."
+            "external=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
             throw "Release requires CSII_MANAGED_ARCHIVE_URL secret or CSII_MANAGED_PATH variable."
           }
@@ -62,13 +68,62 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Setup Node.js 20
+        if: steps.managed.outputs.external != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: CS2M.UI/package-lock.json
 
+      # Flow builds the game-dependent assemblies. Only the standalone updater
+      # needs to be built on the Windows runner in this configuration.
+      - name: Build standalone updater
+        if: steps.managed.outputs.external == 'true'
+        run: dotnet build CS2M.Updater/CS2M.Updater.csproj -c Release
+
+      - name: Check Flow package and include the updater if missing
+        if: steps.managed.outputs.external == 'true'
+        timeout-minutes: 12
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $name = "CS2M-$version-win-x64.zip"
+          $api = "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag"
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            $metadata = gh api $api 2>$null
+            if ($LASTEXITCODE) { Start-Sleep -Seconds 10; continue }
+            $release = $metadata | ConvertFrom-Json
+            if ($release.id -and !$release.draft -and !$release.prerelease) {
+              $asset = $release.assets | Where-Object name -eq $name
+              if ($asset.digest -match '^sha256:[0-9a-f]{64}$' -and $asset.size -le 32MB -and
+                  $release.assets.name -contains "SHA256SUMS.txt") { $ready = $true; break }
+            }
+            Start-Sleep -Seconds 10
+          }
+          if (!$ready) { throw "Flow did not publish the expected archive for $tag" }
+          gh release download $tag --pattern $name --dir dist
+          if ($LASTEXITCODE) { throw "Release download failed" }
+          $zip = "dist/$name"
+          if ("sha256:$((Get-FileHash $zip).Hash)" -ne $asset.digest) { throw "Release digest changed" }
+          powershell.exe -NoProfile -File ./scripts/complete-release.ps1 -ZipPath $zip -Version $version
+          if ($LASTEXITCODE) { throw "Release preflight failed" }
+          if ("sha256:$((Get-FileHash $zip).Hash)" -ne $asset.digest) {
+            $commit = gh api "repos/$env:GITHUB_REPOSITORY/commits/$tag" --jq .sha
+            $latest = gh api $api | ConvertFrom-Json
+            $current = $latest.assets | Where-Object name -eq $name
+            if ($commit -ne $env:GITHUB_SHA -or $current.id -ne $asset.id -or $current.digest -ne $asset.digest) {
+              throw "Release changed during packaging"
+            }
+            gh release upload $tag $zip dist/SHA256SUMS.txt --clobber
+            if ($LASTEXITCODE) { throw "Could not publish the completed archive" }
+          }
+
       - name: Build, test & package release
+        if: steps.managed.outputs.external != 'true'
         shell: pwsh
         run: |
           .\scripts\package-release.ps1 `
@@ -86,7 +141,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.managed.outputs.external != 'true' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

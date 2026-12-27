@@ -16,6 +16,7 @@
   "CS2M.UI.Update.failed": "Vorbereitung fehlgeschlagen. Details in CS2M.log.",
   "CS2M.UI.Update.queued": "Bereit. Beende das Spiel normal und warte vor dem Neustart auf die Installation.",
   "CS2M.UI.Update.unsupported": "Installation im Spiel erfordert Windows.",
+  "CS2M.UI.Update.missingHelper": "CS2M.Updater.exe fehlt. Beende das Spiel und ersetze den Ordner CS2M durch den vollständigen Ordner aus dem ZIP-Archiv der neuesten GitHub-Version.",
   "CS2M.UI.Update.check": "Nach Updates suchen",
   "CS2M.UI.Update.stage": "Herunterladen und nach Spielende installieren",
   "CS2M.UI.Coop.area": "Gebiet",

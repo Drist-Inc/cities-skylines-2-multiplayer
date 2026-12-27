@@ -8,12 +8,13 @@ const servers = bindValue<string[]>(mod.id, "SavedServers", []);
 const result = bindValue<string>(mod.id, "SavedServerStatus", "");
 const L = ({id}: {id: string}) => <LocalizedString id={"CS2M.UI.Servers." + id}/>;
 
-export const SavedServers = () => {
+export const SavedServers = ({disabled}: {disabled: boolean}) => {
     const labels = useValue(servers);
     const status = useValue(result);
     return <div className={styles.servers}>
         <div className={styles.row}>
-            <Button variant="flat" className={styles.action} onSelect={() => trigger(mod.id, "SaveServer")}>
+            <Button variant="flat" className={styles.action} disabled={disabled}
+                    onSelect={() => trigger(mod.id, "SaveServer")}>
                 <L id="save"/>
             </Button>
             {status && <div className={status === "saved" ? styles.success : styles.error}><L id={status}/></div>}
@@ -26,11 +27,11 @@ export const SavedServers = () => {
                     <div>{endpoint}</div>
                     <div className={styles.username}>{username}</div>
                 </div>
-                <Button variant="flat" className={styles.action}
+                <Button variant="flat" className={styles.action} disabled={disabled}
                         onSelect={() => trigger(mod.id, "JoinSavedServer", label)}>
                     <L id="connect"/>
                 </Button>
-                <Button variant="flat" className={styles.forget}
+                <Button variant="flat" className={styles.forget} disabled={disabled}
                         onSelect={() => trigger(mod.id, "ForgetServer", label)}>
                     <L id="forget"/>
                 </Button>

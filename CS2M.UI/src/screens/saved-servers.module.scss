@@ -1,6 +1,7 @@
 .servers {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     margin: 10rem 0;
     font-size: var(--fontSizeS);
     color: #fff;

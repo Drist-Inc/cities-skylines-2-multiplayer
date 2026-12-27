@@ -1,6 +1,7 @@
 .recovery {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     align-items: flex-start;
     margin-top: 20rem;
     color: #fff;
@@ -10,7 +11,7 @@
 .updateHeading {
     align-self: stretch;
     flex-shrink: 0;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }
 
 .heading, .updateHeading {
@@ -21,6 +22,8 @@
 
 .actions { display: flex; flex-direction: row; }
 .choice, .label {
+    max-width: 100%;
+    white-space: normal;
     padding: 6rem 10rem;
     margin: 3rem 6rem 3rem 0;
     font-size: var(--fontSizeS);
@@ -29,5 +32,6 @@
     border-radius: 4rem;
 }
 .choice:hover { background-color: #346483; color: white; }
-.hint { margin: 5rem 0; max-width: 500rem; }
+.hint, .error { max-width: 100%; overflow-wrap: anywhere; }
+.hint { margin: 5rem 0; }
 .error { color: #ffad9a; margin-top: 5rem; }

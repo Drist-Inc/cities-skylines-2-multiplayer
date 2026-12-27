@@ -16,6 +16,7 @@
   "CS2M.UI.Update.failed": "Не удалось подготовить обновление. Подробности в CS2M.log.",
   "CS2M.UI.Update.queued": "Готово. Закройте игру обычным способом и дождитесь установки перед новым запуском.",
   "CS2M.UI.Update.unsupported": "Установка из игры доступна только в Windows.",
+  "CS2M.UI.Update.missingHelper": "Нет файла CS2M.Updater.exe. Закройте игру и замените папку CS2M целиком из ZIP-архива последнего релиза на GitHub.",
   "CS2M.UI.Update.check": "Проверить обновления",
   "CS2M.UI.Update.stage": "Скачать и обновить после выхода",
   "CS2M.UI.Coop.area": "Район",

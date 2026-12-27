@@ -165,7 +165,6 @@ namespace CS2M.Systems
                 if (local.PlayerType == PlayerType.NONE || local.PlayerStatus != PlayerStatus.PLAYING) return -1;
                 var cmd = Capture(toolName, constructionOnly: true);
                 if (cmd == null) return 0;
-                cmd.AwaitHost = true;
                 string reason = ToolSyncState.Guard.GetRejection(cmd);
                 if (reason != null)
                 {
@@ -184,9 +183,6 @@ namespace CS2M.Systems
                 }
                 else
                 {
-                    if (NetworkDemolition.TryUseSelectionRevision(cmd, local.Construction, LiveEndpoints))
-                        Log.Info($"[ToolSync] Fresh network demolition seq={cmd.ActionSeq}, " +
-                                 $"selected at {cmd.BaseRevision}, applied through {local.Construction.AppliedThrough}.");
                     if (ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs)) return -1;
                     ToolSyncState.History.Record(cmd, "pending");
                     if (!ToolSyncState.Outbox.Enqueue(cmd, local.NowMs)) return -1;
@@ -202,7 +198,7 @@ namespace CS2M.Systems
             return -1;
         }
 
-        private (ulong start, ulong end) LiveEndpoints(ulong id)
+        private SelectionTarget LiveTarget(ulong id)
         {
             bool Live(Entity item) => item != Entity.Null && EntityManager.Exists(item) &&
                 !EntityManager.HasComponent<Deleted>(item) && !EntityManager.HasComponent<Temp>(item);
@@ -211,11 +207,13 @@ namespace CS2M.Systems
                 _registry.TryGetEntity(value, out var bound) && bound == node ? value : 0;
 
             if (!_registry.TryGetEntity(id, out var entity) || !Live(entity) ||
-                !_registry.TryGetNetId(entity, out var back) || back != id ||
-                !EntityManager.HasComponent<Edge>(entity) || !EntityManager.HasComponent<Curve>(entity))
-                return default;
+                !_registry.TryGetNetId(entity, out var back) || back != id) return default;
+            if (EntityManager.HasComponent<Game.Net.Node>(entity)) return SelectionTarget.Node;
+            if (!EntityManager.HasComponent<Edge>(entity))
+                return SelectionTarget.Object(_registry.SelectionDetail(entity));
+            if (!EntityManager.HasComponent<Curve>(entity)) return default;
             var edge = EntityManager.GetComponentData<Edge>(entity);
-            return (NodeId(edge.m_Start), NodeId(edge.m_End));
+            return SelectionTarget.Edge(NodeId(edge.m_Start), NodeId(edge.m_End));
         }
 
         private ToolActionCommand Capture(string toolName, bool constructionOnly = false)
@@ -248,6 +246,7 @@ namespace CS2M.Systems
             var cmd = new ToolActionCommand
             {
                 SenderId = local.PlayerId,
+                AwaitHost = constructionOnly,
                 BaseRevision = local.PlayerType == PlayerType.CLIENT ? local.Construction.AppliedThrough : network.Journal.Revision,
                 ActionSeq = ToolSyncState.NextActionSeq++,
                 ToolName = toolName ?? "Unknown",
@@ -309,6 +308,10 @@ namespace CS2M.Systems
                         Remember(def.NetCourse.End.EntityNetId);
                     }
                 }
+                if (local.PlayerType == PlayerType.CLIENT && local.Construction.FailedRevision != 0 &&
+                    ToolSelection.TryUseSelectionRevision(cmd, local.Construction, LiveTarget))
+                    Log.Info($"[ToolSync] Fresh {cmd.ToolName} seq={cmd.ActionSeq}, selected at {cmd.BaseRevision}, " +
+                             $"applied through {local.Construction.AppliedThrough}, first failure {local.Construction.FailedRevision}.");
                 int missing = cmd.Definitions.FindAll(d => d.MissingDeleteDependency).Count;
                 if (missing > 0)
                     Log.Warn($"[ToolSync] {cmd.ToolName} seq={cmd.ActionSeq} has {missing} unresolved deletion dependencies.");
@@ -352,7 +355,8 @@ namespace CS2M.Systems
 
             bool deleting = (cd.m_Flags & CreationFlags.Delete) != 0;
             if (deleting || route || EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e)
-                || EntityManager.HasBuffer<Game.Areas.Node>(e))
+                || EntityManager.HasBuffer<Game.Areas.Node>(e) || EntityManager.HasComponent<Upgraded>(e)
+                || EntityManager.HasComponent<BrushDefinition>(e) || EntityManager.HasComponent<Zoning>(e))
             {
                 dto.MissingDependency = (cd.m_Original != Entity.Null && originalNetId == 0) ||
                     (cd.m_Owner != Entity.Null && ownerNetId == 0) ||
@@ -865,7 +869,8 @@ namespace CS2M.Systems
                     {
                         bool ready = !_tempQuery.IsEmpty || !cmd.Definitions.Exists(d => d.NetCourse != null || d.RouteWaypoints != null ||
                             d.ObjectDef != null || d.AreaNodes?.Count > 0 || (d.Flags & (uint)CreationFlags.Delete) != 0);
-                        var result = _previewGate.Result(cmd, session, UnityEngine.Time.frameCount, ready, HasPreviewError(cmd));
+                        string previewError = PreviewError(cmd);
+                        var result = _previewGate.Result(cmd, session, UnityEngine.Time.frameCount, ready, previewError != null);
                         if (result == PreviewStep.Wait)
                         {
                             keepQueued = true;
@@ -879,7 +884,7 @@ namespace CS2M.Systems
                         }
                         else if (result == PreviewStep.Error)
                         {
-                            Reject(cmd, "Game rejected the preview or an original entity was deleted");
+                            Reject(cmd, previewError);
                         }
                         else if (result == PreviewStep.Apply)
                         {
@@ -945,10 +950,11 @@ namespace CS2M.Systems
             }
         }
 
-        private bool HasPreviewError(ToolActionCommand cmd)
+        private string PreviewError(ToolActionCommand cmd)
         {
             var check = SyncWatch.Start();
-            bool error = !_errorQuery.IsEmptyIgnoreFilter || _originalDeleted.GetOriginalDeletedResult(0);
+            string error = !_errorQuery.IsEmptyIgnoreFilter ? "Game rejected the preview" :
+                _originalDeleted.GetOriginalDeletedResult(0) ? "Original entity was deleted during preview" : null;
             check.Report("preview validation", cmd);
             return error;
         }
@@ -1187,10 +1193,15 @@ namespace CS2M.Systems
                         return $"Missing target #{reference?.NetId}";
                     if (!ToolBindingMatcher.Equivalent(reference.CanonicalKey, _registry.GetCanonicalKey(target)))
                         return $"Changed target #{reference.NetId}";
-                    if ((EntityManager.HasComponent<Edge>(target) || EntityManager.HasComponent<Game.Net.Node>(target)) &&
-                        (reference.Witness == null ? reference.Detail != _registry.Describe(target) :
-                            !RoadWitness.Matches(reference.Witness, RoadWitness.Capture(_registry, target))))
-                        return $"Changed road geometry or junction #{reference.NetId}";
+                    if (EntityManager.HasComponent<Edge>(target) || EntityManager.HasComponent<Game.Net.Node>(target))
+                    {
+                        if (reference.Witness == null ? reference.Detail != _registry.Describe(target) :
+                            !RoadWitness.Matches(reference.Witness, RoadWitness.Capture(_registry, target)))
+                            return $"Changed road geometry or junction #{reference.NetId}";
+                    }
+                    else if (cmd.Removal == AreaRemoval.None && (reference.Witness != null ||
+                             reference.Detail != null && reference.Detail != _registry.SelectionDetail(target)))
+                        return $"Changed target detail #{reference.NetId}";
                 }
             }
             foreach (var dto in cmd.Definitions)

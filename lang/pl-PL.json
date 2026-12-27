@@ -16,6 +16,7 @@
   "CS2M.UI.Update.failed": "Nie udało się przygotować aktualizacji. Szczegóły w CS2M.log.",
   "CS2M.UI.Update.queued": "Gotowe. Zamknij grę normalnie i poczekaj na instalację przed ponownym uruchomieniem.",
   "CS2M.UI.Update.unsupported": "Instalacja z gry wymaga systemu Windows.",
+  "CS2M.UI.Update.missingHelper": "Brak pliku CS2M.Updater.exe. Zamknij grę i zastąp folder CS2M całym folderem z archiwum ZIP najnowszego wydania na GitHubie.",
   "CS2M.UI.Update.check": "Sprawdź aktualizacje",
   "CS2M.UI.Update.stage": "Pobierz i zainstaluj po zamknięciu gry",
   "CS2M.UI.Coop.area": "Obszar",

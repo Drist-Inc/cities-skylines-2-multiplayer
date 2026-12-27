@@ -12,13 +12,14 @@ const el = React.createElement;
 // Run the actual screen components against the stock menu's five slots.
 // The game sends Escape to SubScreen.onClose or the Pause Menu action.
 function fixture(menu) {
-    const state = {modSupport: [], PlayerStatus: "INACTIVE", JoinErrorMessage: [], SavedServers: []};
+    const state = {modSupport: [], PlayerStatus: "INACTIVE", JoinErrorMessage: [], SavedServers: [],
+        UpdateState: "disabled", AvailableVersion: "", UpdaterMissing: false};
     const ui = {state, buttons: []};
     const passthrough = ({children}) => children;
     const modules = {
         "react": React,
         "react/jsx-runtime": require("react/jsx-runtime"),
-        "../../mod.json": {default: {id: "CS2M"}},
+        "../../mod.json": {default: require("../mod.json")},
         "cs2/api": {
             bindValue: (_, name) => name,
             useValue: name => state[name],
@@ -42,8 +43,9 @@ function fixture(menu) {
         })[name] || passthrough},
         "cs2/input": {FocusBoundary: passthrough, NavigationScope: passthrough},
         "./saved-servers.module.scss": {default: {}},
-        "cs2/ui": {Scrollable: passthrough, Button: ({onSelect, children}) => {
-            ui.buttons.push(onSelect);
+        "./host-recovery.module.scss": {default: {}},
+        "cs2/ui": {Scrollable: passthrough, Button: ({disabled, onSelect, children}) => {
+            ui.buttons.push(disabled ? null : onSelect);
             return children;
         }}, "cs2/l10n": {
             LocalizedString: ({id}) => id, useLocalization: () => ({translate: id => id})
@@ -52,7 +54,7 @@ function fixture(menu) {
         "../util/input-field": {InputField: ({disabled}) => disabled ? "locked" : "input"},
         "api": {}, "../api": {},
         "./marker-settings": {MarkerSettings: ({username}) => "markers:" + username},
-        "./host-recovery": {HostRecovery: () => null, restoreStatus: "RestoreStatus"}, "./mod-updates": {ModUpdates: () => null}
+        "./host-recovery": {HostRecovery: () => null, restoreStatus: "RestoreStatus"}
     };
     function load(file) {
         const source = fs.readFileSync(path.join(__dirname, "../src", file), "utf8");
@@ -64,6 +66,7 @@ function fixture(menu) {
         return exports;
     }
     modules["./saved-servers"] = load("screens/saved-servers.tsx");
+    modules["./mod-updates"] = load("screens/mod-updates.tsx");
     modules["../screens/join-game-menu"] = load("screens/join-game-menu.tsx");
     modules["../screens/host-game-menu"] = load("screens/host-game-menu.tsx");
     ui.settings = status => {
@@ -95,19 +98,24 @@ test("reopening Join after leaving a city re-enables the footer and saved server
     const ui = fixture("join");
     const label = "127.0.0.1:4230\tBen";
     ui.state.SavedServers = [label];
+    ui.state.UpdateState = "current";
     const join = () => {
         const html = ui.render(0, true);
         assert.match(html, /Servers\.connect.*<button>CS2M\.UI\.JoinGame<\/button>/);
+        assert.ok(ui.buttons.every(action => typeof action === "function"));
         ui.selectFooter();
         assert.equal(ui.trigger, "JoinGame");
     };
     const locked = () => {
         const html = ui.render(0, true);
         assert.match(html, /<button disabled="">CS2M\.UI\.JoinGame<\/button>/);
-        assert.doesNotMatch(html, /Servers\./);
+        assert.match(html, /Servers\.save.*Servers\.connect.*Servers\.forget.*Update\.check/);
+        assert.deepEqual(ui.buttons, [null, null, null, null]);
         assert.equal(ui.selectFooter, null);
     };
     join();
+    ui.state.PlayerStatus = "DIRECT_CONNECT";
+    locked();
     ui.state.PlayerStatus = "LOADING_MAP";
     locked();
     ui.state.PlayerStatus = "PLAYING";
@@ -144,17 +152,45 @@ test("saved profiles expose only their address and login and connect without ref
     assert.deepEqual(ui.args, [ui.state.SavedServers[1]]);
     ui.state.SavedServerStatus = "unavailable";
     assert.match(ui.settings("INACTIVE"), /Servers.unavailable/);
-    assert.doesNotMatch(ui.settings("PLAYING"), /Servers\./);
+    assert.match(ui.settings("PLAYING"), /Servers\.save/);
+    assert.ok(ui.buttons.every(action => action === null));
     ui.state.RestoreStatus = "busy";
-    assert.doesNotMatch(ui.settings("INACTIVE"), /Servers\./);
+    assert.match(ui.settings("INACTIVE"), /Servers\.save/);
+    assert.ok(ui.buttons.every(action => action === null));
     assert.equal(fixture("host").settings("INACTIVE").includes("Servers."), false);
 });
 
 for (const menu of ["host", "join"]) {
+    test(menu + " shows update checks above markers and blocks staging without the helper", () => {
+        const ui = fixture(menu);
+        assert.doesNotMatch(ui.settings("INACTIVE"), /Update\./);
+        ui.state.UpdateState = "checking";
+        assert.match(ui.settings("INACTIVE"), /input.*logs.*Update\.checking.*Update\.check.*markers:Alex/);
+        assert.equal(ui.buttons.at(-1), null);
+        ui.state.UpdaterMissing = true;
+        ui.state.UpdateState = "current";
+        assert.match(ui.settings("INACTIVE"), /Update\.current.*Update\.missingHelper.*Update\.check/);
+        ui.state.UpdateState = "available";
+        ui.state.AvailableVersion = "1.9.9";
+        const missing = ui.settings("INACTIVE");
+        assert.match(missing, /1\.9\.9.*Update\.missingHelper.*Update\.check/);
+        assert.doesNotMatch(missing, /Update\.stage/);
+        ui.buttons.at(-1)();
+        assert.equal(ui.trigger, "CheckUpdate");
+        ui.state.UpdaterMissing = false;
+        assert.match(ui.settings("INACTIVE"), /Update\.available.*Update\.stage/);
+        ui.buttons.at(-1)();
+        assert.equal(ui.trigger, "StageUpdate");
+        for (const status of ["preparing", "queued"]) {
+            ui.state.UpdateState = status;
+            assert.match(ui.settings("INACTIVE"), /Update\.stage/);
+            assert.equal(ui.buttons.at(-1), null);
+        }
+    });
     test(menu + " keeps marker settings below log export while playing", () => {
         const ui = fixture(menu);
         assert.match(ui.settings("INACTIVE"), /input.*logsmarkers:Alex/);
-        assert.match(ui.settings("PLAYING"), /lockedlogsmarkers:Alex/);
+        assert.match(ui.settings("PLAYING"), /locked.*logsmarkers:Alex/);
     });
     test(menu + " replaces only its native menu and preserves the close action", () => {
         const ui = fixture(menu);

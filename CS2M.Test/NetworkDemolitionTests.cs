@@ -39,7 +39,12 @@ namespace CS2M.Test
             References = { Link(100), Link(101), Link(102) }
         };
 
-        private static (ulong, ulong) Endpoints(ulong id) => id == 100 ? (101UL, 102UL) : default;
+        private static SelectionTarget Endpoints(ulong id) => id switch
+        {
+            100 => SelectionTarget.Edge(101, 102),
+            101 or 102 or 104 => SelectionTarget.Node,
+            _ => default
+        };
 
         [TestCase(true)]
         [TestCase(false)]
@@ -56,7 +61,7 @@ namespace CS2M.Test
             Assert.That(new ToolReplayGuard().GetRejection(cmd, true), Is.Null);
             Assert.That(journal.CheckTargets(cmd, _ => true, out var reason), Is.EqualTo(ConstructionResult.Rejected));
             Assert.That(reason, Does.Contain("#102 changed since revision 7"));
-            Assert.That(NetworkDemolition.TryUseSelectionRevision(cmd, client, Endpoints), Is.True);
+            Assert.That(ToolSelection.TryUseSelectionRevision(cmd, client, Endpoints), Is.True);
             Assert.That(cmd.BaseRevision, Is.EqualTo(9));
             Assert.That(client.AppliedThrough, Is.EqualTo(7));
             Assert.That(client.FailedRevision, Is.EqualTo(8));
@@ -65,7 +70,7 @@ namespace CS2M.Test
             Touch(101);
             client.Accept(10);
             client.Complete(10);
-            Assert.That(NetworkDemolition.TryUseSelectionRevision(cmd, client, Endpoints), Is.False);
+            Assert.That(ToolSelection.TryUseSelectionRevision(cmd, client, Endpoints), Is.False);
             Assert.That(journal.CheckTargets(cmd, _ => true, out var conflict), Is.EqualTo(ConstructionResult.Rejected));
             Assert.That(conflict, Does.Contain("#101 changed since revision 9"));
         }
@@ -78,8 +83,8 @@ namespace CS2M.Test
             cmd.Definitions.Add(new SerializedToolDefinition { OriginalNetId = 103, Flags = 4 });
             cmd.References.Add(Link(103));
             if (complete) cmd.References.Add(Link(104));
-            var changed = NetworkDemolition.TryUseSelectionRevision(cmd, Behind(),
-                id => id == 103 ? (102UL, 104UL) : Endpoints(id));
+            var changed = ToolSelection.TryUseSelectionRevision(cmd, Behind(),
+                id => id == 103 ? SelectionTarget.Edge(102, 104) : Endpoints(id));
             Assert.That(changed, Is.EqualTo(complete));
             Assert.That(cmd.BaseRevision, Is.EqualTo(complete ? 9 : 7));
         }
@@ -106,7 +111,7 @@ namespace CS2M.Test
             var client = Behind();
             var cmd = Pipe();
             var def = cmd.Definitions[0];
-            Func<ulong, (ulong, ulong)> endpoints = Endpoints;
+            Func<ulong, SelectionTarget> endpoints = Endpoints;
             switch (scenario)
             {
                 case "gap": client.Observe(11); break;
@@ -114,9 +119,9 @@ namespace CS2M.Test
                 case "missing node": cmd.References.RemoveAt(2); break;
                 case "missing detail": cmd.References[0].Detail = ""; break;
                 case "missing edge": endpoints = _ => default; break;
-                case "detached endpoint": endpoints = _ => (101, 0); break;
+                case "detached endpoint": endpoints = id => id == 100 ? SelectionTarget.Edge(101, 0) : Endpoints(id); break;
                 case "wrong endpoint": def.NetCourse.End.EntityNetId = 101; break;
-                case "same endpoint": endpoints = _ => (101, 101); break;
+                case "same endpoint": endpoints = id => id == 100 ? SelectionTarget.Edge(101, 101) : Endpoints(id); break;
                 case "mixed batch": cmd.Definitions.Add(new SerializedToolDefinition()); break;
                 case "building": def.ObjectDef = new ObjectDefinitionDto(); break;
                 case "owner": def.OwnerNetId = 11; break;
@@ -127,7 +132,7 @@ namespace CS2M.Test
                 case "non-authoritative": cmd.AwaitHost = false; break;
                 case "other tool": cmd.ToolName = "Net Tool"; break;
             }
-            Assert.That(NetworkDemolition.TryUseSelectionRevision(cmd, client, endpoints), Is.False);
+            Assert.That(ToolSelection.TryUseSelectionRevision(cmd, client, endpoints), Is.False);
             Assert.That(cmd.BaseRevision, Is.EqualTo(7));
         }
     }

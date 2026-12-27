@@ -318,13 +318,11 @@ namespace CS2M.Systems
         private static void RecordIncident(bool complete)
         {
             var stream = NetworkInterface.Instance.LocalPlayer.Construction;
-            Log.Warn($"[Sector] Revision {_revision}, differences={Remote.Count}, complete={complete}, localCount={_registry.RegisteredCount}, hostCount={_hostCount}.");
-            // Persist only numeric evidence and outcomes. No chat, names, credentials or save data.
-            var b = new StringBuilder();
-            b.AppendLine($"UTC={DateTime.UtcNow:O} received={stream.ReceivedThrough} applied={stream.AppliedThrough} failed={stream.FailedRevision}");
-            b.AppendLine($"local={_localHash:x16} host={_hostHash:x16} complete={complete}");
-            foreach (var e in ToolSyncState.History.Entries)
-                b.AppendLine($"revision={e.Revision} playerId={e.Author} seq={e.ActionSeq} result={e.Result}");
+            int localCount = _registry.RegisteredCount;
+            Log.Warn($"[Sector] Revision {_revision}, differences={Remote.Count}, complete={complete}, localCount={localCount}, hostCount={_hostCount}.");
+            var b = SectorDiagnostics.BeginReport(stream, ToolSyncState.History, localCount, _hostCount,
+                _localHash, _hostHash, complete);
+            if (b == null) return;
             for (int i = 0; i < Remote.Count; i++)
             {
                 var a = Here[i];
@@ -352,6 +350,38 @@ namespace CS2M.Systems
                 }
                 catch (Exception ex) { Log.Warn("[Sector] Cannot save diagnostics: " + ex.Message); }
             });
+        }
+    }
+
+    internal static class SectorDiagnostics
+    {
+        internal static StringBuilder BeginReport(ConstructionReceiver stream, ConstructionHistory history,
+            int localCount, int hostCount, ulong localHash, ulong hostHash, bool complete)
+        {
+            // A survey can finish after the city unloads. Keep the last populated report.
+            if (localCount == 0 && hostCount > 0) return null;
+
+            var b = new StringBuilder();
+            b.AppendLine($"UTC={DateTime.UtcNow:O} received={stream.ReceivedThrough} processed={stream.ProcessedThrough} " +
+                $"applied={stream.AppliedThrough} failed={stream.FailedRevision} failureReason={Reason(stream.FailureReason)}");
+            b.AppendLine($"local={localHash:x16} host={hostHash:x16} complete={complete} localCount={localCount} hostCount={hostCount}");
+            foreach (var e in history.Entries)
+            {
+                b.Append($"revision={e.Revision} playerId={e.Author} seq={e.ActionSeq} result={e.Result}");
+                if (!string.IsNullOrEmpty(e.Reason)) b.Append(" reason=").Append(Reason(e.Reason));
+                b.AppendLine();
+            }
+            return b;
+        }
+
+        // A rejection reason can come from the host. Keep each event on one bounded line.
+        private static string Reason(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            int length = 0;
+            while (length < text.Length && length < 160 && !char.IsControl(text[length]) &&
+                text[length] != '\u2028' && text[length] != '\u2029') length++;
+            return text.Substring(0, length);
         }
     }
 }

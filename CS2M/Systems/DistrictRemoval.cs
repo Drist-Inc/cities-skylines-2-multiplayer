@@ -139,7 +139,10 @@ namespace CS2M.Systems
                 References = { reference },
                 Definitions = { new SerializedToolDefinition { OriginalNetId = id, Flags = (uint)CreationFlags.Delete } }
             };
-            if (!Valid(cmd) || ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs)) return false;
+            if (!Valid(cmd)) return false;
+            if (local.PlayerType == PlayerType.CLIENT && registry.TryGetEntity(id, out var bound) && bound == target)
+                ToolSelection.TryUsePanelRevision(cmd, local.Construction);
+            if (ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs)) return false;
             if (local.PlayerType == PlayerType.SERVER) ToolSyncState.Incoming.Enqueue(cmd);
             else if (!ToolSyncState.Outbox.Enqueue(cmd, local.NowMs)) return false;
             ToolSyncState.History.Record(cmd, "pending");

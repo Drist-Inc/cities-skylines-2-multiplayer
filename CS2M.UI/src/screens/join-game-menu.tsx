@@ -116,10 +116,10 @@ export const JoinGameSettings = () => {
                                     onChange={(val: any) => {
                                         setVal("SetUsername", val)
                                     }}></InputField>
-                        {enabled && <SavedServers/>}
+                        <SavedServers disabled={!enabled}/>
                         <ExportLogs/>
+                        <ModUpdates disabled={!enabled}/>
                         <MarkerSettings username={usernameValue}/>
-                        {status === "INACTIVE" && <ModUpdates/>}
                         {status === "INACTIVE" && <HostRecovery/>}
                     </NavigationScope>
                 </Scrollable>

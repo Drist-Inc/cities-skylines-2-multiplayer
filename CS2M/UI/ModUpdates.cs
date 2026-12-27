@@ -12,8 +12,10 @@ namespace CS2M.UI
 {
     public partial class UISystem
     {
+        private const string UpdaterName = "CS2M.Updater.exe";
         private ValueBinding<string> _updateState;
         private ValueBinding<string> _availableVersion;
+        private ValueBinding<bool> _updaterMissing;
         private Task<UpdateRelease> _checking;
         private Task _staging;
         private UpdateRelease _release;
@@ -21,10 +23,14 @@ namespace CS2M.UI
         private bool _queued;
         private readonly CancellationTokenSource _updateLifetime = new();
 
+        private static bool UpdaterMissing() => Environment.OSVersion.Platform == PlatformID.Win32NT &&
+            !File.Exists(Path.Combine(UnityEngine.Application.persistentDataPath, "Mods", Mod.Name, UpdaterName));
+
         private void RegisterUpdates()
         {
             AddBinding(_updateState = new ValueBinding<string>(Mod.Name, "UpdateState", GitHubUpdates.Configured ? "idle" : "disabled"));
             AddBinding(_availableVersion = new ValueBinding<string>(Mod.Name, "AvailableVersion", ""));
+            AddBinding(_updaterMissing = new ValueBinding<bool>(Mod.Name, "UpdaterMissing", UpdaterMissing()));
             AddBinding(new TriggerBinding(Mod.Name, "CheckUpdate", () => CheckUpdates(true)));
             AddBinding(new TriggerBinding(Mod.Name, "StageUpdate", StageUpdate));
         }
@@ -51,6 +57,12 @@ namespace CS2M.UI
                 _updateState.Update("unsupported");
                 return;
             }
+            // A helper added to an incomplete install requires restarting the game.
+            if (_updaterMissing.value || UpdaterMissing())
+            {
+                _updaterMissing.Update(true);
+                return;
+            }
             var release = _release;
             string profile = UnityEngine.Application.persistentDataPath;
             int pid;
@@ -63,9 +75,8 @@ namespace CS2M.UI
         private static async Task PrepareInstalledUpdate(string profile, int pid, UpdateRelease release, CancellationToken token)
         {
             // Use the helper shipped with the running version. Never run a file from the download.
-            const string name = "CS2M.Updater.exe";
             string installed = Path.Combine(profile, "Mods", Mod.Name);
-            string source = Path.Combine(installed, name);
+            string source = Path.Combine(installed, UpdaterName);
             if (!File.Exists(source) || (File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0 ||
                 FileVersionInfo.GetVersionInfo(Path.Combine(installed, "CS2M.dll")).FileVersion != VersionUtil.GetModVersion().ToString())
                 throw new InvalidDataException("This is not the active local CS2M installation.");
@@ -76,7 +87,7 @@ namespace CS2M.UI
                 await GitHubUpdates.DownloadAsync(release, zip, token).ConfigureAwait(false);
                 UpdatePackage.Validate(zip, release.Version, release.Sha256);
                 token.ThrowIfCancellationRequested();
-                string path = Path.Combine(workspace, name);
+                string path = Path.Combine(workspace, UpdaterName);
                 File.Copy(source, path);
                 var options = new ProcessStartInfo
                 {
@@ -104,7 +115,7 @@ namespace CS2M.UI
             }
             catch
             {
-                if (!File.Exists(Path.Combine(workspace, name)) && File.Exists(zip)) File.Delete(zip);
+                if (!File.Exists(Path.Combine(workspace, UpdaterName)) && File.Exists(zip)) File.Delete(zip);
                 throw;
             }
         }
