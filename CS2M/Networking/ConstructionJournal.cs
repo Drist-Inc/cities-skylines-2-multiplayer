@@ -253,6 +253,9 @@ namespace CS2M.Networking
         private int _requests;
         public long ReceivedThrough { get; private set; }
         public long AppliedThrough { get; private set; }
+        // Includes failed replays. Only a fresh selection with its own complete
+        // identity checks can use this as a conflict boundary, never as an ACK.
+        internal long ProcessedThrough => _processedThrough;
         public long FailedRevision { get; private set; }
         public string FailureReason { get; private set; }
         private long _processedThrough;

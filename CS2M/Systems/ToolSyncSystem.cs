@@ -182,8 +182,12 @@ namespace CS2M.Systems
                     ToolSyncState.Incoming.Enqueue(cmd);
                     return cmd.Definitions.Count;
                 }
-                else if (!ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs))
+                else
                 {
+                    if (NetworkDemolition.TryUseSelectionRevision(cmd, local.Construction, LiveEndpoints))
+                        Log.Info($"[ToolSync] Fresh network demolition seq={cmd.ActionSeq}, " +
+                                 $"selected at {cmd.BaseRevision}, applied through {local.Construction.AppliedThrough}.");
+                    if (ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs)) return -1;
                     ToolSyncState.History.Record(cmd, "pending");
                     if (!ToolSyncState.Outbox.Enqueue(cmd, local.NowMs)) return -1;
                     ToolSyncState.Outbox.Pump(local.NowMs, local.SendToServer);
@@ -196,6 +200,22 @@ namespace CS2M.Systems
                 Log.Error("[ToolSync] Could not request construction. Cancelling local preview.", ex);
             }
             return -1;
+        }
+
+        private (ulong start, ulong end) LiveEndpoints(ulong id)
+        {
+            bool Live(Entity item) => item != Entity.Null && EntityManager.Exists(item) &&
+                !EntityManager.HasComponent<Deleted>(item) && !EntityManager.HasComponent<Temp>(item);
+            ulong NodeId(Entity node) => Live(node) && EntityManager.HasComponent<Game.Net.Node>(node) &&
+                _registry.TryGetNetId(node, out ulong value) &&
+                _registry.TryGetEntity(value, out var bound) && bound == node ? value : 0;
+
+            if (!_registry.TryGetEntity(id, out var entity) || !Live(entity) ||
+                !_registry.TryGetNetId(entity, out var back) || back != id ||
+                !EntityManager.HasComponent<Edge>(entity) || !EntityManager.HasComponent<Curve>(entity))
+                return default;
+            var edge = EntityManager.GetComponentData<Edge>(entity);
+            return (NodeId(edge.m_Start), NodeId(edge.m_End));
         }
 
         private ToolActionCommand Capture(string toolName, bool constructionOnly = false)

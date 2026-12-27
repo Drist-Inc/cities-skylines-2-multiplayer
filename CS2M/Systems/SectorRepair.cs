@@ -243,7 +243,12 @@ namespace CS2M.Systems
                 }
                 if (rounding)
                 {
-                    NetworkInterface.Instance.LocalPlayer.Recovery.Clear();
+                    var local = NetworkInterface.Instance.LocalPlayer;
+                    local.Recovery.Clear();
+                    // Equivalent requires a clean ledger. Resolve verified binding
+                    // failures first, using the same guard as exact checksum matches.
+                    if (Agreement.ConfirmBindings(local.Construction))
+                        ToolSyncState.History.Recovered(_revision);
                     if (Equivalent)
                     {
                         Status = DifferenceCount = 0;

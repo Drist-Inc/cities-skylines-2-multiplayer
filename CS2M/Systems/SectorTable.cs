@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using CS2M.API.Commands;
+using CS2M.Networking;
 
 namespace CS2M.Systems
 {
@@ -281,6 +282,9 @@ namespace CS2M.Systems
         private int _count;
         private bool _confirmed;
         internal bool Confirmed => _confirmed && _table.Revision == _revision && _table.WorldHash == _localHash;
+
+        internal bool ConfirmBindings(ConstructionReceiver stream) =>
+            Confirmed && stream.ConfirmCompleteBindings(_revision);
 
         internal void Reset()
         {

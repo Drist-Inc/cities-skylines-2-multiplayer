@@ -203,7 +203,7 @@ namespace CS2M.Commands.Data.Tools
     public class ToolActionCommand : CommandBase
     {
         public long Revision { get; set; }
-        // Last host revision fully applied when the user chose the targets.
+        // Conflict boundary at selection time. Normally the last fully applied revision.
         public long BaseRevision { get; set; }
         // A deferred tool is applied even on the sender only after the host commits.
         public bool AwaitHost { get; set; }

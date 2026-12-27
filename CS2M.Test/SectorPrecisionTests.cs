@@ -1,4 +1,5 @@
 using System;
+using CS2M.Networking;
 using CS2M.Systems;
 using NUnit.Framework;
 
@@ -61,6 +62,69 @@ namespace CS2M.Test
             Assert.That(table.WorldHash, Is.EqualTo(World(same, local[0])));
             ulong offset = local[0].Id - 1;
             Assert.That(table.Values(offset / SectorTable.Width)[offset % SectorTable.Width], Is.EqualTo(local[0].Fingerprint));
+        }
+
+        [Test]
+        public void TwoRoundingSurveysReleaseTheBlockedConstructionRevision()
+        {
+            var local = new[] { Edge(202866, 903.441f) };
+            var host = new[] { Edge(202866, 903.451f) };
+            var table = new SectorTable();
+            var agreement = new SectorAgreement();
+            var stream = new ConstructionReceiver();
+            stream.Reset(2);
+            stream.Accept(3);
+            stream.Complete(3, ConstructionReceiver.IncompleteBindings);
+            stream.Accept(4);
+            stream.Complete(4);
+
+            Sample(table, local);
+            Assert.That(agreement.Verify(table, 4, 1, World(host), local, host, true), Is.True);
+            Assert.That(agreement.ConfirmBindings(stream), Is.False);
+            Assert.That(stream.AppliedThrough, Is.EqualTo(2));
+
+            Sample(table, local);
+            Assert.That(agreement.Verify(table, 4, 1, World(host), local, host, true), Is.True);
+            Assert.That(agreement.ConfirmBindings(stream), Is.True);
+            Assert.That(stream.AppliedThrough, Is.EqualTo(4));
+            Assert.That(stream.FailedRevision, Is.Zero);
+            Assert.That(agreement.ConfirmBindings(stream), Is.False);
+        }
+
+        [TestCase("rejected")]
+        [TestCase("pending")]
+        [TestCase("gap")]
+        [TestCase("newer")]
+        [TestCase("changed")]
+        public void RoundingCannotClearUnverifiedConstruction(string scenario)
+        {
+            var local = new[] { Edge(202866, 903.441f) };
+            var host = new[] { Edge(202866, 903.451f) };
+            var table = new SectorTable();
+            var agreement = new SectorAgreement();
+            var stream = new ConstructionReceiver();
+            stream.Reset(2);
+            stream.Accept(3);
+            stream.Complete(3, ConstructionReceiver.IncompleteBindings);
+            stream.Accept(4);
+            if (scenario != "pending") stream.Complete(4, scenario == "rejected" ? "Rejected edit" : null);
+
+            for (int i = 0; i < 2; ++i)
+            {
+                Sample(table, local);
+                Assert.That(agreement.Verify(table, 4, 1, World(host), local, host, true), Is.True);
+            }
+            Assert.That(agreement.Confirmed, Is.True);
+            if (scenario == "gap") stream.Observe(5);
+            if (scenario == "newer")
+            {
+                stream.Accept(5);
+                stream.Complete(5);
+            }
+            if (scenario == "changed") Sample(table, Edge(202866, 905f));
+            Assert.That(agreement.ConfirmBindings(stream), Is.False);
+            Assert.That(stream.FailedRevision, Is.EqualTo(3));
+            Assert.That(stream.AppliedThrough, Is.EqualTo(2));
         }
 
         [Test]
