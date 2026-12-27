@@ -8,7 +8,7 @@ namespace CS2M.Test
         [TestCase(0)]
         [TestCase(1)]
         [TestCase(180)]
-        public void StableRouteAddsOneLanePerSampleAndRespectsMaximum(int rtt)
+        public void ShortRouteAddsOneLanePerSampleUpToFour(int rtt)
         {
             var pacer = new WorldTransferPacer();
             const long existingLosses = 2000;
@@ -19,7 +19,7 @@ namespace CS2M.Test
             for (int sample = 1; sample <= WorldTransferPacer.MaxLanes; sample++)
             {
                 int lane = pacer.SelectLane(sample * 600, rtt, existingLosses, _ => 0);
-                Assert.That(pacer.LaneCount, Is.EqualTo(System.Math.Min(sample + 1, WorldTransferPacer.MaxLanes)));
+                Assert.That(pacer.LaneCount, Is.EqualTo(System.Math.Min(sample + 1, 4)));
                 Assert.That(lane, Is.InRange(0, pacer.LaneCount - 1));
             }
         }
@@ -117,11 +117,9 @@ namespace CS2M.Test
             for (int i = 0; i < 4; ++i) route.Sample(rtt, 4, 8);
             Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
             route.Sample(rtt, 16, 16);
-            for (int i = 0; i < 3; ++i) route.Sample(rtt, 7, 14);
+            for (int i = 0; i < 2; ++i) route.Sample(rtt, 7, 14);
             Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
             route.Sample(rtt, 7, 14);
-            Assert.That(route.Pacer.LaneCount, Is.EqualTo(3));
-            route.Sample(rtt, 11, 22);
             Assert.That(route.Pacer.LaneCount, Is.EqualTo(4));
         }
 
@@ -138,14 +136,107 @@ namespace CS2M.Test
             Assert.That(route.Pacer.LaneCount, Is.EqualTo(1));
         }
 
+        [Test]
+        public void CleanLongRouteExcludesAdmissionBurstsAndReachesTwentyFourLanes()
+        {
+            var route = new Route();
+            route.Sample(364, 5);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(1));
+            route.Sample(364, 5);
+            foreach (int width in new[] { 2, 4, 8, 16 })
+            {
+                Assert.That(route.Pacer.LaneCount, Is.EqualTo(width));
+                route.Sample(364, 10 * width);
+                Assert.That(route.Pacer.LaneCount, Is.EqualTo(width));
+                route.Sample(364, 4 * width);
+            }
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(24));
+        }
+
+        [TestCase(377, 8, 0)]
+        [TestCase(364, 8, 49)]
+        [TestCase(364, 5, 0)]
+        public void DelayAckGapsOrLowProgressPreventFastGrowth(int rtt, int blocks, int losses)
+        {
+            var route = new Route();
+            route.Sample(364, 5);
+            route.Sample(364, 5);
+            route.Sample(364, 18);
+            route.Sample(rtt, blocks, losses);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void NoisyLongRouteScalesOnlyAfterSustainedAggregateProgress()
+        {
+            var route = new Route();
+            foreach (int width in new[] { 1, 2, 4, 8, 16, 24 })
+            {
+                Assert.That(route.Pacer.LaneCount, Is.EqualTo(width));
+                route.Sample(364, 12 * width, 80 * width);
+                route.Sample(364, 4 * width, 28 * width);
+                route.Sample(364, 4 * width);
+                Assert.That(route.Pacer.LaneCount, Is.EqualTo(width));
+                route.Sample(364, 4 * width);
+            }
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(WorldTransferPacer.MaxLanes));
+            for (int i = 0; i < WorldTransferPacer.MaxLanes; ++i)
+            {
+                int lane = route.Pacer.SelectLane(14400, 364, 0, index => index == i ? 0 : 36);
+                Assert.That(lane, Is.EqualTo(i));
+                Assert.That(WorldTransferPacer.Channel(lane), Is.EqualTo(i == 0 ? 1 : i + 2));
+            }
+        }
+
+        [Test]
+        public void ConfirmedWidthBacksOffOnSustainedThroughputDrop()
+        {
+            var route = new Route();
+            foreach (int width in new[] { 1, 2, 4, 8, 16, 24 })
+                for (int i = 0; i < 4; ++i) route.Sample(364, 4 * width, 28 * width);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(24));
+            for (int i = 0; i < 3; ++i) route.Sample(364, 20);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(12));
+        }
+
+        [Test]
+        public void LargeAckBacklogAfterWarmupRejectsFalseGainOnSlowUplink()
+        {
+            var route = new Route();
+            for (int i = 0; i < 4; ++i) route.Sample(364, 3);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
+            route.Sample(364, 8, 1241);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
+            route.Sample(364, 4, 706);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(1));
+        }
+
+        [TestCase(8, 8, 40)]
+        [TestCase(8, 9, 8)]
+        public void SingleSpikeOrFlatAggregateRateRestoresLastGoodWidth(int first, int second, int third)
+        {
+            var route = new Route();
+            for (int i = 0; i < 4; ++i) route.Sample(364, 4);
+            for (int i = 0; i < 2; ++i) route.Sample(364, 8);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(4));
+            route.Sample(364, 32);
+            route.Sample(364, first);
+            route.Sample(364, second);
+            route.Sample(364, third);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
+            for (int i = 0; i < 10; ++i) route.Sample(364, 8);
+            Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
+        }
+
         [TestCase(450, 8, 0)]
-        [TestCase(342, 8, 80)]
+        [TestCase(342, 1, 80)]
         [TestCase(342, 0, 0)]
-        public void ProbeImmediatelyBacksOffOnDelayLossOrStall(int rtt, int blocks, int losses)
+        public void ProbeImmediatelyBacksOffOnDelayLossWithSlowdownOrStall(int rtt, int blocks, int losses)
         {
             var route = new Route();
             for (int i = 0; i < 4; ++i) route.Sample(342, 4);
             Assert.That(route.Pacer.LaneCount, Is.EqualTo(2));
+            route.Sample(342, 16);
             route.Sample(rtt, blocks, losses);
             Assert.That(route.Pacer.LaneCount, Is.EqualTo(1));
         }

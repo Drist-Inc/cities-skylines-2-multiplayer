@@ -4,6 +4,7 @@ using CS2M.API.Helpers;
 using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.City;
+using CS2M.Commands.Data.Tools;
 using CS2M.Networking;
 using CS2M.Systems;
 using Game.Areas;
@@ -337,14 +338,11 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TransportationOverviewUISystem), "DeleteLine")]
     internal static class RouteDeletePatch
     {
-        public static void Prefix(Entity entity)
+        private static bool Prefix(TransportationOverviewUISystem __instance, Entity __0)
         {
-            if (!CityPatchGuard.ShouldSend()) return;
-            var registry = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-            if (registry != null && registry.TryGetNetId(entity, out ulong netId))
-            {
-                CommandInternal.Instance.SendToAll(new EntityDeleteCommand { TargetNetId = netId });
-            }
+            if (!CityPatchGuard.ShouldSend()) return true;
+            DistrictDeletePatch.Request(__instance.World, __0, AreaRemoval.TransportLine);
+            return false;
         }
     }
 

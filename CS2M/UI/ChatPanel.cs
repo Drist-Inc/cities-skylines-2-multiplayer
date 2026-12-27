@@ -4,6 +4,7 @@ using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.Internal;
 using CS2M.Networking;
+using CS2M.Systems;
 using CS2M.Util;
 using Game.UI.InGame;
 using System;
@@ -52,7 +53,10 @@ namespace CS2M.UI
         public TriggerBinding<string> SetLocalChatMessage { get; }
         internal ValueBinding<int> ResyncWaitSeconds { get; } = new(Mod.Name, nameof(ResyncWaitSeconds), 0);
 
-        private const int ResyncTimeoutSeconds = 60;
+        internal ValueBinding<string> DownloadStage { private get; set; }
+        internal ValueBinding<int> RepairDone { get; } = new(Mod.Name, nameof(RepairDone), 0);
+        internal ValueBinding<int> RepairTotal { get; } = new(Mod.Name, nameof(RepairTotal), 0);
+        private const int ResyncTimeoutSeconds = 180;
         private readonly Stopwatch _resyncWait = new();
 
         public override LayoutPosition position => LayoutPosition.Right;
@@ -83,10 +87,9 @@ namespace CS2M.UI
             }
         }
 
-        internal void RequestResync() => RequestResync("toolbar");
-        internal void RecoverConstruction() => RequestResync("confirmed construction mismatch");
+        internal void RequestResync() => RequestResync(ResyncOrigin.Toolbar);
 
-        private void RequestResync(string source)
+        private void RequestResync(ResyncOrigin source)
         {
             Log.Info($"[Resync] Local request from {source}.");
             var player = NetworkInterface.Instance.LocalPlayer;
@@ -100,41 +103,76 @@ namespace CS2M.UI
                 return;
             }
 
-            // Both the button and /resync can fire before the UI receives a binding update.
+            if (!player.Resync.Start(source, player.NowMs)) return;
             _resyncWait.Restart();
-            ResyncWaitSeconds.Update(ResyncTimeoutSeconds);
-            try
-            {
-                CommandInternal.Instance.SendToServer(new ResyncRequestCommand());
-            }
-            catch (Exception ex)
-            {
-                ResetResyncWait();
-                Log.Error("Failed to request a city reload", ex);
-                PrintGameMessage("CS2M.UI.Resync.Failed".Translate());
-            }
+            TickResyncWait();
         }
 
         internal void ResetResyncWait()
         {
             if (!_resyncWait.IsRunning) return;
+            NetworkInterface.Instance.LocalPlayer.Resync.Reset();
             _resyncWait.Reset();
             ResyncWaitSeconds.Update(0);
+            DownloadStage.Update("");
+            RepairDone.Update(0);
+            RepairTotal.Update(0);
         }
 
         internal void TickResyncWait()
         {
             if (!_resyncWait.IsRunning) return;
+            var player = NetworkInterface.Instance.LocalPlayer;
+            var repair = player.Resync;
+            if (player.PlayerStatus != PlayerStatus.PLAYING || player.PlayerType != PlayerType.CLIENT)
+            {
+                ResetResyncWait();
+                return;
+            }
+            var request = repair.Poll(player.NowMs, player.Construction.ReceivedThrough, SectorRepair.Surveying);
+            if (repair.Stage == ResyncStage.Idle)
+            {
+                ResetResyncWait();
+                return;
+            }
+            string stage = repair.Stage switch
+            {
+                ResyncStage.Repair => "repair",
+                ResyncStage.Verified => "verified",
+                ResyncStage.Fallback => "fallback",
+                _ => "prepare"
+            };
+            if (DownloadStage.value != stage)
+            {
+                Log.Info($"[Resync] Stage={stage}, received={player.Construction.ReceivedThrough}, applied={player.Construction.AppliedThrough}.");
+                DownloadStage.Update(stage);
+                if (stage == "fallback" || stage == "verified")
+                    PrintGameMessage(("CS2M.UI.Transfer." + stage).Translate());
+            }
+            RepairDone.Update(repair.Checking ? SectorRepair.SurveyDone : 0);
+            RepairTotal.Update(repair.Checking ? SectorRepair.SurveyTotal : 0);
+            if (request != null)
+            {
+                try
+                {
+                    if (!request.MissingOnly) _resyncWait.Restart();
+                    CommandInternal.Instance.SendToServer(request);
+                }
+                catch (Exception ex)
+                {
+                    ResetResyncWait();
+                    Log.Warn($"[Resync] Could not send request: {ex.Message}");
+                    PrintGameMessage("CS2M.UI.Resync.Failed".Translate());
+                    return;
+                }
+            }
             int seconds = ResyncTimeoutSeconds - (int)(_resyncWait.ElapsedMilliseconds / 1000);
             if (seconds <= 0)
             {
                 ResetResyncWait();
                 PrintGameMessage("CS2M.UI.Resync.Timeout".Translate());
             }
-            else if (seconds != ResyncWaitSeconds.value)
-            {
-                ResyncWaitSeconds.Update(seconds);
-            }
+            else ResyncWaitSeconds.Update(seconds);
         }
 
         private void SendMessage()
@@ -148,7 +186,7 @@ namespace CS2M.UI
 
             if (text.Equals("/resync", StringComparison.OrdinalIgnoreCase))
             {
-                RequestResync("chat");
+                RequestResync(ResyncOrigin.Chat);
                 LocalChatMessage.Update(string.Empty);
                 return;
             }

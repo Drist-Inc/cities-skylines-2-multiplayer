@@ -62,8 +62,8 @@ namespace CS2M.Test
 
             var hostEvents = new Net.EventBasedNetListener();
             var guestEvents = new Net.EventBasedNetListener();
-            var server = new Net.NetManager(hostEvents) { ChannelsCount = 6, UpdateTime = 1, AutoRecycle = true, IPv6Enabled = false, EnableStatistics = true };
-            var client = new Net.NetManager(guestEvents) { ChannelsCount = 6, UpdateTime = 1, AutoRecycle = true, IPv6Enabled = false };
+            var server = new Net.NetManager(hostEvents) { ChannelsCount = 2 + WorldTransferPacer.MaxLanes, UpdateTime = 1, AutoRecycle = true, IPv6Enabled = false, EnableStatistics = true };
+            var client = new Net.NetManager(guestEvents) { ChannelsCount = 2 + WorldTransferPacer.MaxLanes, UpdateTime = 1, AutoRecycle = true, IPv6Enabled = false };
             var upload = new WorldUpload(42);
             WorldDownload download = null;
             Task<string> sending = null;
@@ -82,7 +82,7 @@ namespace CS2M.Test
                 if (msg.Kind == WorldTransferKind.Manifest)
                 {
                     Assert.That(channel, Is.Zero);
-                    download = new WorldDownload(msg.TotalBytes, msg.Payload, previous);
+                    download = new WorldDownload(msg.Manifest.TotalBytes, msg.Payload, previous);
                     peer.Send(Serialize(new WorldTransferCommand
                     {
                         TransferId = msg.TransferId, Kind = WorldTransferKind.Have, Payload = download.GetHaveBitmap()
@@ -90,7 +90,8 @@ namespace CS2M.Test
                     return;
                 }
                 Assert.That(msg.Kind, Is.EqualTo(WorldTransferKind.Block));
-                Assert.That(channel, Is.AnyOf((byte)1, (byte)3, (byte)4, (byte)5));
+                Assert.That(channel, Is.InRange((byte)1, (byte)(WorldTransferPacer.MaxLanes + 1)));
+                Assert.That(channel, Is.Not.EqualTo((byte)2));
                 Assert.That(download.Add(msg.BlockIndex, WorldBlockCodec.Decode(msg.Payload, msg.Compressed)), Is.True);
                 sent++;
                 if (msg.Compressed) compressed++;

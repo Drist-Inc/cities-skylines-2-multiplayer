@@ -21,6 +21,7 @@ namespace CS2M.UI
         private ValueBinding<int> _downloadRemaining;
         private ValueBinding<int> _downloadSpeed;
         private ValueBinding<string> _downloadTransport;
+        private ValueBinding<string> _downloadStage;
 
         private GameMode _gameMode = GameMode.Other;
         private ValueBinding<bool> _hostMenuVisible;
@@ -99,13 +100,16 @@ namespace CS2M.UI
             AddBinding(_downloadRemaining = new ValueBinding<int>(Mod.Name, "DownloadRemaining", 0));
             AddBinding(_downloadSpeed = new ValueBinding<int>(Mod.Name, "DownloadSpeed", 0));
             AddBinding(_downloadTransport = new ValueBinding<string>(Mod.Name, "DownloadTransport", ""));
+            AddBinding(_downloadStage = new ValueBinding<string>(Mod.Name, "DownloadStage", ""));
             AddBinding(_joinErrorMessage = new ValueBinding<List<string>>(Mod.Name, "JoinErrorMessage",
                 new List<string>(), new ListWriter<string>()));
             AddBinding(_connectedPlayers = new ValueBinding<List<string>>(Mod.Name, "ConnectedPlayers",
                 new List<string>(), new ListWriter<string>()));
 
             RegisterChatPanelBindings();
+            RegisterSavedServers();
             RegisterCoopBindings();
+            RegisterMarkerBindings();
             RegisterLogExport();
             RegisterUpdates();
 
@@ -128,6 +132,7 @@ namespace CS2M.UI
                     SetLoadProgress(0, 0);
                     SetDownloadTransport("");
                 }
+                SetDownloadStage(status == PlayerStatus.DOWNLOADING_MAP ? "prepare" : "");
                 _playerStatus.Update(status.ToString());
                 RefreshConnectedPlayers();
                 if (status == PlayerStatus.LOADING_MAP)
@@ -156,12 +161,13 @@ namespace CS2M.UI
                     _restoreStatus.Update("");
                     _checkpoints.Update(HostRecovery.List());
                 }
-                _activeMenuScreenBinding.Update(99);
+                _hostMenuVisible.Update(false);
                 _joinMenuVisible.Update(true);
+                WithServers(() => _savedServers.Update(_serverStore.Labels()));
             }
             else if (_gameMode == GameMode.Game)
             {
-                _activeGameScreenBinding.Update((GameScreenUISystem.GameScreen)99);
+                _joinMenuVisible.Update(false);
                 _hostMenuVisible.Update(true);
             }
         }
@@ -170,17 +176,24 @@ namespace CS2M.UI
         {
             if (HostRecovery.IsRestoring) return;
             RememberUsername();
-            _activeMenuScreenBinding.Update(0);
-            _activeGameScreenBinding.Update(GameScreenUISystem.GameScreen.PauseMenu);
             _joinMenuVisible.Update(false);
         }
 
         private void HideHostGameMenu()
         {
             RememberUsername();
-            _activeMenuScreenBinding.Update(0);
-            _activeGameScreenBinding.Update(GameScreenUISystem.GameScreen.PauseMenu);
             _hostMenuVisible.Update(false);
+        }
+
+        // The game owns activeScreen. Escape may leave the menu via its global
+        // input action without calling the mod's Back button.
+        private void CheckMenuVisibility()
+        {
+            if (_hostMenuVisible.value && (_gameMode != GameMode.Game ||
+                _activeGameScreenBinding.value != GameScreenUISystem.GameScreen.PauseMenu))
+                HideHostGameMenu();
+            if (_joinMenuVisible.value && (_gameMode != GameMode.MainMenu || _activeMenuScreenBinding.value != 0))
+                HideJoinGameMenu();
         }
 
         private void RefreshConnectedPlayers()
@@ -193,6 +206,7 @@ namespace CS2M.UI
 
         private void RememberUsername()
         {
+            SaveMarkerSettings();
             _nameEdited.Reset();
             _username.Update(_playerNames.Save(_username.value));
         }
@@ -221,7 +235,8 @@ namespace CS2M.UI
         {
             base.OnGameLoadingComplete(purpose, mode);
             _gameMode = mode;
-            if (mode == GameMode.Game) _joinMenuVisible.Update(false);
+            _hostMenuVisible.Update(false);
+            _joinMenuVisible.Update(false);
         }
 
         private void RegisterChatPanelBindings()
@@ -232,8 +247,13 @@ namespace CS2M.UI
             AddBinding(ChatPanel.SendChatMessage);
             AddBinding(ChatPanel.SetLocalChatMessage);
             AddBinding(ChatPanel.ResyncWaitSeconds);
+            AddBinding(ChatPanel.RepairDone);
+            AddBinding(ChatPanel.RepairTotal);
+            ChatPanel.DownloadStage = _downloadStage;
             AddBinding(new TriggerBinding(Mod.Name, "RequestResync", ChatPanel.RequestResync));
         }
+
+        public void SetDownloadStage(string value) => _downloadStage.Update(value);
 
         public void SetDownloadTransport(string value) => _downloadTransport.Update(value);
 

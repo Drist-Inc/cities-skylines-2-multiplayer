@@ -183,7 +183,7 @@ namespace CS2M.Helpers
             string verb = parts[0].ToLowerInvariant();
             NetworkInterface net = NetworkInterface.Instance;
 
-            if (verb is "place_tree" or "place_object" or "place_road" or "bulldoze_net")
+            if (verb is "place_tree" or "place_object" or "place_road" or "place_area" or "bulldoze_net")
             {
                 if (GameManager.instance?.gameMode != GameMode.Game)
                     return "{\"ok\":false,\"error\":\"no city\"}";
@@ -194,6 +194,44 @@ namespace CS2M.Helpers
             {
                 case "ping":
                     return "{\"ok\":true,\"pong\":true}";
+
+                case "test_view":
+                {
+                    bool focus = UnityEngine.Application.isFocused;
+                    bool background = UnityEngine.Application.runInBackground;
+                    return $"{{\"ok\":true,\"focus\":{(focus ? 1 : 0)},\"background\":{(background ? 1 : 0)},\"frame\":{UnityEngine.Time.frameCount}}}";
+                }
+                case "test_marker":
+                {
+                    var camera = UnityEngine.Camera.main;
+                    var player = net.LocalPlayer;
+                    if (camera == null || player.PlayerStatus != PlayerStatus.PLAYING)
+                        return "{\"ok\":false,\"error\":\"no active city\"}";
+                    var point = camera.ViewportToWorldPoint(new UnityEngine.Vector3(
+                        parts.Length > 1 && parts[1] == "outside" ? 1.6f : .45f, .55f, 600));
+                    var pin = new PlayerMarkerCommand { SenderId = player.PlayerId, X = point.x, Y = point.y, Z = point.z };
+                    var cursors = World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<PlayerCursorSystem>();
+                    if (cursors?.TryPlaceMarker(pin) != true) return "{\"ok\":false,\"error\":\"marker rejected\"}";
+                    CommandInternal.Instance.SendToAll(pin);
+                    CommandInternal.Instance.SendToAll(new PlayerCursorCommand
+                    {
+                        SenderId = player.PlayerId, PosX = point.x, PosY = point.y, PosZ = point.z,
+                        Username = Mod.Instance.Settings.CursorLabel, ToolName = ""
+                    });
+                    return "{\"ok\":true}";
+                }
+
+                case "remove_area":
+                {
+                    var world = World.DefaultGameObjectInjectionWorld;
+                    var reg = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+                    if (parts.Length < 2 || !ulong.TryParse(parts[1], out ulong id) ||
+                        reg == null || !reg.TryGetEntity(id, out var entity) || ToolBusy(net))
+                        return "{\"ok\":false,\"error\":\"missing area or busy\"}";
+                    var mode = world.EntityManager.HasComponent<Game.Areas.LeisureDistrict>(entity)
+                        ? Commands.Data.Tools.AreaRemoval.Park : Commands.Data.Tools.AreaRemoval.District;
+                    return DistrictDeletePatch.Request(world, entity, mode) ? "{\"ok\":true}" : "{\"ok\":false}";
+                }
 
                 case "inspect_net":
                 {
@@ -319,7 +357,8 @@ namespace CS2M.Helpers
 
                 case "resync":
                 {
-                    CommandInternal.Instance.SendToServer(new ResyncRequestCommand());
+                    if (Chat.Instance is not UI.ChatPanel panel) return "{\"ok\":false}";
+                    panel.RequestResync();
                     return "{\"ok\":true}";
                 }
 
@@ -738,6 +777,42 @@ namespace CS2M.Helpers
                         m_Probability = 100
                     });
                     return RunTestTool(world, def, "ObjectTool", chosen);
+                }
+
+                case "place_area":
+                {
+                    if (parts.Length != 4 || !(parts[1] is "district" or "park") ||
+                        !int.TryParse(parts[2], out int x) || !int.TryParse(parts[3], out int z) ||
+                        x < -8000 || x > 8000 || z < -8000 || z > 8000)
+                        return "{\"ok\":false,\"error\":\"usage: place_area district|park <x> <z>\"}";
+                    string name = parts[1] == "park" ? "ParkArea" : "District Area";
+                    var world = World.DefaultGameObjectInjectionWorld;
+                    var em = world.EntityManager;
+                    var prefabs = world.GetOrCreateSystemManaged<PrefabSystem>();
+                    Entity prefab = Entity.Null;
+                    using (var query = em.CreateEntityQuery(ComponentType.ReadOnly<PrefabData>()))
+                    using (var all = query.ToEntityArray(Allocator.Temp))
+                    {
+                        foreach (var e in all)
+                            if (prefabs.GetPrefabName(e) == name && prefabs.GetPrefab<PrefabBase>(e) is AreaPrefab)
+                            {
+                                prefab = e;
+                                break;
+                            }
+                    }
+                    if (prefab == Entity.Null) return "{\"ok\":false,\"error\":\"area prefab unavailable\"}";
+                    var heights = world.GetOrCreateSystemManaged<TerrainSystem>().GetHeightData();
+                    var def = em.CreateEntity();
+                    em.AddComponentData(def, new CreationDefinition { m_Prefab = prefab, m_RandomSeed = 42 });
+                    var nodes = em.AddBuffer<Game.Areas.Node>(def);
+                    foreach (var delta in new[] { new int2(0,0), new int2(0,100), new int2(100,100), new int2(100,0) })
+                    {
+                        float3 p = new float3(x + delta.x, 0, z + delta.y);
+                        p.y = TerrainUtils.SampleHeight(ref heights, p);
+                        nodes.Add(new Game.Areas.Node(p, 0));
+                    }
+                    em.AddComponent<Updated>(def);
+                    return RunTestTool(world, def, "Area Tool", name);
                 }
 
                 case "city_policy":

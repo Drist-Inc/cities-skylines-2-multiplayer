@@ -22,7 +22,7 @@ namespace CS2M.Systems
 {
     /// <summary>
     ///     Broadcasts the local player's world cursor on the Transient channel (up to 60 Hz) and renders
-    ///     remote players' cursors natively via Cities: Skylines II's OverlayRenderSystem.
+    ///     each remote cursor and its caption together in the HUD.
     /// </summary>
     public partial class PlayerCursorSystem : GameSystemBase
     {
@@ -31,6 +31,7 @@ namespace CS2M.Systems
             public float3 Position;
             public float3 Target;
             public double LastReceived;
+            public string Label;
         }
 
         private const double CursorExpireSeconds = 4.0;
@@ -116,6 +117,7 @@ namespace CS2M.Systems
                 cursor.Position = target;
             }
 
+            cursor.Label = IndicatorMath.Clean(cmd.Username);
             cursor.Target = target;
             cursor.LastReceived = now;
         }
@@ -136,6 +138,8 @@ namespace CS2M.Systems
         {
             _remoteCursors.Clear();
             _markers.Clear();
+            _cue = false;
+            _lastCue = double.NegativeInfinity;
             LocalRoad.Clear();
             LocalBuilding.Clear();
             _conflictUntil = 0;
@@ -161,6 +165,12 @@ namespace CS2M.Systems
                 (_markers.TryGetValue(pin.SenderId, out var previous) && now - previous.created < 0.4))
                 return false;
             _markers[pin.SenderId] = (new float3(pin.X, pin.Y, pin.Z), now);
+            // Both local and received markers arrive here. The network handler rejects our own echo.
+            if (Mod.Instance.Settings.MarkerSound && now - _lastCue >= .4)
+            {
+                _lastCue = now;
+                _cue = true;
+            }
             return true;
         }
 
@@ -254,7 +264,7 @@ namespace CS2M.Systems
                 {
                     // This transient command is serialized synchronously and never queued as a transaction.
                     _lastSentPos = pos;
-                    _outgoing.Username = NetworkInterface.Instance.LocalPlayer.Username ?? "Player";
+                    _outgoing.Username = Mod.Instance.Settings.CursorLabel;
                     _outgoing.ToolName = toolName;
                     _outgoing.PosX = pos.x;
                     _outgoing.PosY = pos.y;
@@ -263,17 +273,10 @@ namespace CS2M.Systems
                 }
             }
 
-            if ((!highlight && _remoteCursors.Count == 0 && _markers.Count == 0) || _overlayRenderSystem == null)
-            {
-                return;
-            }
+            if (!highlight && _remoteCursors.Count == 0 && _markers.Count == 0) return;
 
             _expired.Clear();
             float blend = CursorTiming.Blend(frameSeconds);
-            OverlayRenderSystem.Buffer buffer = _overlayRenderSystem.GetBuffer(out JobHandle deps);
-            deps.Complete();
-            if (highlight) DrawHistoryPulse(buffer, opacity, wave);
-
             foreach (KeyValuePair<int, RemoteCursorState> kv in _remoteCursors)
             {
                 RemoteCursorState cursor = kv.Value;
@@ -283,12 +286,7 @@ namespace CS2M.Systems
                     continue;
                 }
 
-                Color color = Palette[kv.Key % Palette.Length];
-                float3 p = math.lerp(cursor.Position, cursor.Target, blend);
-                cursor.Position = p;
-                buffer.DrawCircle(color, p, 8f);
-                buffer.DrawCircle(color, p, 2f);
-                buffer.DrawLine(color, new Line3.Segment(p, p + new float3(0f, 18f, 0f)), 0.8f, true);
+                cursor.Position = math.lerp(cursor.Position, cursor.Target, blend);
             }
 
             foreach (int id in _expired)
@@ -296,6 +294,11 @@ namespace CS2M.Systems
                 _remoteCursors.Remove(id);
             }
 
+            // The HUD draws the cursor and name from a single projection. Only world effects need the overlay.
+            if ((!highlight && _markers.Count == 0) || _overlayRenderSystem == null) return;
+            OverlayRenderSystem.Buffer buffer = _overlayRenderSystem.GetBuffer(out JobHandle deps);
+            deps.Complete();
+            if (highlight) DrawHistoryPulse(buffer, opacity, wave);
             _expired.Clear();
             foreach (var entry in _markers)
             {
@@ -305,13 +308,7 @@ namespace CS2M.Systems
                     _expired.Add(entry.Key);
                     continue;
                 }
-                Color color = Palette[entry.Key % Palette.Length];
-                float3 point = entry.Value.position;
-                float3 top = point + new float3(0, 40, 0);
-                buffer.DrawCircle(color, point, 18f);
-                buffer.DrawCircle(color, point, 24f + 20f * (float)(age % 1));
-                buffer.DrawLine(color, new Line3.Segment(point, top), 2f, true);
-                buffer.DrawCircle(color, top, 6f);
+                DrawMarker(buffer, entry.Key, entry.Value.position, age);
             }
             foreach (int id in _expired) _markers.Remove(id);
         }

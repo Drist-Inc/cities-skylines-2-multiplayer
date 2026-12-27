@@ -73,11 +73,6 @@ namespace CS2M.Commands.Data.City
         public byte A { get; set; }
     }
 
-    public class EntityDeleteCommand : CommandBase
-    {
-        public ulong TargetNetId { get; set; }
-    }
-
     public class ServiceDistrictSyncCommand : CommandBase
     {
         public ulong TargetNetId { get; set; }

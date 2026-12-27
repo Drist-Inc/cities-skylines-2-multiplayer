@@ -167,8 +167,8 @@ namespace CS2M.Test
         {
             var hostEvents = new Net.EventBasedNetListener();
             var clientEvents = new Net.EventBasedNetListener();
-            var host = new Net.NetManager(hostEvents) { IPv6Enabled = false, ChannelsCount = 6, UpdateTime = 1 };
-            var client = new Net.NetManager(clientEvents) { IPv6Enabled = false, ChannelsCount = 6, UpdateTime = 1, AutoRecycle = true };
+            var host = new Net.NetManager(hostEvents) { IPv6Enabled = false, ChannelsCount = 2 + WorldTransferPacer.MaxLanes, UpdateTime = 1 };
+            var client = new Net.NetManager(clientEvents) { IPv6Enabled = false, ChannelsCount = 2 + WorldTransferPacer.MaxLanes, UpdateTime = 1, AutoRecycle = true };
             var blocks = Blocks();
             var upload = new WorldUpload(15);
             var manifest = upload.Prepare(blocks, Total);

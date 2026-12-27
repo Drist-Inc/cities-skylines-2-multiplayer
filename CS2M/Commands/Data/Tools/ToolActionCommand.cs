@@ -156,6 +156,14 @@ namespace CS2M.Commands.Data.Tools
         public ulong OriginalNetId { get; set; }
     }
 
+    public class RouteColorDto
+    {
+        public byte R { get; set; }
+        public byte G { get; set; }
+        public byte B { get; set; }
+        public byte A { get; set; }
+    }
+
     public class SerializedToolDefinition
     {
         public NetPrefabKey Prefab { get; set; }
@@ -182,7 +190,11 @@ namespace CS2M.Commands.Data.Tools
         // An unresolved dependency must never be treated as an optional null reference.
         public NetPrefabKey AttachedPrefab { get; set; }
         public bool MissingDependency { get; set; }
+        public ToolExtras Extras { get; set; }
+        public RouteColorDto RouteColor { get; set; }
     }
+
+    public enum AreaRemoval : byte { None, District, Park, ParkAndBuildings, Upgrade, TransportLine }
 
     /// <summary>
     ///     Unified ECS tool-application payload covering roads, networks, buildings, upgrades,
@@ -195,6 +207,7 @@ namespace CS2M.Commands.Data.Tools
         public long BaseRevision { get; set; }
         // A deferred tool is applied even on the sender only after the host commits.
         public bool AwaitHost { get; set; }
+        public AreaRemoval Removal { get; set; }
         public List<EntityNetIdBinding> References { get; set; } = new();
         public uint ActionSeq { get; set; }
         public string ToolName { get; set; }

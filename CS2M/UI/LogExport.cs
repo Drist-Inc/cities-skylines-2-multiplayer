@@ -53,6 +53,8 @@ namespace CS2M.UI
                 if (!string.IsNullOrWhiteSpace(_username.value)) _playerNames.Save(_username.value);
             }
             ChatPanel.TickResyncWait();
+            CheckMenuVisibility();
+            TickMapIndicators();
             TickCoopPanel();
             TickUpdates();
             if (_export == null || !_export.IsCompleted) return;

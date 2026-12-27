@@ -29,6 +29,9 @@ namespace CS2M.Systems
         private static int _matches;
 
         internal static int Status { get; private set; }
+        internal static bool Surveying => _request != null;
+        internal static int SurveyDone { get; private set; }
+        internal static int SurveyTotal { get; private set; }
         internal static int DifferenceCount { get; private set; }
         internal static bool NeedsAttention => Status == 2 && !Equivalent &&
             NetworkInterface.Instance.LocalPlayer.Recovery.Confirmed && ToolSyncState.Guard.ConsecutiveMismatches >= 6;
@@ -49,6 +52,7 @@ namespace CS2M.Systems
 
         private static void End()
         {
+            SurveyDone = SurveyTotal = 0;
             Pages.Clear();
             Remote.Clear();
             Here.Clear();
@@ -176,6 +180,11 @@ namespace CS2M.Systems
                     ulong page = cmd.Page + (ulong)i;
                     if (cmd.Values[i] != table.Digest(page)) Pages.Enqueue((page, cmd.Values[i]));
                 }
+                local.Resync.Progress(local.NowMs);
+                // Only count validated host replies. The detail page count becomes known
+                // as the summaries arrive.
+                SurveyDone++;
+                SurveyTotal = 1 + (int)(Math.Max(table.MaxPage, cmd.MaxPage) / SectorTable.Window) + Pages.Count;
                 ulong next = cmd.Page + SectorTable.Window;
                 if (next <= Math.Max(table.MaxPage, cmd.MaxPage))
                 {
@@ -190,6 +199,8 @@ namespace CS2M.Systems
                     End();
                     return;
                 }
+                local.Resync.Progress(local.NowMs);
+                SurveyDone++;
                 foreach (var other in cmd.Rows)
                 {
                     if (Remote.Count == SectorTable.Limit) { Complete(false); return; }
@@ -244,9 +255,7 @@ namespace CS2M.Systems
                 }
                 if (!complete)
                 {
-                    // A saturated survey cannot prove equivalence or justify a
-                    // partial edit. A repeated count mismatch or a known missed
-                    // commit still warrants a complete, authoritative snapshot.
+                    // An incomplete survey cannot justify a partial edit.
                     if (_registry.RegisteredCount != _hostCount ||
                         NetworkInterface.Instance.LocalPlayer.Construction.FailedRevision != 0)
                         CheckRecovery();
@@ -297,11 +306,8 @@ namespace CS2M.Systems
             }
             if (!local.Recovery.Observe(local.NowMs, _revision, _localHash, _hostHash, Current(local), material))
                 return;
-            if (Chat.Instance is UI.ChatPanel panel)
-            {
-                Log.Warn($"[Sector] Confirmed construction mismatch at revision {_revision}. Requesting one host snapshot.");
-                panel.RecoverConstruction();
-            }
+            // Keep checking bindings and leave a full reload to the client.
+            Log.Warn($"[Sector] Confirmed construction mismatch at revision {_revision}. Continuing local repair without reloading the city.");
         }
 
         private static void RecordIncident(bool complete)

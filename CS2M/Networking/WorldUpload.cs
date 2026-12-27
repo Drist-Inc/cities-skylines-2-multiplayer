@@ -129,9 +129,13 @@ namespace CS2M.Networking
             return new WorldTransferCommand
             {
                 Kind = WorldTransferKind.Manifest,
-                SnapshotRevision = SnapshotRevision,
                 TransferId = Id,
-                TotalBytes = length,
+                Manifest = new WorldManifest
+                {
+                    SnapshotRevision = SnapshotRevision,
+                    TotalBytes = length,
+                    Prefixes = WorldDownload.BuildPrefixes(blocks)
+                },
                 Payload = hashes
             };
         }
@@ -141,6 +145,7 @@ namespace CS2M.Networking
         public async Task<string> SendAsync(NetPeer peer, IReadOnlyList<byte[]> blocks,
             Func<WorldTransferCommand, byte[]> serialize)
         {
+            var waiting = Stopwatch.StartNew();
             var token = _stop.Token;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
@@ -166,6 +171,7 @@ namespace CS2M.Networking
             }
 
             var have = await _have.Task.ConfigureAwait(false);
+            waiting.Stop();
             var timer = Stopwatch.StartNew();
             var pacer = new WorldTransferPacer();
             Func<int, int> queued = lane => peer.GetPacketsCountInReliableQueue(Channel(lane), true);
@@ -201,7 +207,8 @@ namespace CS2M.Networking
                 if (cmd.Compressed) compressed++;
             }
 
-            return $"[WorldTransfer] #{Id} TCP wrote {_tcp?.Written ?? 0} bytes, UDP queued {sent}/{blocks.Count} blocks " +
+            return $"[WorldTransfer] #{Id} TCP wrote {_tcp?.Written ?? 0} bytes, " +
+                     $"connections={_tcp?.Opened ?? 0}, cache and TCP receipt in {waiting.ElapsedMilliseconds}ms, UDP queued {sent}/{blocks.Count} blocks " +
                      $"({bytes} bytes, {compressed} LZ4) in {timer.ElapsedMilliseconds}ms, client already verified {cached} bytes, " +
                      $"peak lanes={maxLanes}, RTT={peer.RoundTripTime}ms, MTU={peer.Mtu}";
         }

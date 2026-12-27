@@ -7,7 +7,13 @@
     font-size: var(--fontSizeS);
 }
 
-.heading {
+.updateHeading {
+    align-self: stretch;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+.heading, .updateHeading {
     font-size: var(--fontSizeM);
     font-weight: bold;
     margin-bottom: 5rem;

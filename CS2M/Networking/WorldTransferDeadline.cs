@@ -4,7 +4,7 @@ namespace CS2M.Networking
     internal sealed class WorldTransferDeadline
     {
         internal const int PreparationMs = 180000;
-        internal const int DownloadIdleMs = 90000;
+        internal const int DownloadIdleMs = 120000;
         internal const int LoadMs = 180000;
 
         private long _lastProgress;

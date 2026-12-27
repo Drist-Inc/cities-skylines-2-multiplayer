@@ -22,6 +22,37 @@ namespace CS2M.Settings
         [SettingsUISetter(typeof(ModSettings), nameof(OnSetLoggingLevel))]
         public int LoggingLevel { get; set; }
 
+        // Edited in the multiplayer menu, persisted with the rest of the mod settings.
+        [SettingsUIHidden]
+        public int OwnMarkerColor { get; set; }
+
+        [SettingsUIHidden]
+        public int OwnMarkerSize { get; set; }
+
+        [SettingsUIHidden]
+        public int OtherMarkerColor { get; set; }
+
+        [SettingsUIHidden]
+        public int OtherMarkerSize { get; set; }
+
+        [SettingsUIHidden]
+        public bool MarkerSound { get; set; }
+
+        [SettingsUIHidden]
+        public bool ShowMarkerArrows { get; set; }
+
+        [SettingsUIHidden]
+        public string CursorLabel { get; set; }
+
+        [SettingsUIHidden]
+        public bool ShowCursorLabels { get; set; }
+
+        [SettingsUIHidden]
+        public int CursorLabelSize { get; set; }
+
+        [SettingsUIHidden]
+        public int CursorLabelColor { get; set; }
+
         public ModSettings(IMod mod) : base(mod)
         {
             SetDefaults();
@@ -30,6 +61,19 @@ namespace CS2M.Settings
         public sealed override void SetDefaults()
         {
             LoggingLevel = Level.Info.severity;
+            ResetMarkers();
+        }
+
+        internal void ResetMarkers()
+        {
+            OwnMarkerColor = OtherMarkerColor = 0;
+            OwnMarkerSize = OtherMarkerSize = 100;
+            MarkerSound = false;
+            ShowMarkerArrows = true;
+            CursorLabel = string.Empty;
+            ShowCursorLabels = true;
+            CursorLabelSize = 100;
+            CursorLabelColor = 0;
         }
 
         public static DropdownItem<int>[] GetLoggingLevels()

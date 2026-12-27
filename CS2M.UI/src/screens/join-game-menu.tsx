@@ -2,12 +2,15 @@ import {getModule} from "cs2/modding";
 import {bindValue, trigger, useValue} from "cs2/api";
 import mod from "../../mod.json";
 import {FocusBoundary, NavigationScope} from "cs2/input";
-import {LocalizedNumber, LocalizedPercentage, LocalizedString, Unit, useLocalization} from "cs2/l10n";
+import {LocalizedString} from "cs2/l10n";
 import {ExportLogs} from "../util/export-logs";
+import {Scrollable} from "cs2/ui";
+import {MarkerSettings} from "./marker-settings";
 import {InputField} from "../util/input-field";
 import {setVal} from "api";
 import {HostRecovery, restoreStatus} from "./host-recovery";
 import {ModUpdates} from "./mod-updates";
+import {SavedServers} from "./saved-servers";
 
 export const joinMenuVisible = bindValue<boolean>(mod.id, 'JoinMenuVisible');
 export const modSupport = bindValue<Array<any>>(mod.id, 'modSupport');
@@ -17,10 +20,6 @@ export const port = bindValue<number>(mod.id, 'JoinPort');
 export const password = bindValue<string>(mod.id, 'Password');
 export const username = bindValue<string>(mod.id, 'Username');
 export const playerStatus = bindValue<string>(mod.id, 'PlayerStatus');
-export const downloadDone = bindValue<number>(mod.id, 'DownloadDone');
-export const downloadRemaining = bindValue<number>(mod.id, 'DownloadRemaining');
-export const downloadSpeed = bindValue<number>(mod.id, 'DownloadSpeed');
-export const downloadTransport = bindValue<string>(mod.id, 'DownloadTransport', '');
 export const joinErrorMessage = bindValue<Array<string>>(mod.id, 'JoinErrorMessage');
 
 export function hideJoinGame() {
@@ -97,8 +96,8 @@ export const JoinGameSettings = () => {
     };
     return (
         <FocusBoundary onFocusChange={focusChange}>
-            <div className={GameOptionsCSS.mainRow}>
-                <div className={GameOptionsCSS.optionsColumn}>
+            <div className={GameOptionsCSS.mainRow} style={{minHeight: 0}}>
+                <Scrollable className={GameOptionsCSS.optionsColumn} style={{minWidth: 0}} autoScroll={false}>
                     <NavigationScope focused={null} onChange={() => {
                     }}>
                         <InputField label={"CS2M.UI.IPAddress"} value={ipAddressValue} disabled={!enabled}
@@ -117,11 +116,13 @@ export const JoinGameSettings = () => {
                                     onChange={(val: any) => {
                                         setVal("SetUsername", val)
                                     }}></InputField>
+                        {enabled && <SavedServers/>}
                         <ExportLogs/>
+                        <MarkerSettings username={usernameValue}/>
                         {status === "INACTIVE" && <ModUpdates/>}
                         {status === "INACTIVE" && <HostRecovery/>}
                     </NavigationScope>
-                </div>
+                </Scrollable>
                 <div className={GameOptionsCSS.infoColumn} style={{overflowY: "auto", overflowWrap: "anywhere"}}>
                     {messages}
                 </div>
@@ -130,7 +131,7 @@ export const JoinGameSettings = () => {
     );
 }
 
-export const JoinGameMenu = () => {
+export const JoinGameMenu = ({focusKey}: {focusKey: number}) => {
     const SubScreen = getModule('game-ui/menu/components/shared/sub-screen/sub-screen.tsx', 'SubScreen');
     const LoadGameScreenCSS = getModule('game-ui/menu/components/load-game-screen/load-game-screen.module.scss', 'classes');
     const DetailSection = getModule('game-ui/menu/components/shared/detail-section/detail-section.tsx', 'DetailSection');
@@ -144,10 +145,6 @@ export const JoinGameMenu = () => {
     let visible: boolean = useValue(joinMenuVisible);
     const modSupports = useValue(modSupport);
     const status = useValue(playerStatus);
-    const dlDone = useValue(downloadDone);
-    const dlRemaining = useValue(downloadRemaining);
-    const dlSpeed = useValue(downloadSpeed);
-    const transport = useValue(downloadTransport);
 
     const restoring = useValue(restoreStatus) === "busy";
     let enabled = status == "INACTIVE" && !restoring;
@@ -158,7 +155,7 @@ export const JoinGameMenu = () => {
     let detailsTitle;
     if (restoring) {
         detailsTitle = <LocalizedString id="CS2M.UI.Recovery.busy"/>;
-    } else if (enabled) {
+    } else {
         detailsTitle = <LocalizedString id={"CS2M.UI.Compatibility"}/>;
         for (let support of modSupports) {
             let support_str = <LocalizedString id={"CS2M.UI.Compatibility[" + support.support + "]"}/>;
@@ -182,54 +179,6 @@ export const JoinGameMenu = () => {
             }
             details.push(<div style={{color: color}}><Field label={support.name}>{support_str}</Field></div>);
         }
-    } else {
-        let status_str = <LocalizedString id={"CS2M.UI.JoinStatus[" + status + "]"}/>;
-        if (status == "DOWNLOADING_MAP") {
-            let dlTotal = dlDone + dlRemaining;
-            let doneMib = dlDone / 1024 / 1024;
-            let totalMib = dlTotal / 1024 / 1024;
-            let speedMib = dlSpeed / 1024 / 1024;
-            const seconds = dlSpeed > 0 ? Math.ceil(dlRemaining / dlSpeed) : 0;
-            const eta = seconds > 0 ? `  ≈ ${Math.floor(seconds / 60)}:${('0' + (seconds % 60)).slice(-2)}` : '';
-
-            if (dlTotal == 0) {
-                dlTotal = 100;
-            } else {
-                details.push(<>
-                    <span style={{whiteSpace: "nowrap", paddingLeft: "2em"}}>
-                        {transport && `${transport}  `}
-                        <LocalizedNumber
-                            unit={Unit.FloatSingleFraction}
-                            signed={false}
-                            value={doneMib}
-                        />&nbsp;MiB
-                        &nbsp;/&nbsp;
-                        <LocalizedNumber
-                            unit={Unit.FloatSingleFraction}
-                            signed={false}
-                            value={totalMib}
-                        />&nbsp;MiB&nbsp;
-                        (<LocalizedNumber
-                        unit={Unit.FloatSingleFraction}
-                        signed={false}
-                        value={speedMib}
-                    />&nbsp;MiB/s){eta}
-                    </span>
-                </>);
-                details.push(<span style={{flexGrow: "1"}}></span>);
-            }
-
-            let download_state = <>
-                (<LocalizedPercentage value={dlDone} max={dlTotal}/>)
-            </>;
-            detailsTitle = <>
-                <span style={{whiteSpace: "nowrap"}}>
-                    {status_str} {download_state}
-                </span>
-            </>;
-        } else {
-            detailsTitle = <>{status_str}</>;
-        }
     }
 
     let footer = <>
@@ -239,7 +188,7 @@ export const JoinGameMenu = () => {
     let content;
     if (visible) {
         content = (
-            <SubScreen title={<LocalizedString id={"CS2M.UI.Multiplayer"}/>} onClose={hideJoinGame}>
+            <SubScreen focusKey={focusKey} title={<LocalizedString id={"CS2M.UI.Multiplayer"}/>} onClose={hideJoinGame}>
                 <InputActionConsumer actions={actions}>
                     <div className={LoadGameScreenCSS.content}>
                         <AutoNavigationScope>

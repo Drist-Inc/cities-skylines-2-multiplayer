@@ -41,6 +41,7 @@ namespace CS2M.Networking
         private bool _resyncing;
         internal readonly ConstructionReceiver Construction = new();
         internal readonly ConstructionRecovery Recovery = new();
+        internal readonly ManualResync Resync = new();
         private readonly System.Diagnostics.Stopwatch _sessionClock = System.Diagnostics.Stopwatch.StartNew();
 
         public LocalPlayer()
@@ -63,6 +64,9 @@ namespace CS2M.Networking
         internal int LastPacketAgeMs => _networkManager?.LastPacketAgeMs ?? -1;
         private ConnectionConfig _clientConfig;
         private readonly ReconnectSchedule _retry = new();
+        private readonly BackgroundSession _background = new(
+            () => UnityEngine.Application.runInBackground, value => UnityEngine.Application.runInBackground = value);
+        private long _lastNetworkFrame;
 
         public bool GetServerInfo(ConnectionConfig connectionConfig)
         {
@@ -234,17 +238,19 @@ namespace CS2M.Networking
                         PlayerStatus = PlayerStatus.DOWNLOADING_MAP; // /resync
                     if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP) return;
 
+                    var manifest = cmd.Manifest ?? throw new System.IO.InvalidDataException("Missing map manifest.");
                     // The manifest and construction commands share the ordered gameplay
                     // channel. Preserve edits arriving after the snapshot.
                     ToolSyncState.Reset(preserveHistory: _resyncing);
                     SectorRepair.Reset();
                     SharedCityStats.Reset();
-                    Construction.Reset(cmd.SnapshotRevision);
-                    Recovery.Snapshot(cmd.SnapshotRevision);
+                    Construction.Reset(manifest.SnapshotRevision);
+                    Recovery.Snapshot(manifest.SnapshotRevision);
                     _transferId = cmd.TransferId;
                     _cache ??= new WorldDownloadCache(System.IO.Path.Combine(
                         UnityEngine.Application.persistentDataPath, "ModsData", "CS2M"));
-                    _opening = _cache.OpenAsync(cmd.TotalBytes, cmd.Payload, _partial);
+                    _uiSystem?.SetDownloadStage("cache");
+                    _opening = _cache.OpenAsync(manifest.TotalBytes, cmd.Payload, _partial, manifest.Prefixes);
                     _tcpToken = cmd.TcpToken?.Length == WorldTcp.TokenSize ? cmd.TcpToken : null;
                     _partial = null;
                     _wireBytes = 0;
@@ -311,6 +317,7 @@ namespace CS2M.Networking
                     _tcp = null;
                     completed.Stop();
                     _wireBytes += completed.Transferred;
+                    Log.Info($"[WorldTransfer] #{_transferId} TCP connections={completed.Connections}, retries={completed.Retries}, elapsed={elapsed}ms including cache.");
                     if (!_download.Complete)
                         Log.Info($"[WorldTransfer] #{_transferId} TCP stopped after {completed.Transferred} verified bytes. Resuming via UDP. {completed.Error}");
                     else
@@ -323,6 +330,7 @@ namespace CS2M.Networking
                     var opening = _opening;
                     _opening = null;
                     _download = opening.GetAwaiter().GetResult();
+                    _uiSystem?.SetDownloadStage("");
                     _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes, true);
                     Log.Info($"[WorldTransfer] #{_transferId} reusing {_download.ReceivedBytes}/{_download.TotalBytes} bytes. {_download.CacheSummary}");
                     var server = _networkManager?.ConnectedServer;
@@ -465,6 +473,7 @@ namespace CS2M.Networking
             _opening = null;
             Construction.Reset(0);
             Recovery.Disconnect();
+            Resync.Reset();
             TransactionHandler.ClearTransactions();
             IgnoreHelper.Instance.ResetIgnore();
             ToolSyncState.Reset();
@@ -493,6 +502,13 @@ namespace CS2M.Networking
 
         public void OnUpdate()
         {
+            if (_background.Active)
+            {
+                long now = NowMs;
+                if (now - _lastNetworkFrame >= 5000)
+                    Log.Info($"[Focus] Network update gap={now - _lastNetworkFrame}ms, focused={UnityEngine.Application.isFocused}.");
+                _lastNetworkFrame = now;
+            }
             if (_retry.TakeDue(NowMs)) StartClient(_clientConfig);
             if (_partial != null && DateTime.UtcNow >= _resumeUntil) _partial = null;
             if (_uiSystem == null && World.DefaultGameObjectInjectionWorld != null)
@@ -509,7 +525,7 @@ namespace CS2M.Networking
                 if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING && ToolSyncState.Outbox.Count != 0)
                     ToolSyncState.Outbox.Poll(NowMs, SendToServer, OnActionExpired);
                 if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING &&
-                    Construction.ShouldRequest(_sessionClock.ElapsedMilliseconds))
+                    !Resync.Checking && Construction.ShouldRequest(_sessionClock.ElapsedMilliseconds))
                 {
                     Log.Info($"[ToolSync] Requesting missing construction after revision {Construction.ReceivedThrough}.");
                     SendToServer(new ResyncRequestCommand
@@ -597,8 +613,24 @@ namespace CS2M.Networking
             }
         }
 
+        private void FocusChanged(bool focused)
+        {
+            _background.Refresh();
+            Log.Info($"[Focus] focused={focused}, background={UnityEngine.Application.runInBackground}, last update={NowMs - _lastNetworkFrame}ms.");
+        }
+
         public void PlayerStatusChanged(PlayerStatus oldPlayerStatus, PlayerStatus newPlayerStatus)
         {
+            if (_background.SetActive(newPlayerStatus != PlayerStatus.INACTIVE || _retry.Attempt != 0))
+            {
+                if (_background.Active)
+                {
+                    _lastNetworkFrame = NowMs;
+                    UnityEngine.Application.focusChanged += FocusChanged;
+                }
+                else UnityEngine.Application.focusChanged -= FocusChanged;
+                Log.Info($"[Focus] session={_background.Active}, background={UnityEngine.Application.runInBackground}.");
+            }
             Log.Debug($"LocalPlayer: changed player status from {oldPlayerStatus} to {newPlayerStatus}");
         }
 

@@ -1,0 +1,122 @@
+.layer, .layer * {
+    pointer-events: none;
+}
+
+.layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+}
+
+.cursor {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: visible;
+}
+
+.dot {
+    position: absolute;
+    left: -8rem;
+    top: -8rem;
+    width: 16rem;
+    height: 16rem;
+    box-sizing: border-box;
+    border-radius: 8rem;
+    border: 2rem solid white;
+    box-shadow: 0 0 0 2rem #0a1a2a, 0 2rem 5rem rgba(0, 0, 0, 0.8);
+}
+
+.label {
+    position: absolute;
+    max-width: 20vw;
+    padding: 4rem 9rem;
+    border-left: 4rem solid;
+    border-radius: 5rem;
+    color: #f5fbff;
+    background-color: rgba(11, 25, 40, 0.94);
+    box-shadow: 0 2rem 5rem rgba(0, 0, 0, 0.4);
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+// Scale around the projected map point so changing size never moves the tip.
+.anchor {
+    position: absolute;
+    width: 30rem;
+    height: 36rem;
+    margin-left: -15rem;
+    margin-top: -36rem;
+    transform-origin: center bottom;
+}
+
+.pin, .arrow {
+    position: absolute;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2rem solid #0b1c2a;
+}
+
+.pin {
+    left: 0;
+    top: 0;
+    width: 30rem;
+    height: 30rem;
+    border-radius: 15rem;
+    border-bottom-right-radius: 3rem;
+    transform: rotate(45deg);
+    background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.44), rgba(255, 255, 255, 0) 48%, rgba(12, 36, 58, 0.24));
+    box-shadow: 2rem 2rem 5rem rgba(0, 0, 0, 0.55);
+}
+
+.center {
+    width: 13rem;
+    height: 13rem;
+    border-radius: 8rem;
+    border: 2rem solid rgba(255, 255, 255, 0.9);
+    background-color: #132c41;
+}
+
+.arrow {
+    margin-left: -17rem;
+    margin-top: -17rem;
+    width: 34rem;
+    height: 34rem;
+    border-radius: 17rem;
+    background-color: rgba(11, 25, 40, 0.96);
+    box-shadow: 0 2rem 5rem rgba(0, 0, 0, 0.55);
+}
+
+.direction {
+    position: relative;
+    width: 20rem;
+    height: 20rem;
+}
+
+.shaft {
+    position: absolute;
+    top: 8rem;
+    left: 1rem;
+    height: 4rem;
+    width: 16rem;
+    border-radius: 2rem;
+}
+
+.head {
+    position: absolute;
+    top: 3rem;
+    right: 3rem;
+    width: 14rem;
+    height: 14rem;
+    box-sizing: border-box;
+    border-style: solid;
+    border-width: 4rem 4rem 0 0;
+    transform: rotate(45deg);
+}

@@ -9,17 +9,24 @@ namespace CS2M.Commands.Data.Internal
         Block = 3
     }
 
+    // Sent once. Keep the per-block header independent of cache metadata.
+    public class WorldManifest
+    {
+        public long SnapshotRevision { get; set; }
+        public int TotalBytes { get; set; }
+        public byte[] Prefixes { get; set; }
+    }
+
     // Control messages travel in order with the handshake. Data blocks may arrive in any order.
     public class WorldTransferCommand : CommandBase
     {
         public WorldTransferKind Kind { get; set; }
         public int TransferId { get; set; }
-        public long SnapshotRevision { get; set; }
-        public int TotalBytes { get; set; }
+        public WorldManifest Manifest { get; set; }
         public int BlockIndex { get; set; }
         public bool Compressed { get; set; }
 
-        // A manifest may offer a one-use connection on the existing server port.
+        // A manifest may offer a transfer for one snapshot on the existing server port.
         // No endpoint supplied by this command is used for the connection.
         public byte[] TcpToken { get; set; }
 

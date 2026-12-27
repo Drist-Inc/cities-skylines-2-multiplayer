@@ -68,6 +68,12 @@ namespace CS2M.Systems
                 {
                     budget.LastLogged = cmd.Revision;
                     Log.Info($"[Sector] Peer #{player.PlayerId} differs at revision {cmd.Revision}, page {cmd.Page}, {rows.Count} IDs.");
+                    for (int i = 0; i < Math.Min(rows.Count, 3); i++)
+                    {
+                        var row = rows[i];
+                        ulong other = cmd.Values[(row.Id - 1) % SectorTable.Width];
+                        Log.Info($"[Sector] id={row.Id}, host={row.Fingerprint:x16}, peer={other:x16}, host key={row.Key ?? "absent"}.");
+                    }
                 }
             }
             network.SendToClient(player, response);

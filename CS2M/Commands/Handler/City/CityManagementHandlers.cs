@@ -233,27 +233,6 @@ namespace CS2M.Commands.Handler.City
         }
     }
 
-    public class EntityDeleteHandler : CommandHandler<EntityDeleteCommand>
-    {
-        public EntityDeleteHandler() { TransactionCmd = false; RelayOnServer = true; }
-
-        protected override void Handle(EntityDeleteCommand cmd)
-        {
-            World world = World.DefaultGameObjectInjectionWorld;
-            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-            if (registry == null || !registry.TryGetEntity(cmd.TargetNetId, out Entity entity))
-            {
-                return;
-            }
-
-            EntityManager em = world.EntityManager;
-            if (em.Exists(entity) && !em.HasComponent<Deleted>(entity))
-            {
-                em.AddComponent<Deleted>(entity);
-            }
-        }
-    }
-
     public class ServiceDistrictSyncHandler : CommandHandler<ServiceDistrictSyncCommand>
     {
         public ServiceDistrictSyncHandler() { TransactionCmd = false; RelayOnServer = true; }

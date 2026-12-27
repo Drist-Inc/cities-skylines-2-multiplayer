@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 
 namespace CS2M.Networking
 {
-    // Optional, single-use fast path for one authorized peer's snapshot. UDP owns
+    // Optional, bounded fast path for one authorized peer's snapshot. UDP owns
     // the manifest, digest checks, final Have bitmap, and any remaining blocks.
     // TCP request = token || bitmap. Response = missing raw blocks in ascending order.
     internal sealed class WorldTcp : IDisposable
@@ -18,11 +18,18 @@ namespace CS2M.Networking
         internal const int TokenSize = 32;
         internal const int OfferTimeoutMs = 30000;
         private const int StartupMs = 1800;
-        private const int IdleMs = 5000;
+        private const int IdleMs = 8000;
+        internal const int MaxStreams = 8;
+        internal const int MaxRounds = 3;
+        private const int BatchBytes = 8 * WorldDownload.BlockSize;
         private readonly byte[] _token = new byte[TokenSize];
         private readonly TcpListener _listener;
         private readonly object _gate = new();
-        private TcpClient _active;
+        private readonly HashSet<TcpClient> _active = new();
+        private readonly byte[] _requests;
+        private Timer _expiry;
+        private int _opened;
+        internal int Opened => Volatile.Read(ref _opened);
         private bool _closed;
         private long _lastProgress = Stopwatch.GetTimestamp();
         private long _written;
@@ -32,8 +39,9 @@ namespace CS2M.Networking
         internal long IdleMilliseconds =>
             (Stopwatch.GetTimestamp() - Interlocked.Read(ref _lastProgress)) * 1000 / Stopwatch.Frequency;
 
-        private WorldTcp(IPAddress address, int port)
+        private WorldTcp(IPAddress address, int port, int count)
         {
+            _requests = new byte[count];
             using (var random = RandomNumberGenerator.Create()) random.GetBytes(_token);
             _listener = new TcpListener(address, port) { ExclusiveAddressUse = true };
         }
@@ -49,9 +57,10 @@ namespace CS2M.Networking
                 IPAddress address = IPAddress.IsLoopback(peer)
                     ? (ipv4 ? IPAddress.Loopback : IPAddress.IPv6Loopback)
                     : (ipv4 ? IPAddress.Any : IPAddress.IPv6Any);
-                offer = new WorldTcp(address, port);
-                offer._listener.Start(1);
-                _ = Task.Run(() => offer.Serve(peer, blocks));
+                offer = new WorldTcp(address, port, blocks.Count);
+                offer._listener.Start(2 * MaxStreams);
+                offer._expiry = new Timer(_ => offer.Dispose(), null, OfferTimeoutMs, Timeout.Infinite);
+                _ = offer.Listen(peer, blocks);
                 return offer;
             }
             catch (Exception ex) when (IsTransportError(ex) || ex is CryptographicException)
@@ -65,51 +74,108 @@ namespace CS2M.Networking
             ex is SocketException or IOException or InvalidOperationException or NotSupportedException
                 or UnauthorizedAccessException or System.Security.SecurityException;
 
-        private void Serve(IPAddress peer, IReadOnlyList<byte[]> blocks)
+        private async Task Listen(IPAddress peer, IReadOnlyList<byte[]> blocks)
         {
             try
             {
-                using var expiry = new Timer(_ => Dispose(), null, OfferTimeoutMs, Timeout.Infinite);
-                using var socket = _listener.AcceptTcpClient();
-                lock (_gate)
+                while (true)
                 {
-                    if (_closed) return;
-                    _active = socket;
+                    var socket = await _listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    // A reset during accept must not cancel the other authenticated streams.
+                    IPEndPoint endpoint;
+                    try { endpoint = socket.Client.RemoteEndPoint as IPEndPoint; }
+                    catch (Exception ex) when (IsTransportError(ex))
+                    {
+                        socket.Close();
+                        continue;
+                    }
+                    lock (_gate)
+                    {
+                        if (_closed || _active.Count >= 2 * MaxStreams || endpoint == null ||
+                            !endpoint.Address.Equals(peer))
+                        {
+                            socket.Close();
+                            if (_closed) return;
+                            continue;
+                        }
+                        _active.Add(socket);
+                    }
+                    // Synchronous socket timeouts also work on the game's Mono runtime.
+                    // Keep the game thread and the pool used by network timers free.
+                    _ = Task.Factory.StartNew(() => Serve(socket, blocks), CancellationToken.None,
+                        TaskCreationOptions.LongRunning, TaskScheduler.Default);
                 }
-                if (!(socket.Client.RemoteEndPoint is IPEndPoint endpoint) || !endpoint.Address.Equals(peer)) return;
+            }
+            catch (Exception ex) when (IsTransportError(ex)) { Dispose(); }
+        }
+
+        private bool Authorize(byte[] request)
+        {
+            int mismatch = 0;
+            for (int i = 0; i < TokenSize; i++) mismatch |= request[i] ^ _token[i];
+            if (mismatch != 0) return false;
+
+            lock (_gate)
+            {
+                if (_closed || _opened >= MaxStreams * MaxRounds) return false;
+                for (int i = 0; i < _requests.Length; i++)
+                    if (Requested(request, i) && _requests[i] >= MaxRounds) return false;
+                for (int i = 0; i < _requests.Length; i++)
+                    if (Requested(request, i)) _requests[i]++;
+                _opened++;
+                _expiry.Change(Timeout.Infinite, Timeout.Infinite);
+                return true;
+            }
+        }
+
+        private static bool Requested(byte[] request, int i) =>
+            (request[TokenSize + (i >> 3)] & (1 << (i & 7))) == 0;
+
+        private void Serve(TcpClient socket, IReadOnlyList<byte[]> blocks)
+        {
+            try
+            {
                 socket.ReceiveTimeout = StartupMs;
                 socket.SendTimeout = IdleMs;
                 socket.NoDelay = true;
                 using var stream = socket.GetStream();
                 var request = new byte[TokenSize + (blocks.Count + 7) / 8];
                 ReadFully(stream, request);
-                int mismatch = 0;
-                for (int i = 0; i < TokenSize; i++) mismatch |= request[i] ^ _token[i];
-                if (mismatch != 0) return;
+                if (!Authorize(request)) return;
 
-                expiry.Change(Timeout.Infinite, Timeout.Infinite);
+                var buffer = new byte[BatchBytes];
+                int used = 0;
                 for (int i = 0; i < blocks.Count; i++)
                 {
-                    if ((request[TokenSize + (i >> 3)] & (1 << (i & 7))) != 0) continue;
+                    if (!Requested(request, i)) continue;
                     byte[] data = blocks[i];
-                    stream.Write(data, 0, data.Length);
-                    Interlocked.Add(ref _written, data.Length);
-                    Interlocked.Exchange(ref _lastProgress, Stopwatch.GetTimestamp());
+                    Buffer.BlockCopy(data, 0, buffer, used, data.Length);
+                    used += data.Length;
+                    if (used != buffer.Length) continue;
+                    WriteBatch(stream, buffer, used);
+                    used = 0;
                 }
-                // Let the client close first after verifying the last block. Keeping
-                // TIME_WAIT on its ephemeral port lets Windows reoffer our fixed port
-                // immediately for the next join. The UDP receipt also closes this read.
+                if (used > 0) WriteBatch(stream, buffer, used);
+                // Let the client close first so the next join can bind the same port.
                 socket.ReceiveTimeout = IdleMs;
                 stream.ReadByte();
             }
             catch (Exception ex) when (IsTransportError(ex))
             {
-                // No retry on this socket. The client will report verified blocks over UDP.
+                // Other streams continue. The client can retry with a smaller bitmap.
             }
             finally
             {
-                Dispose();
+                lock (_gate) _active.Remove(socket);
+                socket.Close();
             }
+        }
+
+        private void WriteBatch(NetworkStream stream, byte[] buffer, int length)
+        {
+            stream.Write(buffer, 0, length);
+            Interlocked.Add(ref _written, length);
+            Interlocked.Exchange(ref _lastProgress, Stopwatch.GetTimestamp());
         }
 
         public void Dispose()
@@ -118,9 +184,10 @@ namespace CS2M.Networking
             {
                 if (_closed) return;
                 _closed = true;
+                _expiry?.Dispose();
                 _listener.Stop();
-                _active?.Close();
-                _active = null;
+                foreach (var socket in _active) socket.Close();
+                _active.Clear();
             }
         }
 
@@ -136,14 +203,14 @@ namespace CS2M.Networking
             var request = new byte[TokenSize + have.Length];
             Buffer.BlockCopy(tcpToken, 0, request, 0, TokenSize);
             Buffer.BlockCopy(have, 0, request, TokenSize, have.Length);
-            return Task.Run(() =>
+            return Task.Factory.StartNew(() =>
             {
                 using var socket = new TcpClient(server.AddressFamily)
                     { NoDelay = true, ReceiveTimeout = IdleMs, SendTimeout = StartupMs };
                 using var stop = cancellation.Register(socket.Close);
                 // The initial deadline covers the handshake AND the first complete block.
                 // After that, each socket read has a separate inactivity deadline.
-                using var startup = new Timer(_ => socket.Close(), null, StartupMs, Timeout.Infinite);
+                using var startup = new Timer(_ => socket.Close(), null, count > 32 ? 4500 : StartupMs, Timeout.Infinite);
                 try
                 {
                     socket.Connect(server);
@@ -152,7 +219,7 @@ namespace CS2M.Networking
                     bool first = true;
                     for (int i = 0; i < count; i++)
                     {
-                        if ((request[TokenSize + (i >> 3)] & (1 << (i & 7))) != 0) continue;
+                        if (!Requested(request, i)) continue;
                         var block = new byte[Math.Min(WorldDownload.BlockSize, totalBytes - i * WorldDownload.BlockSize)];
                         ReadFully(stream, block);
                         if (first)
@@ -168,7 +235,7 @@ namespace CS2M.Networking
                 {
                     throw new OperationCanceledException(cancellation);
                 }
-            }, cancellation);
+            }, cancellation, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         private static void ReadFully(NetworkStream stream, byte[] buffer)

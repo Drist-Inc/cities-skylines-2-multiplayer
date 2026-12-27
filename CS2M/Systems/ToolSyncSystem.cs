@@ -213,7 +213,8 @@ namespace CS2M.Systems
                 {
                     if ((EntityManager.GetComponentData<CreationDefinition>(e).m_Flags & CreationFlags.Delete) != 0 ||
                         EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e) ||
-                        EntityManager.HasComponent<Upgraded>(e))
+                        EntityManager.HasComponent<Upgraded>(e) || EntityManager.HasBuffer<WaypointDefinition>(e) ||
+                        (toolName is "Area Tool" or "AreaTool" && EntityManager.HasBuffer<Game.Areas.Node>(e)))
                     {
                         construction = true;
                         break;
@@ -274,6 +275,14 @@ namespace CS2M.Systems
                     Remember(def.OriginalNetId);
                     Remember(def.OwnerNetId);
                     Remember(def.AttachedNetId);
+                    if (def.RouteWaypoints != null)
+                    {
+                        foreach (var waypoint in def.RouteWaypoints)
+                        {
+                            Remember(waypoint.OriginalNetId);
+                            Remember(waypoint.ConnectionNetId);
+                        }
+                    }
                     if (def.NetCourse != null)
                     {
                         Remember(def.NetCourse.Start.EntityNetId);
@@ -298,6 +307,8 @@ namespace CS2M.Systems
                 return null;
             }
 
+            bool route = EntityManager.HasBuffer<WaypointDefinition>(e);
+            if (route) cd.m_Original = RouteOriginal(cd.m_Original);
             _prefabTable.TryGetPrefabKey(cd.m_Prefab, out NetPrefabKey prefabKey);
             _prefabTable.TryGetPrefabKey(cd.m_SubPrefab, out NetPrefabKey subPrefabKey);
             _registry.TryGetNetId(cd.m_Original, out ulong originalNetId);
@@ -320,7 +331,8 @@ namespace CS2M.Systems
             };
 
             bool deleting = (cd.m_Flags & CreationFlags.Delete) != 0;
-            if (deleting || EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e))
+            if (deleting || route || EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e)
+                || EntityManager.HasBuffer<Game.Areas.Node>(e))
             {
                 dto.MissingDependency = (cd.m_Original != Entity.Null && originalNetId == 0) ||
                     (cd.m_Owner != Entity.Null && ownerNetId == 0) ||
@@ -450,27 +462,47 @@ namespace CS2M.Systems
                 }
             }
 
-            if (EntityManager.HasBuffer<WaypointDefinition>(e))
+            if (route)
             {
+                if (EntityManager.HasComponent<ColorDefinition>(e))
+                {
+                    var c = EntityManager.GetComponentData<ColorDefinition>(e).m_Color;
+                    dto.RouteColor = new RouteColorDto { R = c.r, G = c.g, B = c.b, A = c.a };
+                }
                 DynamicBuffer<WaypointDefinition> buf = EntityManager.GetBuffer<WaypointDefinition>(e, true);
                 dto.RouteWaypoints = new List<RouteWaypointDto>(buf.Length);
                 for (int i = 0; i < buf.Length; i++)
                 {
-                    _registry.TryGetNetId(buf[i].m_Connection, out ulong connId);
-                    _registry.TryGetNetId(buf[i].m_Original, out ulong origId);
+                    var point = buf[i];
+                    Entity original = RouteOriginal(point.m_Original);
+                    Entity connection = RouteOriginal(point.m_Connection);
+                    _registry.TryGetNetId(connection, out ulong connId);
+                    _registry.TryGetNetId(original, out ulong origId);
+                    // A preview-only waypoint is new. A specified stop, however, must
+                    // resolve on the host or this would silently turn it into a free point.
+                    dto.MissingDependency |= (point.m_Connection != Entity.Null && connId == 0) ||
+                        (original != Entity.Null && origId == 0);
                     dto.RouteWaypoints.Add(new RouteWaypointDto
                     {
-                        X = buf[i].m_Position.x,
-                        Y = buf[i].m_Position.y,
-                        Z = buf[i].m_Position.z,
+                        X = point.m_Position.x,
+                        Y = point.m_Position.y,
+                        Z = point.m_Position.z,
                         ConnectionNetId = connId,
                         OriginalNetId = origId
                     });
                 }
             }
 
+            ToolExtras.Capture(EntityManager, e, _prefabTable, dto);
             return dto;
         }
+
+        // RouteToolSystem may read the previous preview's RouteWaypoint buffer
+        // while adding the next point. Temp entities never get network IDs.
+        private Entity RouteOriginal(Entity entity) =>
+            entity != Entity.Null && EntityManager.Exists(entity) && EntityManager.HasComponent<Temp>(entity)
+                ? EntityManager.GetComponentData<Temp>(entity).m_Original
+                : entity;
 
         private CoursePosDto SerializeCoursePos(CoursePos cp)
         {
@@ -658,6 +690,7 @@ namespace CS2M.Systems
             // Entity indices from the previous world can be reused by the new one.
             _spawnedDefinitions.Clear();
             _repairs.Clear();
+            _endingDistrict = null;
             ClearInventory();
             _previewGate.Reset();
             ToolSyncState.RemotePreview = null;
@@ -759,6 +792,17 @@ namespace CS2M.Systems
                 {
                     var network = NetworkInterface.Instance;
                     bool hosting = network.LocalPlayer.PlayerType == PlayerType.SERVER;
+                    if (ReferenceEquals(_endingDistrict, cmd))
+                    {
+                        if (!_submittedRemoval.HasValue) keepQueued = true;
+                        else
+                        {
+                            _endingDistrict = null;
+                            if (_submittedRemoval.Value) CompleteReplay(cmd);
+                            else Reject(cmd, "Removal target changed or unavailable");
+                        }
+                        return;
+                    }
                     var validation = SyncWatch.Start();
                     if (ReferenceEquals(_retryingCreation, cmd) &&
                         !network.LocalPlayer.Construction.CanRetryCreation(cmd.Revision))
@@ -790,10 +834,17 @@ namespace CS2M.Systems
                         if (ToolSyncState.RemotePreview == null) RememberSkipped(cmd);
                         Reject(cmd, reason);
                     }
+                    else if (cmd.Removal != AreaRemoval.None)
+                    {
+                        // EndFrameBarrier applies the same deletion as the information panel.
+                        // Verify the result next frame before assigning a revision.
+                        SchedulePanelRemoval(cmd);
+                        keepQueued = true;
+                    }
                     else if (ReferenceEquals(ToolSyncState.RemotePreview, cmd))
                     {
-                        bool ready = !_tempQuery.IsEmpty || !cmd.Definitions.Exists(d => d.NetCourse != null ||
-                            d.ObjectDef != null || (d.Flags & (uint)CreationFlags.Delete) != 0);
+                        bool ready = !_tempQuery.IsEmpty || !cmd.Definitions.Exists(d => d.NetCourse != null || d.RouteWaypoints != null ||
+                            d.ObjectDef != null || d.AreaNodes?.Count > 0 || (d.Flags & (uint)CreationFlags.Delete) != 0);
                         var result = _previewGate.Result(cmd, session, UnityEngine.Time.frameCount, ready, HasPreviewError(cmd));
                         if (result == PreviewStep.Wait)
                         {
@@ -1007,9 +1058,10 @@ namespace CS2M.Systems
 
         internal void CompleteReplay(ToolActionCommand cmd)
         {
-            _commitWait.Report("ModificationEnd", cmd, 65);
+            if (cmd.Removal == AreaRemoval.None) _commitWait.Report("ModificationEnd", cmd, 65);
             var collect = SyncWatch.Start();
-            var created = _registry.CollectCreated();
+            var created = cmd.Removal == AreaRemoval.None ? _registry.CollectCreated() :
+                new List<(Entity entity, string key)>();
             collect.Report("collect", cmd);
             var commit = SyncWatch.Start();
             string incomplete = ToolReplayGuard.VerifyDemolition(cmd, CanResolve);
@@ -1072,6 +1124,37 @@ namespace CS2M.Systems
             key == null || (_prefabTable.TryResolvePrefab(key, out Entity entity) &&
                             IsLive(entity) && EntityManager.HasComponent<PrefabData>(entity));
 
+        private bool ValidRoute(SerializedToolDefinition dto)
+        {
+            // GenerateRoutesSystem reads the original line's color and prefab
+            // directly. Its waypoint updates must never target a different line.
+            Entity prefab;
+            HashSet<Entity> existing = null;
+            if (dto.OriginalNetId != 0)
+            {
+                if (!_registry.TryGetEntity(dto.OriginalNetId, out Entity route) || !IsLive(route) ||
+                    !EntityManager.HasComponent<Route>(route) || !EntityManager.HasComponent<Game.Routes.Color>(route) ||
+                    !EntityManager.HasComponent<PrefabRef>(route) || !EntityManager.HasBuffer<RouteWaypoint>(route))
+                    return false;
+                prefab = EntityManager.GetComponentData<PrefabRef>(route).m_Prefab;
+                var waypoints = EntityManager.GetBuffer<RouteWaypoint>(route, true);
+                existing = new HashSet<Entity>();
+                for (int i = 0; i < waypoints.Length; i++) existing.Add(waypoints[i].m_Waypoint);
+            }
+            else if (!_prefabTable.TryResolvePrefab(dto.Prefab, out prefab)) return false;
+            if (!IsLive(prefab) || !EntityManager.HasComponent<RouteData>(prefab)) return false;
+
+            foreach (var wp in dto.RouteWaypoints)
+            {
+                if (wp == null || !CanResolve(wp.ConnectionNetId)) return false;
+                if (wp.OriginalNetId == 0) continue;
+                if (existing == null || !_registry.TryGetEntity(wp.OriginalNetId, out Entity original) ||
+                    !existing.Contains(original) || !IsLive(original) || !EntityManager.HasComponent<Waypoint>(original))
+                    return false;
+            }
+            return true;
+        }
+
         // Check the whole batch before changing the local preview. Check it again
         // before ApplyTool because the simulation ran between the two frames.
         private string ValidateReferences(ToolActionCommand cmd)
@@ -1096,6 +1179,7 @@ namespace CS2M.Systems
                     (!_registry.TryGetEntity(dto.OriginalNetId, out Entity victim) || !IsLive(victim) ||
                      !EntityManager.HasComponent<PrefabRef>(victim)))
                     return $"Unsafe demolition target #{dto.OriginalNetId}";
+                if (!ToolExtras.CanResolve(dto.Extras, _prefabTable)) return "Unresolved tool component prefab";
                 if (!CanResolve(dto.Prefab) || !CanResolve(dto.SubPrefab) || !CanResolve(dto.AttachedPrefab) ||
                     !CanResolve(dto.OwnerDef?.Prefab) || !CanResolve(dto.BrushDef?.ToolPrefab))
                     return "Unresolved tool prefab";
@@ -1103,14 +1187,8 @@ namespace CS2M.Systems
                 if (!CanResolve(dto.OriginalNetId) || !CanResolve(dto.OwnerNetId) || !CanResolve(dto.AttachedNetId))
                     return "Missing or deleted tool target";
 
-                if (dto.RouteWaypoints != null)
-                {
-                    foreach (var wp in dto.RouteWaypoints)
-                    {
-                        if (wp == null || !CanResolve(wp.ConnectionNetId) || !CanResolve(wp.OriginalNetId))
-                            return "Unresolved route waypoint";
-                    }
-                }
+                if (dto.RouteWaypoints != null && !ValidRoute(dto))
+                    return "Unresolved route or waypoint";
 
                 var course = dto.NetCourse;
                 if (course == null) continue;
@@ -1296,6 +1374,7 @@ namespace CS2M.Systems
                 });
             }
 
+            ToolExtras.Spawn(EntityManager, e, _prefabTable, dto.Extras);
             if (dto.AreaNodes != null && dto.AreaNodes.Count > 0)
             {
                 DynamicBuffer<Game.Areas.Node> buf = EntityManager.AddBuffer<Game.Areas.Node>(e);
@@ -1305,8 +1384,13 @@ namespace CS2M.Systems
                 }
             }
 
-            if (dto.RouteWaypoints != null && dto.RouteWaypoints.Count > 0)
+            if (dto.RouteWaypoints != null)
             {
+                if (dto.RouteColor is { } c)
+                    EntityManager.AddComponentData(e, new ColorDefinition
+                    {
+                        m_Color = new UnityEngine.Color32(c.R, c.G, c.B, c.A)
+                    });
                 DynamicBuffer<WaypointDefinition> buf = EntityManager.AddBuffer<WaypointDefinition>(e);
                 foreach (RouteWaypointDto wp in dto.RouteWaypoints)
                 {

@@ -203,17 +203,20 @@ namespace CS2M.Systems
                 NetworkInterface.Instance.PlayerListJoined.Count > 1 && ToolSyncState.CanCompareWorld)
             {
                 _checksumClock.Restart();
-                WorldChecksumReport report = _registry.ComputeWorldChecksum();
-                _registry.Sectors.Finish(NetworkInterface.Instance.Journal.Revision, report.Hash);
-                CommandInternal.Instance.SendToClients(new WorldChecksumCommand
-                {
-                    Revision = NetworkInterface.Instance.Journal.Revision,
-                    RegisteredCount = report.RegisteredCount,
-                    Hash = report.Hash,
-                    FrameIndex = report.FrameIndex,
-                    Money = report.Money
-                });
+                CommandInternal.Instance.SendToClients(SampleWorld(_registry));
             }
+        }
+
+        internal static WorldChecksumCommand SampleWorld(NetworkEntityRegistrySystem registry)
+        {
+            long revision = NetworkInterface.Instance.Journal.Revision;
+            WorldChecksumReport report = registry.ComputeWorldChecksum();
+            registry.Sectors.Finish(revision, report.Hash);
+            return new WorldChecksumCommand
+            {
+                Revision = revision, RegisteredCount = report.RegisteredCount, Hash = report.Hash,
+                FrameIndex = report.FrameIndex, Money = report.Money
+            };
         }
 
         private void UpdateClient()

@@ -4,9 +4,10 @@ import {bindValue, trigger, useValue} from "cs2/api";
 import {getModule} from "cs2/modding";
 import {Button, Tooltip, Panel, PanelSection, Scrollable} from "cs2/ui";
 import type {ScrollController} from "cs2/ui";
-import {LocalizedNumber, LocalizedPercentage, LocalizedString, Unit, useLocalization} from "cs2/l10n";
+import {LocalizedString, useLocalization} from "cs2/l10n";
 import {setVal} from "api";
-import {downloadDone, downloadRemaining, downloadSpeed, downloadTransport, playerStatus} from "./join-game-menu";
+import {playerStatus} from "./join-game-menu";
+import {resyncWaitBinding} from "./map-progress";
 import styles from "./chat.module.scss";
 import mod from "../../mod.json";
 
@@ -20,8 +21,6 @@ const chatMessagesBinding = bindValue<Array<Message>>(mod.id, 'ChatMessages', []
 const currentUsernameBinding = bindValue<string>(mod.id, 'CurrentUsername');
 const localChatMessageBinding = bindValue<string>(mod.id, 'LocalChatMessage');
 const isClientBinding = bindValue<boolean>(mod.id, 'IsClient', false);
-const resyncWaitBinding = bindValue<number>(mod.id, 'ResyncWaitSeconds', 0);
-const bytesPerMiB = 1024 * 1024;
 
 const PlayerName = ({name, active}: {name: string, active: boolean}) => {
     if (!active || name === mod.id) return <span className={styles.username}>{name}</span>;
@@ -41,16 +40,11 @@ export const ResyncIcon = () => {
     const client = useValue(isClientBinding);
     const seconds = useValue(resyncWaitBinding);
     const status = useValue(playerStatus);
-    const done = useValue(downloadDone);
-    const total = done + useValue(downloadRemaining);
-    const speed = useValue(downloadSpeed);
-    const transport = useValue(downloadTransport);
     const transfer = status === "DOWNLOADING_MAP" || status === "LOADING_MAP";
     const waiting = status === "PLAYING" && seconds > 0;
     const busy = waiting || transfer;
     if (!client || (!transfer && status !== "PLAYING")) return null;
 
-    const downloading = status === "DOWNLOADING_MAP" && total > 0;
     const label = translate("CS2M.UI.Resync.Button");
     const hint = translate("CS2M.UI.Resync.Hint");
     return (
@@ -61,36 +55,6 @@ export const ResyncIcon = () => {
                             onSelect={() => { if (!busy) trigger(mod.id, "RequestResync"); }}
                             theme={theme} className={theme.toggleStates}/>
             </Tooltip>
-            {busy && <div className={styles.floatingProgress}>
-                {waiting && (
-                    <div className={styles.progressRow}>
-                        <span><LocalizedString id="CS2M.UI.Resync.Waiting"/></span>
-                        <span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</span>
-                    </div>
-                )}
-                {transfer && (
-                    <div className={styles.progressRow}>
-                        <span><LocalizedString id={`CS2M.UI.JoinStatus[${status}]`}/></span>
-                        {downloading && <span>{transport} <LocalizedPercentage value={done} max={total}/></span>}
-                    </div>
-                )}
-                {downloading && (
-                    <div className={styles.progressRow}>
-                        <span>
-                            <LocalizedNumber value={done / bytesPerMiB} unit={Unit.FloatSingleFraction} signed={false}/>
-                            &nbsp;/&nbsp;
-                            <LocalizedNumber value={total / bytesPerMiB} unit={Unit.FloatSingleFraction} signed={false}/>
-                            &nbsp;MiB
-                        </span>
-                        {speed > 0 && (
-                            <span>
-                                <LocalizedNumber value={speed / bytesPerMiB} unit={Unit.FloatSingleFraction} signed={false}/>
-                                &nbsp;MiB/s
-                            </span>
-                        )}
-                    </div>
-                )}
-            </div>}
         </div>
     );
 };
@@ -133,7 +97,6 @@ export const ChatPanel = (e: any) => {
     const chatMessages = useValue(chatMessagesBinding);
     const currentUsername = useValue(currentUsernameBinding);
     const status = useValue(playerStatus);
-    const showingProgress = status === "DOWNLOADING_MAP" || status === "LOADING_MAP";
     const controller: ScrollController = useScrollController();
     const viewport = useRef<HTMLDivElement>(null);
     const followLatest = useRef(true);
@@ -153,7 +116,7 @@ export const ChatPanel = (e: any) => {
         // Coherent may finish laying out wrapped messages on the next frame.
         const frame = window.requestAnimationFrame(scrollToLatest);
         return () => window.cancelAnimationFrame(frame);
-    }, [chatMessages.length, showingProgress, scrollToLatest]);
+    }, [chatMessages.length, scrollToLatest]);
 
     return (
         <SocialPanelLayout className={styles.socialPanelLayoutContent}>

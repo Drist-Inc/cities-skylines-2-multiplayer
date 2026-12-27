@@ -1,7 +1,7 @@
 namespace CS2M.Networking
 {
-    // One response per incident, only after two independent surveys of a quiet
-    // revision. A fresh snapshot may not trigger a reload loop by itself.
+    // Require two independent surveys of a quiet revision before showing
+    // a persistent warning. Rate-limit the diagnostic per incident.
     internal sealed class ConstructionRecovery
     {
         private long _snapshot, _revision = -1, _lastAttempt = -1, _since, _retryAt;

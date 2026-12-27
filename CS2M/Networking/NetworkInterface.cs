@@ -194,7 +194,7 @@ namespace CS2M.Networking
                     var manifest = await Task.Run(() => upload.Prepare(blocks, checked((int)stream.Length)));
                     if (player.Upload != upload) return;
                     bool offered = upload.OfferTcp(manifest, player.NetPeer.Address, LocalPlayer.LocalPort, blocks);
-                    Log.Info($"[WorldTransfer] #{upload.Id} manifest {manifest.TotalBytes} bytes, TCP offered={offered}.");
+                    Log.Info($"[WorldTransfer] #{upload.Id} manifest {manifest.Manifest.TotalBytes} bytes, TCP offered={offered}.");
                     LocalPlayer.SendToClient(player.NetPeer, manifest);
                     string summary = await Task.Run(() => upload.SendAsync(player.NetPeer, blocks, CommandInternal.Instance.Serialize));
                     Log.Info(summary);

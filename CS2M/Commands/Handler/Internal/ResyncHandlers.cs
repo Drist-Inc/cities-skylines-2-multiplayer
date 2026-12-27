@@ -26,7 +26,15 @@ namespace CS2M.Commands.Handler.Internal
                 return;
             }
 
-            var stream = NetworkInterface.Instance.LocalPlayer.Construction;
+            var player = NetworkInterface.Instance.LocalPlayer;
+            var stream = player.Construction;
+            if (cmd.SenderId != 0) return;
+            if (cmd.RepairId != 0 && (!player.Resync.Checking || cmd.RepairId != player.Resync.Id)) return;
+            if (cmd.HistoryExpired)
+            {
+                player.Resync.Observe(cmd.RepairId, player.NowMs, false, false, true);
+                return;
+            }
             stream.Observe(cmd.Revision);
             // Only compare like-for-like snapshots. A receipt can still be in flight.
             if (stream.ReceivedThrough != cmd.Revision || stream.HasGap || !ToolSyncState.CanCompareWorld ||
@@ -54,6 +62,8 @@ namespace CS2M.Commands.Handler.Internal
             SectorRepair.Observe(registry, cmd, matches, guard.ConsecutiveMismatches);
             if (SectorRepair.Equivalent) guard.ObserveChecksum(true);
             World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<ToolSyncReplaySystem>()?.CheckInventory(matches || SectorRepair.Equivalent);
+            player.Resync.Observe(cmd.RepairId, player.NowMs, matches || SectorRepair.Equivalent,
+                stream.FailedRevision == 0 && stream.AppliedThrough == cmd.Revision, false);
             if (guard.ConsecutiveMismatches == 0) return;
 
             if (guard.ConsecutiveMismatches <= 3 || guard.ConsecutiveMismatches % 12 == 0)
@@ -89,7 +99,20 @@ namespace CS2M.Commands.Handler.Internal
                     if (player.ReplayCooldown.IsRunning && player.ReplayCooldown.ElapsedMilliseconds < 1000) return;
                     player.ReplayCooldown.Restart();
                     var journal = NetworkInterface.Instance.Journal;
-                    if (journal.TryReplay(cmd.AfterRevision, player.PlayerId, player.JoinedThrough, player.SendConstruction))
+                    if (player.PlayerStatus != PlayerStatus.PLAYING) return;
+                    bool available = journal.TryReplay(cmd.AfterRevision, player.PlayerId, player.JoinedThrough, player.SendConstruction);
+                    if (cmd.RepairId > 0)
+                    {
+                        if (available && !SectorRepair.CanInspect(NetworkInterface.Instance)) return;
+                        var registry = World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+                        if (registry == null) return;
+                        var sample = available ? SimulationSyncSystem.SampleWorld(registry) :
+                            new WorldChecksumCommand { HistoryExpired = true };
+                        sample.RepairId = cmd.RepairId;
+                        CommandInternal.Instance.SendToClient(player, sample);
+                        return;
+                    }
+                    if (available)
                     {
                         Log.Info($"[ToolSync] Replayed revisions after {cmd.AfterRevision} through {journal.Revision} for #{player.PlayerId}.");
                     }
@@ -103,7 +126,9 @@ namespace CS2M.Commands.Handler.Internal
                     }
                     return;
                 }
-                Log.Info($"[Resync] Player '{player.Username}' (id={player.PlayerId}) requested full world resync.");
+                if (cmd.Origin is not (ResyncOrigin.Toolbar or ResyncOrigin.Chat) ||
+                    player.PlayerStatus != PlayerStatus.PLAYING) return;
+                Log.Info($"[Resync] Player '{player.Username}' (id={player.PlayerId}) requested full world resync. Source={cmd.Origin}, host revision={NetworkInterface.Instance.Journal.Revision}.");
                 Chat.Instance?.PrintGameMessage($"Re-synchronizing world for {player.Username}...");
                 NetworkInterface.Instance.SendWorldToPlayer(player);
             }

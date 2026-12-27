@@ -14,7 +14,7 @@ export const ModUpdates = () => {
     const busy = ["checking", "preparing", "queued", "unsupported"].includes(status);
     const ready = !!version && (status === "available" || status === "failed");
     return <div className={styles.recovery}>
-        <div className={styles.heading}>CS2M {mod.version}{version ? " → " + version : ""} / GitHub</div>
+        <div className={styles.updateHeading}>{`CS2M ${mod.version}${version ? " → " + version : ""} / GitHub`}</div>
         {status !== "idle" && <div className={status === "failed" ? styles.error : styles.hint}>
             <LocalizedString id={`CS2M.UI.Update.${status}`}/>
         </div>}

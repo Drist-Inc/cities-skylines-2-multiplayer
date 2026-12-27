@@ -4,6 +4,8 @@ import mod from "../../mod.json";
 import {FocusBoundary, NavigationScope} from "cs2/input";
 import {useLocalization} from "cs2/l10n";
 import {ExportLogs} from "../util/export-logs";
+import {Scrollable} from "cs2/ui";
+import {MarkerSettings} from "./marker-settings";
 import {ModUpdates} from "./mod-updates";
 import {InputField} from "../util/input-field";
 import {setVal} from "../api";
@@ -47,8 +49,8 @@ export const HostGameSettings = () => {
     };
     return (
         <FocusBoundary onFocusChange={focusChange}>
-            <div className={GameOptionsCSS.mainRow}>
-                <div className={GameOptionsCSS.optionsColumn}>
+            <div className={GameOptionsCSS.mainRow} style={{minHeight: 0}}>
+                <Scrollable className={GameOptionsCSS.optionsColumn} style={{minWidth: 0}} autoScroll={false}>
                     <NavigationScope focused={null} onChange={() => {
                     }}>
                         <InputField label={"CS2M.UI.Port"} value={portValue} disabled={!enabled}
@@ -64,9 +66,10 @@ export const HostGameSettings = () => {
                                         setVal("SetUsername", val)
                                     }}></InputField>
                         <ExportLogs/>
+                        <MarkerSettings username={usernameValue}/>
                         <ModUpdates/>
                     </NavigationScope>
-                </div>
+                </Scrollable>
                 <div className={GameOptionsCSS.infoColumn}>
                     {!enabled && players && players.length > 0 && (
                         <div>
@@ -79,7 +82,7 @@ export const HostGameSettings = () => {
     );
 }
 
-export const HostGameMenu = () => {
+export const HostGameMenu = ({focusKey}: {focusKey: number}) => {
     const SubScreen = getModule('game-ui/menu/components/shared/sub-screen/sub-screen.tsx', 'SubScreen');
     const LoadGameScreenCSS = getModule('game-ui/menu/components/load-game-screen/load-game-screen.module.scss', 'classes');
     const DetailSection = getModule('game-ui/menu/components/shared/detail-section/detail-section.tsx', 'DetailSection');
@@ -98,7 +101,7 @@ export const HostGameMenu = () => {
 
     const {translate} = useLocalization();
 
-    const actions = {};
+    const actions = {"Pause Menu": hideHostGame};
 
     let details = [];
     let detailsTitle = translate("CS2M.UI.Compatibility");
@@ -135,7 +138,7 @@ export const HostGameMenu = () => {
     let content;
     if (visible) {
         content = (
-            <SubScreen title={translate("CS2M.UI.Multiplayer")} onClose={hideHostGame}>
+            <SubScreen focusKey={focusKey} title={translate("CS2M.UI.Multiplayer")} onClose={hideHostGame}>
                 <InputActionConsumer actions={actions}>
                     <div className={LoadGameScreenCSS.content}>
                         <AutoNavigationScope>

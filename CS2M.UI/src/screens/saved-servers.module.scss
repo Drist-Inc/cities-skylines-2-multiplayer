@@ -1,0 +1,32 @@
+.servers {
+    display: flex;
+    flex-direction: column;
+    margin: 10rem 0;
+    font-size: var(--fontSizeS);
+    color: #fff;
+}
+
+.title { margin: 12rem 0 4rem; font-weight: bold; }
+.row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    padding: 5rem 0;
+}
+.row + .row { border-top: 1rem solid rgba(255,255,255,.13); }
+.name, .error, .success { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.username { color: #b6ccdc; }
+.action, .forget {
+    flex-shrink: 0;
+    padding: 6rem 10rem;
+    border-radius: 4rem;
+    background-color: #244e68;
+    color: #e2f5ff;
+    margin-right: 6rem;
+}
+.action:hover { background-color: #346d90; }
+.forget { background-color: rgba(15,30,45,.8); color: #ffc4b9; }
+.forget:hover { background-color: #764238; }
+.error { color: #ffad9a; }
+.success { color: #94ebbd; }

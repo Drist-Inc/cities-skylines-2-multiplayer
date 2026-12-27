@@ -14,6 +14,7 @@ namespace CS2M.Networking
     {
         public const int BlockSize = 32768;
         internal const int HashSize = 32;
+        internal const int PrefixSize = 8;
 
         private readonly byte[] _manifest;
         private readonly byte[][] _blocks;
@@ -30,11 +31,12 @@ namespace CS2M.Networking
         internal int MemoryHits { get; private set; }
         internal int DiskHits { get; private set; }
         internal int RelocatedHits { get; private set; }
+        internal int ShiftedHits { get; private set; }
         internal int UnmatchedSlots { get; set; }
         internal int DamagedSlots { get; set; }
         internal string CacheStatus { get; set; } = "disabled";
         internal string CacheSummary => $"cache={CacheStatus}, RAM={MemoryHits}, disk={DiskHits}, " +
-            $"relocated={RelocatedHits}, missing={Count - MemoryHits - DiskHits}/{Count}, " +
+            $"relocated={RelocatedHits}, shifted={ShiftedHits}, missing={Count - MemoryHits - DiskHits}/{Count}, " +
             $"unmatched slots={UnmatchedSlots}, damaged slots={DamagedSlots}";
 
         public static byte[] BuildManifest(IReadOnlyList<byte[]> blocks, int totalBytes)
@@ -55,6 +57,23 @@ namespace CS2M.Networking
             }
 
             return manifest;
+        }
+
+        public static byte[] BuildPrefixes(IReadOnlyList<byte[]> blocks)
+        {
+            if (blocks == null || blocks.Count == 0 || blocks.Count > BlockCount(int.MaxValue))
+                throw new InvalidDataException("Invalid world block count.");
+
+            var prefixes = new byte[blocks.Count * PrefixSize];
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                var block = blocks[i];
+                if (block == null || block.Length == 0 || block.Length > BlockSize ||
+                    (i + 1 < blocks.Count && block.Length != BlockSize))
+                    throw new InvalidDataException($"Invalid size for world block {i}.");
+                Buffer.BlockCopy(block, 0, prefixes, i * PrefixSize, Math.Min(PrefixSize, block.Length));
+            }
+            return prefixes;
         }
 
         public WorldDownload(int totalBytes, byte[] manifest, WorldDownload previous = null)
@@ -135,6 +154,21 @@ namespace CS2M.Networking
                     _targets.Remove(key);
                 }
                 return inPlace;
+            }
+
+            // A prefix only identifies a candidate window. Allocate the retained copy
+            // after its complete digest and length match at least one missing block.
+            public void TryShifted(byte[] window, int offset, int length, SHA256 sha, bool disk)
+            {
+                var key = Key(length, sha.ComputeHash(window, offset, length), 0);
+                if (!_targets.TryGetValue(key, out var indices)) return;
+                var block = new byte[length];
+                Buffer.BlockCopy(window, offset, block, 0, length);
+                int hits = Fill(indices, -1, block);
+                _targets.Remove(key);
+                _download.ShiftedHits += hits;
+                if (disk) _download.DiskHits += hits;
+                else _download.MemoryHits += hits;
             }
 
             private int Fill(List<int> indices, int source, byte[] block)

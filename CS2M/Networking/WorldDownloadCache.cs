@@ -15,7 +15,7 @@ namespace CS2M.Networking
     internal sealed class WorldDownloadCache
     {
         internal const string FileName = "world-download-v1.bin";
-        private const int SlotSize = sizeof(int) + WorldDownload.HashSize + WorldDownload.BlockSize;
+        internal const int SlotSize = sizeof(int) + WorldDownload.HashSize + WorldDownload.BlockSize;
         internal const int MaxBlocks = 256 * 1024 * 1024 / SlotSize;
         private static readonly TimeSpan Lifetime = TimeSpan.FromHours(24);
 
@@ -30,13 +30,14 @@ namespace CS2M.Networking
 
         // Validate the network manifest synchronously. All file access and hashing of
         // restored data run off the game thread, in sequence with any prior writes.
-        public Task<WorldDownload> OpenAsync(int totalBytes, byte[] manifest, WorldDownload previous = null)
+        public Task<WorldDownload> OpenAsync(int totalBytes, byte[] manifest, WorldDownload previous = null,
+            byte[] prefixes = null)
         {
             var download = new WorldDownload(totalBytes, manifest);
             lock (_gate)
             {
                 int generation = ++_generation;
-                _tail = _tail.ContinueWith(_ => Restore(download, generation, previous), TaskScheduler.Default);
+                _tail = _tail.ContinueWith(_ => Restore(download, generation, previous, prefixes), TaskScheduler.Default);
                 return WhenReady(_tail, download);
             }
         }
@@ -53,11 +54,15 @@ namespace CS2M.Networking
             lock (_gate) return _tail;
         }
 
-        private void Restore(WorldDownload download, int generation, WorldDownload previous)
+        private void Restore(WorldDownload download, int generation, WorldDownload previous, byte[] prefixes)
         {
             var index = new WorldDownload.ReuseIndex(download);
             if (previous != null) index.ReuseMemory(previous);
-            if (string.IsNullOrWhiteSpace(_directory)) return;
+            if (string.IsNullOrWhiteSpace(_directory))
+            {
+                WorldShiftMatcher.Restore(download, index, prefixes, previous, null, 0);
+                return;
+            }
             try
             {
                 Directory.CreateDirectory(_directory);
@@ -102,6 +107,8 @@ namespace CS2M.Networking
                     }
                     if (index.ReadSlot(i, length, digest, reader, sha)) inPlace[i] = true;
                 }
+
+                WorldShiftMatcher.Restore(download, index, prefixes, previous, reader, originalLength);
 
                 // A fresh save often has no hits. Truncate once instead of issuing
                 // thousands of random writes just to erase the old length fields.

@@ -13,13 +13,16 @@ namespace CS2M.Systems
     {
         internal static bool IsAdditive(ToolActionCommand cmd) =>
             cmd != null && cmd.Revision > 0 &&
-            (cmd.ToolName is "Net Tool" or "NetTool" or "Object Tool" or "ObjectTool") &&
+            (cmd.ToolName is "Net Tool" or "NetTool" or "Object Tool" or "ObjectTool" or "Area Tool" or "AreaTool") &&
             cmd.Definitions?.Count > 0 && cmd.Definitions.Count <= SectorTable.Limit &&
             cmd.AssignedBindings?.Count > 0 && cmd.AssignedBindings.Count <= SectorTable.Limit &&
             cmd.Definitions.TrueForAll(d => d != null && d.OriginalNetId == 0 &&
                 (d.Flags & (uint)CreationFlags.Delete) == 0 && d.Upgraded == null &&
-                d.Zoning == null && d.BrushDef == null && d.AreaNodes == null && d.RouteWaypoints == null &&
-                (d.NetCourse != null || d.ObjectDef != null));
+                d.Zoning == null && d.BrushDef == null && d.RouteWaypoints == null &&
+                (cmd.ToolName is "Area Tool" or "AreaTool"
+                    ? cmd.AwaitHost && d.AreaNodes?.Count >= 3 && d.Prefab?.IsValid == true &&
+                        d.NetCourse == null && d.ObjectDef == null && d.OwnerNetId == 0 && d.AttachedNetId == 0
+                    : d.AreaNodes == null && (d.NetCourse != null || d.ObjectDef != null)));
 
         internal static bool Verified(ToolActionCommand cmd, ConstructionReceiver stream,
             IReadOnlyList<SectorRecord> missing)

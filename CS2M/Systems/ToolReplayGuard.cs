@@ -51,6 +51,8 @@ namespace CS2M.Systems
             {
                 return "Missing tool definitions";
             }
+            if (cmd.Removal != AreaRemoval.None && !DistrictDeletePatch.Valid(cmd))
+                return "Invalid removal target or identity";
 
             // Host-authorized edits and deletions always require an identity for each
             // world dependency. Replay checks those identities against live entities.
@@ -97,6 +99,26 @@ namespace CS2M.Systems
                                           Missing(definition.AttachedNetId)))
                 {
                     return "Missing tool target identity";
+                }
+
+                if (definition.AreaNodes != null && definition.AreaNodes.Exists(n => n == null ||
+                    !IsFinite(n.X) || !IsFinite(n.Y) || !IsFinite(n.Z) || !IsFinite(n.Elevation)))
+                    return "Invalid area boundary";
+
+                if (definition.RouteWaypoints != null)
+                {
+                    if (!cmd.AwaitHost) return "Route requires host confirmation";
+                    if (definition.OriginalNetId == 0 && definition.Prefab?.IsValid != true)
+                        return "Route has no valid prefab or original entity";
+                    if (definition.RouteWaypoints.Count == 0 && (definition.Flags & delete) == 0)
+                        return "Missing route waypoints";
+                    foreach (var wp in definition.RouteWaypoints)
+                    {
+                        if (wp == null || !IsFinite(wp.X) || !IsFinite(wp.Y) || !IsFinite(wp.Z))
+                            return "Invalid route waypoint";
+                        if (Missing(wp.ConnectionNetId) || Missing(wp.OriginalNetId))
+                            return "Missing route waypoint identity";
+                    }
                 }
 
                 NetCourseDto course = definition.NetCourse;

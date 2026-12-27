@@ -22,9 +22,10 @@ namespace CS2M.Networking
         // MessagePack subtype IDs can change when a command is added. Reject a different
         // protocol before either side tries to deserialize the first handshake command.
         private static readonly string ConnectionKey = "CSM/" + VersionUtil.GetModVersion();
-        // Gameplay (0), first map lane (1), transient updates (2), additional map lanes (3..5).
+        // Gameplay (0), first map lane (1), transient updates (2), additional map lanes from 3.
         private const int ChannelCount = 2 + WorldTransferPacer.MaxLanes;
-        private const int DefaultDisconnectTimeoutMs = 60000;
+        // Leave room for a long OS stall on either end. Handshake deadlines remain independent.
+        private const int DefaultDisconnectTimeoutMs = 120000;
         private const int FastUpdateTimeMs = 1;
 
         private const int HandshakeTimeoutMs = 10000;
@@ -167,7 +168,9 @@ namespace CS2M.Networking
                     if (!handler.AllowBeforeJoined &&
                         (senderPlayer.Upload != null || !NetworkInterface.Instance.IsPeerJoined(peer)))
                     {
-                        Log.Warn($"Ignoring {command.GetType().Name} from peer {peer.Id} before join completion");
+                        // In-flight cursor and preview packets can arrive just after a resync request.
+                        if (handler.Channel != DeliveryChannel.Transient)
+                            Log.Warn($"Ignoring {command.GetType().Name} from peer {peer.Id} before join completion");
                         return;
                     }
 
@@ -178,6 +181,9 @@ namespace CS2M.Networking
                         if (!SimulationPacing.AllowClientSpeed(NetworkInterface.Instance.IsTransferringWorld,
                             sync?.JoinPaused == true, speed.IsJoinBarrier)) return;
                     }
+
+                    if (command is PlayerCursorCommand cursor)
+                        cursor.Username = IndicatorMath.Clean(cursor.Username);
 
                     // Always enforce authoritative sender id on server
                     command.SenderId = senderPlayer.PlayerId;
