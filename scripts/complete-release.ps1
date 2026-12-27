@@ -21,12 +21,13 @@ if ([Reflection.AssemblyName]::GetAssemblyName($helper).Version.ToString() -ne "
 # are inspected as data by UpdatePackage.Validate, never loaded as code.
 $type = [Reflection.Assembly]::LoadFile($helper).GetType('CS2M.Helpers.UpdatePackage', $true)
 $validate = $type.GetMethod('Validate', [Reflection.BindingFlags]'Static,NonPublic')
-$profile = Join-Path $repo ('artifacts/verify-' + [guid]::NewGuid().ToString('N'))
+$profile = Join-Path $repo ('artifacts/verify-' + [guid]::NewGuid().ToString('N') + '/profile')
 $mod = Join-Path $profile 'Mods/CS2M'
-$work = Join-Path $profile ('ModsData/CS2M/Updates/' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $mod, $work -Force | Out-Null
+New-Item -ItemType Directory -Path $mod -Force | Out-Null
 # The validator checks that the installed paths are ordinary files.
 New-Item -ItemType File -Path (Join-Path $mod 'CS2M.dll'),(Join-Path $mod 'CS2M.Updater.exe') | Out-Null
+$create = $type.GetMethod('CreateWorkspace', [Reflection.BindingFlags]'Static,NonPublic')
+$work = $create.Invoke($null, [string[]]@($profile))
 $candidate = Join-Path $work 'update.zip'
 Copy-Item -LiteralPath $zip -Destination $candidate
 $archive = [IO.Compression.ZipFile]::OpenRead($candidate)

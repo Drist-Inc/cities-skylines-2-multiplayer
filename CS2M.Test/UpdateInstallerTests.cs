@@ -21,7 +21,7 @@ namespace CS2M.Test
     {
         private readonly Dictionary<string, byte[]> _release = new();
         private byte[] _old;
-        private string _version, _profile, _mod, _workspace, _zip, _save;
+        private string _version, _testRoot, _profile, _mod, _workspace, _zip, _save;
 
         [OneTimeSetUp]
         public void BuildFixture()
@@ -72,7 +72,8 @@ namespace CS2M.Test
         [SetUp]
         public void SetUp()
         {
-            _profile = Path.Combine(Path.GetTempPath(), "cs2m-update-" + Guid.NewGuid().ToString("N"));
+            _testRoot = Path.Combine(Path.GetTempPath(), "cs2m-update-" + Guid.NewGuid().ToString("N"));
+            _profile = Path.Combine(_testRoot, "Cities Skylines II");
             _mod = Directory.CreateDirectory(Path.Combine(_profile, "Mods", "CS2M")).FullName;
             File.WriteAllBytes(Path.Combine(_mod, "CS2M.dll"), _old);
             File.WriteAllText(Path.Combine(_mod, "local.txt"), "keep");
@@ -93,7 +94,7 @@ namespace CS2M.Test
             }
             finally
             {
-                Directory.Delete(_profile, true);
+                Directory.Delete(_testRoot, true);
             }
         }
 
@@ -130,17 +131,36 @@ namespace CS2M.Test
 
         [TestCase(true)]
         [TestCase(false)]
-        public void VerifyThenSwapKeepsBackupOutsideMods(bool windows)
+        public void VerifyThenSwapKeepsBackupAndZipOutsideTheEntireProfile(bool windows)
         {
             string hash = MakeZip(windows: windows);
             UpdatePackage.Validate(_zip, _version, hash);
             AssertOriginal(_mod);
             UpdatePackage.Install(_workspace, _version, hash.ToUpperInvariant());
             AssertOriginal(Path.Combine(_workspace, "backup"));
+            Assert.That(Directory.GetFiles(_profile, "CS2M.dll", SearchOption.AllDirectories),
+                Is.EqualTo(new[] { Path.Combine(_mod, "CS2M.dll") }));
+            Assert.That(Directory.GetFiles(_profile, "update.zip", SearchOption.AllDirectories), Is.Empty);
             Assert.That(Directory.GetDirectories(Path.Combine(_profile, "Mods")), Has.Length.EqualTo(1));
             Assert.That(AssemblyName.GetAssemblyName(Path.Combine(_mod, "CS2M.dll")).Version.ToString(3), Is.EqualTo(_version));
             Assert.That(File.Exists(Path.Combine(_mod, "lang", "ru-RU.json")), Is.True);
             Assert.Throws<IOException>(() => UpdatePackage.Install(_workspace, _version, hash));
+        }
+
+        [Test]
+        public void SiblingProfilesHaveSeparateStagingAndRollbackDirectories()
+        {
+            string other = Path.Combine(_testRoot, "Cities Skylines II Client");
+            string otherMod = Directory.CreateDirectory(Path.Combine(other, "Mods", "CS2M")).FullName;
+            File.Copy(Path.Combine(_mod, "CS2M.dll"), Path.Combine(otherMod, "CS2M.dll"));
+            File.Copy(Path.Combine(_mod, "CS2M.Updater.exe"), Path.Combine(otherMod, "CS2M.Updater.exe"));
+            string workspace = UpdatePackage.CreateWorkspace(other);
+            Assert.That(Path.GetDirectoryName(workspace), Is.Not.EqualTo(Path.GetDirectoryName(_workspace)));
+            Assert.That(UpdatePackage.CheckWorkspace(workspace), Is.EqualTo(otherMod));
+            Assert.That(UpdatePackage.CheckWorkspace(_workspace), Is.EqualTo(_mod));
+            var old = Directory.CreateDirectory(Path.Combine(_profile, "ModsData", "CS2M", "Updates",
+                Guid.NewGuid().ToString("N")));
+            Assert.Throws<IOException>(() => UpdatePackage.CheckWorkspace(old.FullName));
         }
 
         [Test]

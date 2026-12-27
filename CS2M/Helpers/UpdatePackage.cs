@@ -11,6 +11,7 @@ namespace CS2M.Helpers
     // from the ZIP or the command line can specify the installation directory.
     internal static class UpdatePackage
     {
+        private const string UpdatesDirectory = "CS2M-Updates";
         internal const int MaxZipBytes = 32 * 1024 * 1024;
         private const long MaxExpandedBytes = 64L * 1024 * 1024;
         private const int MaxEntries = 16;
@@ -35,7 +36,8 @@ namespace CS2M.Helpers
         private static DirectoryInfo CheckProfile(string profileRoot)
         {
             var profile = new DirectoryInfo(profileRoot);
-            if (profile.Parent == null) throw new IOException("Invalid profile directory.");
+            if (profile.Parent == null || profile.Name.Equals(UpdatesDirectory, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Invalid profile directory.");
             for (var parent = profile; parent != null; parent = parent.Parent)
                 CheckPath(parent.FullName, true);
             string mods = Path.Combine(profile.FullName, "Mods");
@@ -49,8 +51,11 @@ namespace CS2M.Helpers
 
         internal static string CreateWorkspace(string profileRoot)
         {
-            var root = CheckProfile(profileRoot);
-            foreach (string name in new[] { "ModsData", "CS2M", "Updates", Guid.NewGuid().ToString("N") })
+            // The game indexes DLLs, UI modules and even ZIPs anywhere under
+            // the profile, including ModsData. Keep rollback on the same volume.
+            var profile = CheckProfile(profileRoot);
+            var root = profile.Parent;
+            foreach (string name in new[] { UpdatesDirectory, profile.Name, Guid.NewGuid().ToString("N") })
             {
                 root = root.CreateSubdirectory(name);
                 CheckPath(root.FullName, true);
@@ -64,14 +69,13 @@ namespace CS2M.Helpers
             if (!Guid.TryParseExact(directory.Name, "N", out _))
                 throw new IOException("Invalid update identifier.");
             CheckPath(directory.FullName, true);
-            foreach (string name in new[] { "Updates", "CS2M", "ModsData" })
-            {
-                directory = directory.Parent;
-                if (directory == null || !directory.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Not a CS2M update workspace.");
-                CheckPath(directory.FullName, true);
-            }
-            var profile = CheckProfile(directory.Parent?.FullName ?? throw new IOException("Missing profile."));
+            var profileFolder = directory.Parent;
+            var updates = profileFolder?.Parent;
+            if (updates?.Parent == null || !updates.Name.Equals(UpdatesDirectory, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Not a CS2M update workspace.");
+            CheckPath(profileFolder.FullName, true);
+            CheckPath(updates.FullName, true);
+            var profile = CheckProfile(Path.Combine(updates.Parent.FullName, profileFolder.Name));
             return Path.Combine(profile.FullName, "Mods", "CS2M");
         }
 
