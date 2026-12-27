@@ -32,7 +32,12 @@ function fixture(menu) {
             },
             InputActionConsumer: props => {
                 ui.pause = props.actions["Pause Menu"];
-                return null;
+                return props.children;
+            },
+            DetailSection: ({title, content, footer}) => el("section", null, title, content, footer),
+            FooterButton: ({disabled, onSelect, children}) => {
+                ui.selectFooter = disabled ? null : onSelect;
+                return el("button", {disabled, onClick: onSelect}, children);
             }
         })[name] || passthrough},
         "cs2/input": {FocusBoundary: passthrough, NavigationScope: passthrough},
@@ -73,6 +78,9 @@ function fixture(menu) {
     const Group = MenuUIExtensions(passthrough);
     const Native = () => "native";
     ui.render = (slot, visible, scoped = true) => {
+        ui.buttons.length = 0;
+        ui.selectFooter = null;
+        ui.trigger = null;
         state.JoinMenuVisible = menu === "join" && visible;
         state.HostMenuVisible = menu === "host" && visible;
         const slots = Array(5).fill(false);
@@ -82,6 +90,39 @@ function fixture(menu) {
     };
     return ui;
 }
+
+test("reopening Join after leaving a city re-enables the footer and saved servers", () => {
+    const ui = fixture("join");
+    const label = "127.0.0.1:4230\tBen";
+    ui.state.SavedServers = [label];
+    const join = () => {
+        const html = ui.render(0, true);
+        assert.match(html, /Servers\.connect.*<button>CS2M\.UI\.JoinGame<\/button>/);
+        ui.selectFooter();
+        assert.equal(ui.trigger, "JoinGame");
+    };
+    const locked = () => {
+        const html = ui.render(0, true);
+        assert.match(html, /<button disabled="">CS2M\.UI\.JoinGame<\/button>/);
+        assert.doesNotMatch(html, /Servers\./);
+        assert.equal(ui.selectFooter, null);
+    };
+    join();
+    ui.state.PlayerStatus = "LOADING_MAP";
+    locked();
+    ui.state.PlayerStatus = "PLAYING";
+    locked();
+    assert.equal(ui.render(0, false), "native");
+    ui.state.PlayerStatus = "INACTIVE";
+    join();
+    ui.state.RestoreStatus = "busy";
+    locked();
+    ui.state.RestoreStatus = "";
+    ui.render(0, true);
+    ui.buttons[1]();
+    assert.equal(ui.trigger, "JoinSavedServer");
+    assert.deepEqual(ui.args, [label]);
+});
 
 test("saved profiles expose only their address and login and connect without refilling the form", () => {
     const ui = fixture("join");
@@ -118,9 +159,9 @@ for (const menu of ["host", "join"]) {
     test(menu + " replaces only its native menu and preserves the close action", () => {
         const ui = fixture(menu);
         assert.equal(ui.render(0, false), "native");
-        assert.equal(ui.render(0, true), "<div>multiplayer</div>");
+        assert.match(ui.render(0, true), /^<div>multiplayer.*<button>/);
         assert.equal(ui.focus, menu === "host" ? 10 : 0);
-        assert.equal(ui.render(null, true), "<div>multiplayer</div>");
+        assert.match(ui.render(null, true), /^<div>multiplayer.*<button>/);
         assert.equal(ui.focus, 99);
         ui.back();
         assert.equal(ui.trigger, menu === "host" ? "HideHostGameMenu" : "HideJoinGameMenu");

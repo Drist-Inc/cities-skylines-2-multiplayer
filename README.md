@@ -8,7 +8,7 @@ CS2M lets players build and manage one city together. The host shares a city sna
 
 **Use the same CS2M 1.3.2 build on the host and every client.** Game versions, required DLCs and required mods must also match.
 
-Before sharing the city, the host checks the client's list of active code mods. Missing requirements block the join and appear in the join menu. All active host `IMod` entries are required except CS2M itself and recognized client-only mods (currently I18NEverywhere). CS2M API integrations must match in both directions. The check compares identifiers. It skips file versions, settings and asset-only packs. Use the same gameplay mods and content on all PCs.
+Before sharing the city, the host checks the client's list of active code mods. Missing requirements block the join and appear in the join menu. All active host `IMod` entries are required except CS2M itself and recognized client-only mods (currently I18NEverywhere). Extra code mods on the client can pass this check. A tool that changes placement rules may let a client attempt a build that the host rejects. CS2M API integrations must match in both directions. The check compares identifiers. It skips file versions, settings and asset-only packs. Use the same gameplay mods and content on all PCs.
 
 1. Save the host's city to a separate slot and close the game. If upgrading manually, move the old `CS2M` folder outside `Mods`.
 2. Extract the entire `CS2M` folder from `CS2M-1.3.2-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
@@ -37,11 +37,14 @@ The list holds up to 32 entries. Windows DPAPI encrypts the full list for the cu
 
 1. The client looks for matching 32 KiB blocks in memory and on disk. A bounded search can recover data shifted by a few bytes or spread across two old blocks. The client verifies the length and SHA-256 before reusing a block. The city cache in `ModsData\CS2M\world-download-v1.bin` holds up to 256 MiB and expires after 24 hours.
 2. The client splits the missing blocks across up to eight TCP connections. If a transfer stops after some blocks arrive, the client can make two more attempts. Each retry requests only unverified blocks. If TCP is unavailable, stalls without progress or fails a checksum, the host sends the remaining blocks over UDP. The mod adjusts the number of reliable channels to the connection, up to 24 on high-latency routes.
-3. The host allows 180 seconds for snapshot preparation, 120 seconds without transfer progress and 180 seconds for the client to open the city once the outgoing queue drains.
+3. For non-loopback connections, the host keeps the last snapshot of up to 96 MiB in memory until the server stops or the next transfer replaces it. If both peers support frame patches and the client has that exact snapshot in its disk cache, an additional TCP connection can transfer changes to compressed frames. The client rebuilds those frames locally and verifies each complete block against the new manifest. Any remaining blocks follow the normal transfer path.
+4. The host allows 180 seconds for snapshot preparation, 120 seconds without transfer progress and 180 seconds for the client to open the city once the outgoing queue drains.
 
 The join screen shows the transfer method, speed and estimated time remaining. Transfer time depends on the host's upload speed, network conditions and how much of the previous snapshot can be reused. A first join or a heavily changed save may require a full download.
 
 ## Playing together
+
+Returning to the main menu ends the session. Clients can connect again without restarting the game. A host returning to the main menu stops the server.
 
 - Close the build tool and **Alt + left-click** the map to place a pin for 3 seconds. In **Multiplayer → Markers**, adjust the colors and sizes of your own and other players' pins, off-screen arrows and sound for both local and remote pins.
 - Each remote cursor and its label appear as one on-screen element. Under **Multiplayer → Cursors**, enter up to 24 characters in **Your label** or leave it blank to use your player name. Click a teammate's name in chat or **Go to cursor** in the **Co-op** panel to move the camera.

@@ -178,6 +178,57 @@ namespace CS2M.Test
                 Is.EqualTo(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 7, 0, 0, 0, 0, 0 }));
         }
 
+        [Test, Explicit("Requires two game snapshots and the installed PipelinePlugin on PATH.")]
+        public async Task CompareDeltaTransfers()
+        {
+            var original = File.ReadAllBytes(Environment.GetEnvironmentVariable("CS2M_SPEED_OLD"));
+            var target = File.ReadAllBytes(Environment.GetEnvironmentVariable("CS2M_SPEED_NEW"));
+            var blocks = Split(target);
+            var prior = await Seed(original);
+            var snapshot = WorldSnapshot.Capture(Split(original), original.Length, prior.Manifest);
+            Assert.That(snapshot, Is.Not.Null);
+            File.Move(FilePath, SeedPath);
+            int.TryParse(Environment.GetEnvironmentVariable("CS2M_SPEED_CAP_KIB"), out int cap);
+            foreach (bool delta in new[] { false, true })
+            {
+                File.Copy(SeedPath, FilePath, true);
+                var upload = new WorldUpload(1);
+                var server = WorldTcpBenchmarkTests.FreePort();
+                WorldTcpBenchmarkTests.Proxy proxy = null;
+                TcpWorldReceiver receiver = null;
+                try
+                {
+                    var clock = Stopwatch.StartNew();
+                    var manifest = upload.Prepare(blocks, target.Length, snapshot, enablePatches: delta);
+                    Assert.That(upload.OfferTcp(manifest, server.Address, server.Port, blocks), Is.True);
+                    var download = await _cache.OpenAsync(target.Length, manifest.Payload, null,
+                        manifest.Manifest.Prefixes, upload.DeltaOffer?.Payload);
+                    double setup = clock.Elapsed.TotalMilliseconds;
+                    int missing = target.Length - download.ReceivedBytes;
+                    if (cap > 0) proxy = new WorldTcpBenchmarkTests.Proxy(server, 120, 128 * 1024, cap * 1024, 0);
+                    receiver = new TcpWorldReceiver(proxy?.Endpoint ?? server, manifest.TcpToken, download);
+                    while (!receiver.Done && clock.Elapsed.TotalMinutes < 3) await Task.Delay(5);
+                    clock.Stop();
+                    TestContext.Out.WriteLine(FormattableString.Invariant(
+                        $"delta={delta} limit_KiB={cap} missing={missing} patched={receiver.PatchedBytes} payload={receiver.PatchPayload} wire={receiver.Transferred} error={receiver.PatchError} setup_ms={setup:F1} total_ms={clock.Elapsed.TotalMilliseconds:F1}"));
+                    Assert.That(receiver.Done, Is.True);
+                    Assert.That(receiver.Error, Is.Null);
+                    Assert.That(receiver.PatchError, Is.Null);
+                    Assert.That(download.Complete, Is.True);
+                    if (proxy != null) Assert.That(proxy.Forwarded, Is.EqualTo(receiver.Transferred));
+                    if (delta) Assert.That(receiver.PatchedBytes, Is.GreaterThan(receiver.PatchPayload));
+                    VerifyAndComplete(download, blocks);
+                    await _cache.FlushAsync();
+                }
+                finally
+                {
+                    receiver?.Stop();
+                    upload.Cancel();
+                    if (proxy != null) await proxy.StopAsync();
+                }
+            }
+        }
+
         [Test, Explicit("Supply CS2M_SPEED_OLD and CS2M_SPEED_NEW paths to raw snapshots.")]
         public async Task CompareRealSnapshots()
         {

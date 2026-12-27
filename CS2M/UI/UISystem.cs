@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Linq;
 using Colossal.Serialization.Entities;
 using Colossal.UI.Binding;
+using CS2M.API;
 using CS2M.API.Networking;
 using CS2M.Mods;
 using CS2M.Networking;
@@ -156,6 +157,12 @@ namespace CS2M.UI
             RefreshModSupport();
             if (_gameMode == GameMode.MainMenu)
             {
+                var network = NetworkInterface.Instance;
+                // This screen may be reopened after the city was unloaded. A live
+                // game cannot be resumed from here. Keep a real join in progress.
+                if (network.LocalPlayer.PlayerStatus is PlayerStatus.PLAYING or PlayerStatus.BLOCKED)
+                    LeaveCitySession();
+                _playerStatus.Update(network.LocalPlayer.PlayerStatus.ToString());
                 if (!HostRecovery.IsRestoring)
                 {
                     _restoreStatus.Update("");
@@ -175,8 +182,24 @@ namespace CS2M.UI
         private void HideJoinGameMenu()
         {
             if (HostRecovery.IsRestoring) return;
+            // Back cancels an unfinished join, including a scheduled retry. Loading
+            // a received save hides this form too and must keep the socket alive.
+            if (_joinMenuVisible.value && _gameMode == GameMode.MainMenu &&
+                LocalPlayer.CanCancelJoin(NetworkInterface.Instance.LocalPlayer.PlayerStatus))
+                LeaveCitySession();
             RememberUsername();
             _joinMenuVisible.Update(false);
+        }
+
+        private void LeaveCitySession()
+        {
+            var network = NetworkInterface.Instance;
+            var player = network.LocalPlayer;
+            if (player.PlayerStatus == PlayerStatus.INACTIVE && player.PlayerType == PlayerType.NONE) return;
+            Log.Info($"[Menu] Closing {player.PlayerType} session in {player.PlayerStatus}.");
+            network.StopServer();
+            SetJoinErrors();
+            RefreshConnectedPlayers();
         }
 
         private void HideHostGameMenu()
@@ -229,6 +252,14 @@ namespace CS2M.UI
         private void StopServer()
         {
             NetworkInterface.Instance.StopServer();
+        }
+
+        protected override void OnGamePreload(Purpose purpose, GameMode mode)
+        {
+            // Unloading a city does not dispose the mod. Stop networking before
+            // the old world disappears. Game-to-game resync keeps the session.
+            if (mode == GameMode.MainMenu) LeaveCitySession();
+            base.OnGamePreload(purpose, mode);
         }
 
         protected override void OnGameLoadingComplete(Purpose purpose, GameMode mode)

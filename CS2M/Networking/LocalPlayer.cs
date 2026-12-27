@@ -25,6 +25,7 @@ namespace CS2M.Networking
         private System.Threading.Tasks.Task<WorldDownload> _opening;
         private WorldDownload _download;
         private byte[] _tcpToken;
+        private WorldTransferCommand _deltaOffer;
         private TcpWorldReceiver _tcp;
         internal int LocalPort => _networkManager?.LocalPort ?? 0;
         private WorldDownload _partial;
@@ -67,6 +68,11 @@ namespace CS2M.Networking
         private readonly BackgroundSession _background = new(
             () => UnityEngine.Application.runInBackground, value => UnityEngine.Application.runInBackground = value);
         private long _lastNetworkFrame;
+
+        internal static bool CanCancelJoin(PlayerStatus status) => status is
+            PlayerStatus.GET_SERVER_INFO or PlayerStatus.DIRECT_CONNECT or
+            PlayerStatus.CONNECTION_ESTABLISHED or PlayerStatus.WAITING_TO_JOIN or
+            PlayerStatus.DOWNLOADING_MAP;
 
         public bool GetServerInfo(ConnectionConfig connectionConfig)
         {
@@ -230,6 +236,13 @@ namespace CS2M.Networking
         {
             try
             {
+                if (cmd.Kind == WorldTransferKind.DeltaOffer)
+                {
+                    if (cmd.TransferId > _transferId && _download == null && _opening == null &&
+                        cmd.Payload?.Length <= WorldDelta.MaxOfferBytes)
+                        _deltaOffer = new WorldTransferCommand { TransferId = cmd.TransferId, Payload = cmd.Payload };
+                    return;
+                }
                 if (cmd.Kind == WorldTransferKind.Manifest)
                 {
                     if (_download != null || _opening != null || cmd.TransferId <= _transferId) return;
@@ -250,8 +263,10 @@ namespace CS2M.Networking
                     _cache ??= new WorldDownloadCache(System.IO.Path.Combine(
                         UnityEngine.Application.persistentDataPath, "ModsData", "CS2M"));
                     _uiSystem?.SetDownloadStage("cache");
-                    _opening = _cache.OpenAsync(manifest.TotalBytes, cmd.Payload, _partial, manifest.Prefixes);
                     _tcpToken = cmd.TcpToken?.Length == WorldTcp.TokenSize ? cmd.TcpToken : null;
+                    var offer = _tcpToken != null && _deltaOffer?.TransferId == _transferId ? _deltaOffer.Payload : null;
+                    _deltaOffer = null;
+                    _opening = _cache.OpenAsync(manifest.TotalBytes, cmd.Payload, _partial, manifest.Prefixes, offer);
                     _partial = null;
                     _wireBytes = 0;
                     _lastProgressMs = 0;
@@ -317,9 +332,12 @@ namespace CS2M.Networking
                     _tcp = null;
                     completed.Stop();
                     _wireBytes += completed.Transferred;
+                    if (completed.PatchPayload > 0 || completed.PatchError != null)
+                        Log.Info($"[WorldTransfer] #{_transferId} delta received {completed.PatchPayload} bytes, " +
+                                 $"verified {completed.PatchedBytes}, error={completed.PatchError ?? "none"}.");
                     Log.Info($"[WorldTransfer] #{_transferId} TCP connections={completed.Connections}, retries={completed.Retries}, elapsed={elapsed}ms including cache.");
                     if (!_download.Complete)
-                        Log.Info($"[WorldTransfer] #{_transferId} TCP stopped after {completed.Transferred} verified bytes. Resuming via UDP. {completed.Error}");
+                        Log.Info($"[WorldTransfer] #{_transferId} TCP stopped after {completed.Transferred} bytes. Resuming via UDP. {completed.Error}");
                     else
                         Log.Info($"[WorldTransfer] #{_transferId} TCP completed, {completed.Transferred} bytes.");
                     _uiSystem?.SetLoadProgress(_download.ReceivedBytes, _download.TotalBytes - _download.ReceivedBytes);
@@ -382,6 +400,7 @@ namespace CS2M.Networking
                 {
                     if (connection != _networkManager) return;
                     SaveLoadHelper helper = GetSaveLoadHelper();
+                    using var loading = Injections.ClientMapLoading.Begin();
                     success = helper != null && await helper.LoadGame(stream);
                 }
                 catch (Exception ex)
@@ -470,6 +489,7 @@ namespace CS2M.Networking
             _tcp?.Stop();
             _tcp = null;
             _tcpToken = null;
+            _deltaOffer = null;
             _opening = null;
             Construction.Reset(0);
             Recovery.Disconnect();

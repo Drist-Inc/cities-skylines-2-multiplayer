@@ -21,7 +21,10 @@ namespace CS2M.Networking
         internal bool Done => _worker.IsCompleted;
         internal string Error => _worker.Exception?.GetBaseException().Message;
         internal int Received { get { lock (_download) return _download.ReceivedBytes; } }
-        internal int Transferred => Received - _cached;
+        internal int PatchedBytes { get; private set; }
+        internal int PatchPayload { get; private set; }
+        internal string PatchError { get; private set; }
+        internal int Transferred => Received - _cached - PatchedBytes + PatchPayload;
 
         internal TcpWorldReceiver(IPEndPoint server, byte[] token, WorldDownload download)
         {
@@ -32,14 +35,25 @@ namespace CS2M.Networking
 
         private async Task ReceiveAsync(IPEndPoint server, byte[] token, CancellationToken stop)
         {
+            var delta = _download.Delta;
+            _download.Delta = null;
             while (true)
             {
                 stop.ThrowIfCancellationRequested();
                 int before = Received;
-                int missing = 0;
+                int missing = 0, patches = 0;
                 for (int i = 0; i < _download.Count; i++)
-                    if (_download.GetBlock(i) == null) missing++;
-                if (missing == 0) return;
+                {
+                    if (_download.GetBlock(i) != null) continue;
+                    if (delta != null && delta.Covers(i)) patches++;
+                    else missing++;
+                }
+                if (patches < 2)
+                {
+                    delta = null;
+                    missing += patches;
+                }
+                if (missing == 0 && delta == null) return;
 
                 // Assign disjoint blocks. Use a single request for transfers up to 1 MiB.
                 int count = Math.Min(WorldTcp.MaxStreams, (missing + 31) / 32);
@@ -52,19 +66,22 @@ namespace CS2M.Networking
                 int next = 0;
                 for (int i = 0; i < _download.Count; i++)
                 {
-                    if (_download.GetBlock(i) != null) continue;
+                    if (_download.GetBlock(i) != null || (delta != null && delta.Covers(i))) continue;
                     maps[next++ % count][i >> 3] &= (byte)~(1 << (i & 7));
                 }
 
-                var workers = new Task[count];
+                var workers = new Task[count + (delta == null ? 0 : 1)];
+                if (delta != null) workers[count] = TryDeltaAsync(server, delta, _download.GetHaveBitmap(), stop);
                 for (int lane = 0; lane < count; lane++)
                     workers[lane] = WorldTcp.DownloadAsync(server, token, _download.TotalBytes, maps[lane], Accept, stop);
-                Connections += count;
+                Connections += workers.Length;
                 var all = Task.WhenAll(workers);
                 try
                 {
                     await all.ConfigureAwait(false);
-                    return;
+                    if (delta == null || _download.Complete) return;
+                    // Request unprofitable, interrupted or non-identical frames as raw blocks.
+                    delta = null;
                 }
                 catch (Exception) when (!stop.IsCancellationRequested && all.IsFaulted)
                 {
@@ -73,9 +90,29 @@ namespace CS2M.Networking
                     foreach (var error in all.Exception.InnerExceptions)
                         if (error is InvalidDataException || !(error is SocketException ||
                             error is IOException || error is ObjectDisposedException)) throw;
-                    if (Received == before || Retries >= WorldTcp.MaxRounds - 1) throw;
+                    if ((Received == before && delta == null) || Retries >= WorldTcp.MaxRounds - 1) throw;
+                    delta = null;
                     Retries++;
                 }
+            }
+        }
+
+        private async Task TryDeltaAsync(IPEndPoint server, WorldDelta delta, byte[] have, CancellationToken stop)
+        {
+            try
+            {
+                await WorldTcp.DownloadDeltaAsync(server, delta, have, _download.TotalBytes, (i, block) =>
+                {
+                    lock (_download)
+                    {
+                        if (_closed) throw new OperationCanceledException();
+                        if (_download.Add(i, block)) PatchedBytes += block.Length;
+                    }
+                }, bytes => PatchPayload += bytes, stop).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!stop.IsCancellationRequested)
+            {
+                PatchError = ex.GetType().Name;
             }
         }
 

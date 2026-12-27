@@ -18,6 +18,40 @@ namespace CS2M.Test
 {
     public class WorldTransferTests
     {
+        [TestCase("127.0.0.1", false)]
+        [TestCase("::1", false)]
+        [TestCase("::ffff:127.0.0.1", false)]
+        [TestCase("192.168.10.3", true)]
+        [TestCase("::ffff:10.0.0.2", true)]
+        [TestCase("2001:db8::1", true)]
+        public void LoopbackSkipsPatchesWithoutExcludingVpnClients(string address, bool expected) =>
+            Assert.That(WorldUpload.UseFramePatches(IPAddress.Parse(address)), Is.EqualTo(expected));
+
+        [Test]
+        public void ManifestRemainsCompatibleWithReleased132()
+        {
+            var model = MessagePackSerializerOptions.Standard.Configure()
+                .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(WorldTransferCommand).Assembly)
+                .Build();
+            var cmd = new WorldTransferCommand
+            {
+                Kind = WorldTransferKind.Manifest, TransferId = 7,
+                Manifest = new WorldManifest { SnapshotRevision = 3, TotalBytes = 17, Prefixes = new byte[] { 22 } },
+                TcpToken = new byte[] { 42 }, Payload = new byte[] { 67 }
+            };
+            // Fixture emitted by the released 1.3.2 DLL. Its formatter rejects
+            // additional keys even at the end of WorldManifest.
+            var legacy = Convert.FromBase64String("FwgAAAHCAgEDAwDEARYBAwIRBMQBQwUABsQBKgcH");
+            var wire = MessagePackSerializer.Serialize<CommandBase>(cmd, model);
+            Assert.That(wire, Is.EqualTo(legacy));
+            var parsed = (WorldTransferCommand)MessagePackSerializer.Deserialize<CommandBase>(legacy, model);
+            Assert.That(parsed.Manifest.SnapshotRevision, Is.EqualTo(3));
+            Assert.That(parsed.Manifest.TotalBytes, Is.EqualTo(17));
+            Assert.That(parsed.Manifest.Prefixes, Is.EqualTo(new byte[] { 22 }));
+            Assert.That(parsed.TcpToken, Is.EqualTo(new byte[] { 42 }));
+            Assert.That(parsed.Payload, Is.EqualTo(new byte[] { 67 }));
+        }
+
         [Test]
         public void UntilManifestAndMatchingBitmapArriveSenderStaysIdle()
         {

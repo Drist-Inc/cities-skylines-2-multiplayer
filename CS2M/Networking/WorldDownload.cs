@@ -25,6 +25,7 @@ namespace CS2M.Networking
 
         internal int Count => _blocks.Length;
         internal byte[] Manifest => _manifest;
+        internal WorldDelta Delta { get; set; }
         internal byte[] GetBlock(int index) => _blocks[index];
         internal int ExpectedLength(int index) => BlockLength(TotalBytes, index);
         internal Action<int, byte[]> BlockAccepted { private get; set; }

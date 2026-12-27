@@ -28,6 +28,9 @@ namespace CS2M.Networking
         private int _queuedBytes;
         private bool _snapshotWritten;
         public long SnapshotRevision { get; private set; }
+        internal WorldSnapshot Snapshot { get; private set; }
+        private WorldDelta _delta;
+        internal WorldTransferCommand DeltaOffer { get; private set; }
 
         public int Id { get; }
         public bool Ready => _have.Task.Status == TaskStatus.RanToCompletion;
@@ -117,14 +120,31 @@ namespace CS2M.Networking
             if (manifest == null || manifest.Kind != WorldTransferKind.Manifest || manifest.TransferId != Id ||
                 _tcp != null || _bitmapLength == 0 || _stop.IsCancellationRequested || _have.Task.IsCompleted)
                 return false;
-            _tcp = WorldTcp.TryOffer(peer, serverPort, blocks);
+            _tcp = WorldTcp.TryOffer(peer, serverPort, blocks, _delta);
             manifest.TcpToken = _tcp?.Token;
+            if (_tcp != null && _delta != null)
+                DeltaOffer = new WorldTransferCommand
+                {
+                    Kind = WorldTransferKind.DeltaOffer, TransferId = Id, Payload = _delta.Offer
+                };
+            _delta = null;
             return _tcp != null;
         }
 
-        public WorldTransferCommand Prepare(IReadOnlyList<byte[]> blocks, int length)
+        // A loopback copy is faster than decompressing, diffing and rebuilding frames.
+        // Private IP ranges may be slow VPNs, so do not exclude them.
+        internal static bool UseFramePatches(IPAddress peer)
+        {
+            if (peer == null) return false;
+            return !IPAddress.IsLoopback(peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer);
+        }
+
+        public WorldTransferCommand Prepare(IReadOnlyList<byte[]> blocks, int length, WorldSnapshot previous = null,
+            bool enablePatches = true)
         {
             var hashes = WorldDownload.BuildManifest(blocks, length);
+            Snapshot = enablePatches ? WorldSnapshot.Capture(blocks, length, hashes) : null;
+            _delta = WorldDelta.Plan(previous, Snapshot);
             _bitmapLength = (blocks.Count + 7) / 8;
             return new WorldTransferCommand
             {

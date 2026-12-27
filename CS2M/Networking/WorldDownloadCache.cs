@@ -31,13 +31,13 @@ namespace CS2M.Networking
         // Validate the network manifest synchronously. All file access and hashing of
         // restored data run off the game thread, in sequence with any prior writes.
         public Task<WorldDownload> OpenAsync(int totalBytes, byte[] manifest, WorldDownload previous = null,
-            byte[] prefixes = null)
+            byte[] prefixes = null, byte[] deltaOffer = null)
         {
             var download = new WorldDownload(totalBytes, manifest);
             lock (_gate)
             {
                 int generation = ++_generation;
-                _tail = _tail.ContinueWith(_ => Restore(download, generation, previous, prefixes), TaskScheduler.Default);
+                _tail = _tail.ContinueWith(_ => Restore(download, generation, previous, prefixes, deltaOffer), TaskScheduler.Default);
                 return WhenReady(_tail, download);
             }
         }
@@ -54,7 +54,8 @@ namespace CS2M.Networking
             lock (_gate) return _tail;
         }
 
-        private void Restore(WorldDownload download, int generation, WorldDownload previous, byte[] prefixes)
+        private void Restore(WorldDownload download, int generation, WorldDownload previous, byte[] prefixes,
+            byte[] deltaOffer)
         {
             var index = new WorldDownload.ReuseIndex(download);
             if (previous != null) index.ReuseMemory(previous);
@@ -109,6 +110,7 @@ namespace CS2M.Networking
                 }
 
                 WorldShiftMatcher.Restore(download, index, prefixes, previous, reader, originalLength);
+                download.Delta = WorldDelta.Restore(download, reader, originalLength, deltaOffer, sha);
 
                 // A fresh save often has no hits. Truncate once instead of issuing
                 // thousands of random writes just to erase the old length fields.

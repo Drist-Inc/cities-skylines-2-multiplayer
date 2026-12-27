@@ -23,6 +23,7 @@ namespace CS2M.Networking
         public delegate void OnPlayerLeft(Player player);
 
         private int _nextTransferId;
+        private WorldSnapshot _lastSnapshot;
         internal ConstructionJournal Journal { get; } = new();
 
         private static NetworkInterface _instance;
@@ -55,6 +56,7 @@ namespace CS2M.Networking
 
         public void ResetPlayerLists()
         {
+            _lastSnapshot = null;
             Journal.Clear();
             foreach (var remote in PlayerListConnected.OfType<RemotePlayer>()) remote.Upload?.Cancel();
             PlayerListConnected.Clear();
@@ -191,15 +193,24 @@ namespace CS2M.Networking
 
                     HostRecovery.Snapshot(stream, upload.SnapshotRevision);
                     var blocks = stream.GetSlices();
-                    var manifest = await Task.Run(() => upload.Prepare(blocks, checked((int)stream.Length)));
+                    bool patches = WorldUpload.UseFramePatches(player.NetPeer.Address);
+                    var previous = _lastSnapshot;
+                    var manifest = await Task.Run(() => upload.Prepare(blocks, checked((int)stream.Length),
+                        previous, patches));
                     if (player.Upload != upload) return;
                     bool offered = upload.OfferTcp(manifest, player.NetPeer.Address, LocalPlayer.LocalPort, blocks);
                     Log.Info($"[WorldTransfer] #{upload.Id} manifest {manifest.Manifest.TotalBytes} bytes, TCP offered={offered}.");
+                    // Older 1.3.2 clients ignore unknown transfer kinds. Keep the manifest
+                    // byte-compatible and send optional metadata first on the same ordered lane.
+                    if (upload.DeltaOffer != null) LocalPlayer.SendToClient(player.NetPeer, upload.DeltaOffer);
                     LocalPlayer.SendToClient(player.NetPeer, manifest);
                     string summary = await Task.Run(() => upload.SendAsync(player.NetPeer, blocks, CommandInternal.Instance.Serialize));
                     Log.Info(summary);
                     if (player.Upload == upload)
+                    {
+                        if (patches) _lastSnapshot = upload.Snapshot;
                         player.SetStatus(PlayerStatus.LOADING_MAP);
+                    }
                 }
                 catch (OperationCanceledException) when (player.Upload != upload ||
                                                          player.NetPeer.ConnectionState != ConnectionState.Connected)

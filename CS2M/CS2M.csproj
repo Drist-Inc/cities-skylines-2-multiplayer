@@ -71,6 +71,7 @@
         <Reference Include="Colossal.PSI.Common">
             <Private>false</Private>
         </Reference>
+        <Reference Include="Colossal.AssetPipeline.Native" Private="false" />
         <Reference Include="Colossal.AssetPipeline">
             <Private>false</Private>
         </Reference>

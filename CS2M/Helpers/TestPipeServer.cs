@@ -310,6 +310,16 @@ namespace CS2M.Helpers
                     net.StopServer();
                     return "{\"ok\":true}";
 
+                case "test_main_menu":
+                    if (Environment.GetEnvironmentVariable("CS2M_TEST_DISPOSABLE") != "1" ||
+                        GameManager.instance.gameMode != GameMode.Game || GameManager.instance.isGameLoading)
+                        return "{\"ok\":false,\"error\":\"requires a disposable test city\"}";
+                    TaskManager.instance.EnqueueTask("CS2M_TestMainMenu", async () =>
+                    {
+                        await GameManager.instance.MainMenu();
+                    });
+                    return "{\"ok\":true}";
+
                 case "chat":
                 {
                     string msg = line.Length > 5 ? line.Substring(5) : "";

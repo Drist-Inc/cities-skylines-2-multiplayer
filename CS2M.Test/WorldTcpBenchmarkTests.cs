@@ -26,7 +26,7 @@ namespace CS2M.Test
             throw new ArgumentOutOfRangeException(key);
         }
 
-        private static IPEndPoint FreePort()
+        internal static IPEndPoint FreePort()
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -125,7 +125,7 @@ namespace CS2M.Test
         // A transparent rate model, not a simulator of TCP congestion control. The first
         // request and response each incur half the RTT. Responses are paced at window/RTT
         // per flow and share one serialization timeline. No assumptions about lane count.
-        private sealed class Proxy
+        internal sealed class Proxy
         {
             private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
             private readonly CancellationTokenSource _stop = new();
