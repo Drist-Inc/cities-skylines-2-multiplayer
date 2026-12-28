@@ -119,6 +119,8 @@ namespace CS2M.Systems
                 if (current == null || current.Key != expected.Key || current.Detail != expected.Detail ||
                     !TryGetEntity(expected.Id, out entities[i]) ||
                     !TryGetNetId(entities[i], out ulong prior) || prior != expected.Id) return false;
+                if (EntityManager.HasComponent<Game.Objects.Tree>(entities[i]) && ClassifyEntity(entities[i]) == KindTree &&
+                    !SectorPrecision.MatchesTreeBinding(current, host[i])) return false;
             }
             for (int i = 0; i < map.Length; i++)
             {

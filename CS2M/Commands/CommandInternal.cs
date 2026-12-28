@@ -131,6 +131,12 @@ namespace CS2M.Commands
             return MessagePackSerializer.Deserialize<CommandBase>(bytes, _model);
         }
 
+        // The reader is recycled after this callback. Decode synchronously and
+        // keep only the deserialized command with its own arrays.
+        internal CommandBase Deserialize(ArraySegment<byte> packet) =>
+            MessagePackSerializer.Deserialize<CommandBase>(
+                new ReadOnlyMemory<byte>(packet.Array, packet.Offset, packet.Count), _model);
+
         public void RefreshModel()
         {
             _cmdMapping.Clear();

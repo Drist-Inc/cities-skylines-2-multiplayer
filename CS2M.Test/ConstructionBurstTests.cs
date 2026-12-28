@@ -161,7 +161,7 @@ namespace CS2M.Test
             var box = new ConstructionOutbox();
             box.Track(Remove(1, 0, 5), 0);
             box.Track(Build(1, 2, 0), 0);
-            box.Track(Remove(3, 0, 7), 0);
+            box.Track(Build(1, 3, 0), 0);
             Assert.That(box.MarkReceived(1), Is.True);
             Assert.That(box.MarkReceived(2), Is.True);
             Assert.That(box.MarkReceived(2), Is.False);

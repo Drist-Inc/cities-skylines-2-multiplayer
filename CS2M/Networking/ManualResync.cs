@@ -11,6 +11,7 @@ namespace CS2M.Networking
         private const long IdleMs = 25000;
         private const long NoticeMs = 1800;
         private long _nextProbe, _deadline, _progress, _started;
+        private long _received, _processed;
         private int _id;
         private ResyncOrigin _origin;
         internal ResyncStage Stage { get; private set; }
@@ -24,6 +25,7 @@ namespace CS2M.Networking
             _origin = origin;
             _id = _id == int.MaxValue ? 1 : _id + 1;
             _started = _nextProbe = _progress = now;
+            _received = _processed = -1;
             Stage = ResyncStage.Repair;
             return true;
         }
@@ -34,6 +36,17 @@ namespace CS2M.Networking
         {
             if (Checking) _progress = now;
         }
+
+        // A replay can fill the network queue quickly and take many frames to
+        // apply. Only a strictly newer position on either side counts as work.
+        private void Advance(long now, ref long previous, long revision)
+        {
+            if (!Checking || revision <= previous) return;
+            if (previous >= 0) Progress(now);
+            previous = revision;
+        }
+
+        internal void ObserveProcessed(long now, long processed) => Advance(now, ref _processed, processed);
 
         // A periodic heartbeat, a stale reply, or a revision that has not finished replay
         // is not proof of convergence. Confirm only a fresh host comparison after replay.
@@ -54,6 +67,7 @@ namespace CS2M.Networking
         {
             if (Checking)
             {
+                Advance(now, ref _received, received);
                 if (now - _progress >= IdleMs || now - _started >= 60000)
                     Notify(now, ResyncStage.Fallback);
                 else if (now >= _nextProbe && !surveying)

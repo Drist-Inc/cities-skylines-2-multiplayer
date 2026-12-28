@@ -11,6 +11,7 @@ namespace CS2M.Commands.Data.City
         CommercialResource = 2,
         IndustrialResource = 3,
         OfficeResource = 4,
+        Total = 5,
     }
 
     public class TaxRateCommand : CommandBase
@@ -46,6 +47,18 @@ namespace CS2M.Commands.Data.City
     public class MapTileUnlockCommand : CommandBase
     {
         public ulong TileNetId { get; set; }
+    }
+
+    public class MapTilePurchaseCommand : CommandBase
+    {
+        public List<ulong> TileNetIds { get; set; }
+        public int QuotedCost { get; set; }
+    }
+
+    public class BuildingHistoricalCommand : CommandBase
+    {
+        public ulong BuildingNetId { get; set; }
+        public bool Historical { get; set; }
     }
 
     public class PolicyModifyCommand : CommandBase

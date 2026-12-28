@@ -88,6 +88,124 @@ const remove=async(w,left)=>{for(const t of a.filter(x=>(x.x<-620)===left))await
 await Promise.all([remove(c,false),remove(h,true)]);assert.equal(await verify('14 simultaneous road removals'),base+=14)
 assert.equal((await list(h)).length,0);assert.equal((await list(c)).length,0);out('all removed')
 }
+async function networks() {
+ const types = ['Small Water Pipe', 'Small Sewage Pipe', 'Combined Small Pipe', 'Low-voltage Ground Cable',
+    'Double Train Track', 'Double Tram Track', 'Concrete Pathway Small', 'Alley']
+ const names = (await h('test_networks')).names
+ for (const type of types) assert.ok(names.includes(type), 'Missing prefab ' + type)
+ let revision = await verify('network baseline')
+ for (const [i,type] of types.entries()) {
+   const z = -410 + 32*i
+   const before = (await h('recent_edges')).edges
+   const placed = await edit(c, 'place_road -760 '+z+' -680 '+z+' '+type)
+   assert.equal(placed.prefab,type)
+   assert.equal(await verify('client places '+type),++revision)
+   const edges = await both('recent_edges')
+   const ids = edges.map(x=>x.edges.filter(id=>!before.includes(id)))
+   assert.equal(ids[0].length,1)
+   assert.deepEqual(ids[0],ids[1])
+   const id = ids[0][0]
+   const details = await both('inspect_net '+id)
+   assert.equal(details[0].items.length,1)
+   assert.deepEqual(details[0].items[0].curve,details[1].items[0].curve)
+   assert.equal(details[0].items[0].key,details[1].items[0].key)
+   await edit(c, 'bulldoze_net '+id)
+   assert.equal(await verify('client removes '+type),++revision)
+   for (const result of await both('inspect_net '+id)) assert.equal(result.items.length,0)
+ }
+}
+async function areas() {
+ let revision = await verify('areas baseline')
+ for(const kind of ['district','park']) {
+   const before = (await h('test_areas')).items
+   await edit(c,'place_area '+kind+' -670 -50')
+   assert.equal(await verify('client creates '+kind),++revision)
+   const fresh = (await both('test_areas')).map(x=>x.items.filter(a=>!before.some(b=>a.id===b.id)))
+   assert.equal(fresh[0].length,1)
+   assert.deepEqual(fresh[0],fresh[1])
+   const area=fresh[0][0]
+   assert.equal(area.kind,kind)
+   assert.ok(area.nodes>=4 && area.id)
+   await edit(c,'remove_area '+area.id)
+   assert.equal(await verify('client removes '+kind),++revision)
+   for(const x of await both('test_areas')) assert.ok(!x.items.some(a=>a.id===area.id))
+ }
+}
+// Only available in an explicit CS2M_TEST_FAULTS build with CS2M_TEST_DISPOSABLE=1.
+async function recovery() {
+ const until = async (label, check, limit = 30000) => {
+   const start = Date.now()
+   while (Date.now() - start < limit) {
+     if (await check()) return Date.now() - start
+     await sleep(80)
+   }
+   throw Error('timeout '+label)
+ }
+ const start = await verify('fault baseline')
+ const trees = async () => (await both('nearby -635 70 12 tree')).map(p=>p.items.map(t=>[t.netId,t.x]))
+ assert.deepEqual(await trees(),[[],[]])
+ const skip = await c('test_skip')
+ assert.equal(skip.skip,start+1)
+ const began=Date.now()
+ await edit(h,'place_tree -645 70')
+ await edit(h,'place_tree -625 70')
+ await until('replay', async ()=>(await c('sync_status')).applied===start+2)
+ out({skipped:skip.skip,recoveredMs:Date.now()-began})
+ await verify('replayed edits')
+ const ids=await trees()
+ assert.equal(ids[0].length,2)
+ assert.deepEqual(ids[0],ids[1])
+ const swap=await c('test_swap_trees '+ids[0].map(t=>t[0]).join(' '))
+ assert.ok(swap.ok)
+ const wrong=await trees()
+ assert.notDeepEqual(wrong[0],wrong[1])
+ out({swapped:wrong,hash:(await both('checksum')).map(r=>r.hash)})
+ const repaired=await until('background ID repair',async()=>{
+   const [host,client]=await trees()
+   return JSON.stringify(host)===JSON.stringify(client)
+ })
+ assert.deepEqual(await trees(),ids)
+ out({repairedMs:repaired})
+ await verify('repaired bindings')
+}
+async function reconnect(interrupt) {
+ const old = await c('status')
+ const start = Date.now()
+ const rate = (await h('test_tax')).rate===14 ? 12 : 14
+ assert.ok((await c('test_timeout')).ok)
+ let last='',changed=false
+ while (Date.now()-start < 90000) {
+   const p=await c('status')
+   if (p.status!==last) {
+     last=p.status
+     out({state:last,elapsed:Date.now()-start})
+   }
+   if (!changed && p.status==='LOADING_MAP') {
+     if (interrupt) assert.ok((await c('test_timeout')).ok)
+     else {
+       assert.equal((await h('test_tax '+rate)).rate,rate)
+       await edit(h,'place_tree -655 90')
+     }
+     changed=true
+   }
+   if (p.status==='PLAYING' && p.playerId!==old.playerId && p.joinedCount===2) {
+     assert.ok(changed,'load stage not observed')
+     await verify('reconnected')
+     const tax=await both('test_tax')
+     out({interrupt,tax})
+     assert.deepEqual(tax[0],tax[1])
+     if (!interrupt) {
+       assert.equal(tax[0].rate,rate)
+       const [a,b]=await both('nearby -655 90 2 tree')
+       assert.equal(a.count,1)
+       assert.deepEqual(a,b)
+     }
+     return
+   }
+   await sleep(75)
+ }
+ throw Error('reconnect timeout')
+}
 async function main(){
  assert.ok(process.argv.includes('--disposable-city'), 'Only use a disposable city')
  const [host,client]=await both('status')
@@ -98,14 +216,30 @@ async function main(){
   assert.equal(p.joinedCount,2)
   assert.equal(p.gameMode,'Game')
  }
- assert.equal(await verify('fresh test city'),0)
  const tile=await h('find_tile')
  assert.ok(Math.abs(tile.x+623)<2&&Math.abs(tile.z)<2,'Expected a new Plains test city')
+ if (['--networks','--areas','--recovery','--reconnect','--interrupted-load'].some(flag=>process.argv.includes(flag))) {
+   assert.equal(host.username,'TestServer')
+   assert.equal(client.username,'TestClient')
+   await h('speed 0')
+   if (process.argv.includes('--networks')) await networks()
+   if (process.argv.includes('--areas')) await areas()
+   if (process.argv.includes('--recovery')) await recovery()
+   if (process.argv.includes('--reconnect')) await reconnect(false)
+   if (process.argv.includes('--interrupted-load')) await reconnect(true)
+   return
+ }
+ const baseline=await verify('test city')
+ if (process.argv.includes('--after-recovery')) {
+   assert.equal(host.username,'TestServer')
+   assert.equal(client.username,'TestClient')
+   assert.equal(baseline,3,'Expected just the three recovery edits')
+ } else assert.equal(baseline,0)
  out(await h('speed 0'))
  await roads()
  await crossings()
  await trees()
  await mixed()
- assert.equal(await verify('done'),607)
+ assert.equal(await verify('done'),baseline+607)
 }
 main().catch(err=>{console.error(err);process.exitCode=1})

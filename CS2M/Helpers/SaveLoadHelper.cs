@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Colossal.IO.AssetDatabase;
 using Colossal.Serialization.Entities;
@@ -207,12 +208,18 @@ namespace CS2M.Helpers
             Enabled = false;
         }
 
-        public async Task<SlicedPacketStream> SaveGame(int sliceLength, Action snapshotWritten = null)
+        public Task<SlicedPacketStream> SaveGame(int sliceLength, Action snapshotWritten = null) =>
+            SaveGame(sliceLength, snapshotWritten, CancellationToken.None);
+
+        internal async Task<SlicedPacketStream> SaveGame(int sliceLength, Action snapshotWritten, CancellationToken cancellation)
         {
-            // See GameManager::Save
+            // Cancel a queued join while waiting for the current writer. Once
+            // RunOnce has begun it must finish and restore the autosave setting.
+            cancellation.ThrowIfCancellationRequested();
             while (_savingWorld || _saveGameSystem.Enabled)
             {
-                await Task.Delay(10);
+                await Task.Delay(10, cancellation);
+                cancellation.ThrowIfCancellationRequested();
             }
 
             var watch = new Stopwatch();

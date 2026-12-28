@@ -132,5 +132,43 @@ namespace CS2M.Test
             Assert.That(full, Is.Not.Null);
             Assert.That(full.MissingOnly, Is.False);
         }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void ReceivingOrApplyingNewRevisionsExtendsTheIdleLimitButDuplicatesDoNot(bool receiving)
+        {
+            var sync = new ManualResync();
+            sync.Start(ResyncOrigin.Chat, StartAt);
+            sync.Poll(StartAt, 20, false);
+            sync.ObserveProcessed(StartAt, 10);
+            long received = receiving ? 21 : 20;
+            long processed = receiving ? 10 : 11;
+            sync.ObserveProcessed(StartAt + 20000, processed);
+            sync.Poll(StartAt + 20000, received, false);
+            sync.ObserveProcessed(StartAt + 30000, processed);
+            sync.Poll(StartAt + 30000, received, true);
+            Assert.That(sync.Checking, Is.True);
+            sync.Poll(StartAt + 44999, received, true);
+            Assert.That(sync.Checking, Is.True);
+            sync.Poll(StartAt + 45000, received, true);
+            Assert.That(sync.Stage, Is.EqualTo(ResyncStage.Fallback));
+        }
+
+        [Test]
+        public void ContinuousReplayStillHonorsTheOverallLimitAndANewRequestStartsFresh()
+        {
+            var sync = new ManualResync();
+            sync.Start(ResyncOrigin.Toolbar, StartAt);
+            for (int i = 0; i <= 6; i++)
+                sync.Poll(StartAt + i * 10000, 50 + i, true);
+            Assert.That(sync.Stage, Is.EqualTo(ResyncStage.Fallback));
+            sync.Reset();
+            long restart = StartAt + 65000;
+            sync.Start(ResyncOrigin.Chat, restart);
+            sync.Poll(restart, 1, false);
+            sync.Poll(restart + 24000, 2, false);
+            sync.Poll(restart + 25000, 2, true);
+            Assert.That(sync.Checking, Is.True);
+        }
     }
 }

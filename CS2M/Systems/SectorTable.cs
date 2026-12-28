@@ -73,19 +73,19 @@ namespace CS2M.Systems
             return _last;
         }
 
-        internal void StageTree(ulong id, ulong fingerprint, bool present)
+        internal ulong StageTree(ulong id, ulong value)
         {
             var page = FindPage(id);
             int offset = (int)((id - 1) % Width);
             page.Trees ??= new ulong[Width];
             ulong old = page.Trees[offset];
-            ulong value = present ? (fingerprint == 0 ? 1UL : fingerprint) : 0;
-            if (value == old) return;
+            if (value == old) return old;
             if (old == 0) ++page.TreeCount;
             else if (value == 0) --page.TreeCount;
             page.TreeDigest ^= old ^ value;
             page.Trees[offset] = value;
             page.Dirty = true;
+            return old;
         }
 
         internal void Put(ulong id, ulong fingerprint)
@@ -169,6 +169,7 @@ namespace CS2M.Systems
     internal static class SectorPrecision
     {
         internal const string Rounding = "position-rounding";
+        private const string TreeKind = "64";
         internal const int MaxLinks = 3 * 32;
         private const double MaxDistance = 0.02; // 2 cm in 3D, including vertical displacement
         private static readonly char[] Separator = { '|' };
@@ -186,13 +187,29 @@ namespace CS2M.Systems
 
         internal static ulong World(ulong xor, ulong sum, int count) => Mix(xor ^ Mix(sum ^ (ulong)count));
 
+        internal static ulong PrefabHash(string prefab)
+        {
+            ulong h = 14695981039346656037UL;
+            foreach (char ch in prefab) h = unchecked((h ^ ch) * 1099511628211UL);
+            return h;
+        }
+
+        // Terrain can change Y after a save or a landscaping operation. Growth
+        // and age are simulated locally. Mix the ID with the placement before
+        // accumulating a page so swapping two IDs changes even its XOR.
+        internal static ulong TreeFingerprint(ulong id, ulong prefab, float x, float z)
+        {
+            ulong h = Mix(Mix(id) ^ prefab);
+            h = Mix(h ^ unchecked((ulong)(long)Math.Round(x * 10f)));
+            h = Mix(h ^ unchecked((ulong)(long)Math.Round(z * 10f)));
+            return h == 0 ? 1UL : h;
+        }
+
         // Mirror the registry's decimetre hash from the evidence in each row.
         // A familiar prefab and a near position alone never explain an arbitrary hash.
         internal static ulong Fingerprint(SectorRecord row, string prefab)
         {
-            ulong h = 14695981039346656037UL;
-            foreach (char ch in prefab) h = unchecked((h ^ ch) * 1099511628211UL);
-            h = Mix(Mix(row.Id) ^ h);
+            ulong h = Mix(Mix(row.Id) ^ PrefabHash(prefab));
             void Add(float value) => h = Mix(h ^ unchecked((ulong)(long)Math.Round(value * 10f)));
             Add(row.X);
             Add(row.Y);
@@ -211,6 +228,33 @@ namespace CS2M.Systems
                 !(Math.Abs(row.X) < 100000 && Math.Abs(row.Y) < 100000 && Math.Abs(row.Z) < 100000)) return false;
             return row.Key == ToolBindingMatcher.PositionKey($"{key[4]}|{key[5]}|{key[6]}",
                 (int)Math.Round(row.X * 100f), (int)Math.Round(row.Y * 100f), (int)Math.Round(row.Z * 100f));
+        }
+
+        // Keep the original creation key on the wire for missing action
+        // verification. Ignore terrain height only when matching a permutation.
+        internal static string BindingKey(SectorRecord row)
+        {
+            string[] key = row.Key.Split(Separator, 7);
+            if (key.Length != 7 || key[4] != TreeKind || !ValidKey(row, key)) return row.Key;
+            return ToolBindingMatcher.PositionKey($"{key[4]}|{key[5]}|{key[6]}",
+                (int)Math.Round(row.X * 100f), 0, (int)Math.Round(row.Z * 100f));
+        }
+
+        // Check the actual candidate, including its road owner and endpoints,
+        // before swapping tree bindings. The IDs differ during a permutation.
+        internal static bool MatchesTreeBinding(SectorRecord local, SectorRecord host)
+        {
+            if (!local.CanBind || !host.CanBind || BindingKey(local) != BindingKey(host) || local.Detail != host.Detail ||
+                local.Links == null || host.Links == null || local.Links.Length != host.Links.Length ||
+                local.Curve != null || host.Curve != null) return false;
+            for (int i = 0; i < local.Links.Length; ++i)
+                if (local.Links[i] == 0 || local.Links[i] != host.Links[i]) return false;
+            string[] key = local.Key.Split(Separator, 7);
+            if (!ValidKey(local, key) || !ValidKey(host, key) || key[4] != TreeKind ||
+                !key[5].StartsWith("t", StringComparison.Ordinal)) return false;
+            ulong prefab = PrefabHash(key[6]);
+            return TreeFingerprint(local.Id, prefab, local.X, local.Z) == local.Fingerprint &&
+                TreeFingerprint(host.Id, prefab, host.X, host.Z) == host.Fingerprint;
         }
 
         private static double Distance(double x, double y, double z) => Math.Sqrt(x * x + y * y + z * z);
@@ -242,6 +286,15 @@ namespace CS2M.Systems
                 a.Links.Length != b.Links.Length) return "unverified-links";
             for (int i = 0; i < a.Links.Length; i++)
                 if (a.Links[i] == 0 || a.Links[i] != b.Links[i]) return "bindings";
+            if (left[4] == TreeKind)
+            {
+                if (!left[5].StartsWith("t", StringComparison.Ordinal) || a.Curve != null || b.Curve != null)
+                    return "unsupported-shape";
+                if (!(Distance(a.X - b.X, 0, a.Z - b.Z) <= MaxDistance)) return "position";
+                ulong prefab = PrefabHash(left[6]);
+                return TreeFingerprint(a.Id, prefab, a.X, a.Z) == a.Fingerprint &&
+                    TreeFingerprint(b.Id, prefab, b.X, b.Z) == b.Fingerprint ? Rounding : "unexplained-hash";
+            }
             if (left[4] == "2")
             {
                 if (!left[5].StartsWith("e", StringComparison.Ordinal) || a.Links.Length != 2 ||
@@ -351,14 +404,14 @@ namespace CS2M.Systems
                 var b = host[i];
                 if (a == null || b == null || !a.CanBind || !b.CanBind || a.Id == 0 ||
                     a.Id != b.Id || !ids.Add(a.Id)) return null;
-                var key = (a.Key, a.Detail);
+                var key = (SectorPrecision.BindingKey(a), a.Detail);
                 if (index.ContainsKey(key)) return null;
                 index.Add(key, i);
             }
             int[] map = new int[host.Count];
             for (int i = 0; i < host.Count; i++)
             {
-                var key = (host[i].Key, host[i].Detail);
+                var key = (SectorPrecision.BindingKey(host[i]), host[i].Detail);
                 if (!index.TryGetValue(key, out int source) || source == i) return null;
                 index.Remove(key);
                 map[i] = source;

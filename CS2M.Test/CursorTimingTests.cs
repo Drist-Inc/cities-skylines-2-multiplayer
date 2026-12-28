@@ -6,6 +6,16 @@ namespace CS2M.Test
 {
     public class CursorTimingTests
     {
+        [TestCase(0, 0, 1920, 1080, false)]
+        [TestCase(1918, 320, 1920, 1080, false)]
+        [TestCase(1920, 2158, 3840, 2160, false)]
+        [TestCase(128, 128, 1920, 1080, true)]
+        [TestCase(960, 540, 1920, 1080, true)]
+        public void EdgeScrollingResumesOnlyInsideTheWindow(int x, int y, int width, int height, bool inside)
+        {
+            Assert.That(PlayerCursorSystem.InsideMap(x, y, width, height), Is.EqualTo(inside));
+        }
+
         [TestCase(30)]
         [TestCase(45)]
         [TestCase(60)]
@@ -28,7 +38,7 @@ namespace CS2M.Test
         }
 
         [Test]
-        public void StationaryCursorSendsHeartbeatAndToolChanges()
+        public void StationaryCursorSendsHeartbeatAndLabelChanges()
         {
             var timing = new CursorTiming();
             Assert.That(timing.ShouldSend(0, 0, false), Is.True);

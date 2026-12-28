@@ -7,15 +7,19 @@ namespace CS2M.Networking
     internal sealed class LocalConstructionBatches<T>
     {
         private readonly Dictionary<uint, List<T>> _pending = new();
-        private readonly Dictionary<uint, List<T>> _late = new();
-        private readonly Queue<uint> _expired = new();
-        private const int LateLimit = 256;
-        private const int EntityLimit = 16384;
+        private readonly Dictionary<uint, LinkedListNode<(uint seq, List<T> batch)>> _late = new();
+        private readonly LinkedList<(uint seq, List<T> batch)> _expired = new();
+        internal const int LateLimit = 256;
+        internal const int EntityLimit = 16384;
         private int _entities;
 
         internal int Count => _pending.Count;
 
-        internal void Add(uint seq, List<T> batch) => _pending.Add(seq, batch);
+        internal void Add(uint seq, List<T> batch)
+        {
+            if (_late.ContainsKey(seq)) throw new System.ArgumentException("Duplicate construction sequence");
+            _pending.Add(seq, batch);
+        }
 
         internal List<T> Take(uint seq)
         {
@@ -24,10 +28,22 @@ namespace CS2M.Networking
                 _pending.Remove(seq);
                 return batch;
             }
-            if (!_late.TryGetValue(seq, out batch)) return null;
-            _late.Remove(seq);
-            _entities -= batch.Count;
-            return batch;
+            return _late.TryGetValue(seq, out var node) ? RemoveLate(node) : null;
+        }
+
+        private List<T> RemoveLate(LinkedListNode<(uint seq, List<T> batch)> node)
+        {
+            _late.Remove(node.Value.seq);
+            _expired.Remove(node);
+            _entities -= node.Value.batch.Count;
+            return node.Value.batch;
+        }
+
+        // A late receipt can wait behind many remote previews. Its batch must
+        // survive subsequent timeouts until that receipt reaches the FIFO head.
+        internal void Received(uint seq)
+        {
+            if (_late.TryGetValue(seq, out var node)) _pending.Add(seq, RemoveLate(node));
         }
 
         internal void Expire(uint seq)
@@ -36,14 +52,8 @@ namespace CS2M.Networking
             _pending.Remove(seq);
             if (batch.Count > EntityLimit) return;
             while (_expired.Count >= LateLimit || _entities + batch.Count > EntityLimit)
-            {
-                uint oldest = _expired.Dequeue();
-                if (!_late.TryGetValue(oldest, out var old)) continue;
-                _late.Remove(oldest);
-                _entities -= old.Count;
-            }
-            _late.Add(seq, batch);
-            _expired.Enqueue(seq);
+                RemoveLate(_expired.First);
+            _late.Add(seq, _expired.AddLast((seq, batch)));
             _entities += batch.Count;
         }
 

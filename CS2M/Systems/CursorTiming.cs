@@ -29,9 +29,9 @@ namespace CS2M.Systems
             return true;
         }
 
-        public bool ShouldSend(double now, float distanceSquared, bool toolChanged)
+        public bool ShouldSend(double now, float distanceSquared, bool labelChanged)
         {
-            if (!toolChanged && distanceSquared < MinMovement * MinMovement && now - _lastSent < HeartbeatInterval)
+            if (!labelChanged && distanceSquared < MinMovement * MinMovement && now - _lastSent < HeartbeatInterval)
                 return false;
 
             _lastSent = now;

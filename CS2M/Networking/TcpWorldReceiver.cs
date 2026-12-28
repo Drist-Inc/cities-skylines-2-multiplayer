@@ -24,7 +24,18 @@ namespace CS2M.Networking
         internal int PatchedBytes { get; private set; }
         internal int PatchPayload { get; private set; }
         internal string PatchError { get; private set; }
-        internal int Transferred => Received - _cached - PatchedBytes + PatchPayload;
+        internal int Transferred => Progress.transferred;
+        internal (int received, int transferred) Progress
+        {
+            get
+            {
+                lock (_download)
+                {
+                    int received = _download.ReceivedBytes;
+                    return (received, received - _cached - PatchedBytes + PatchPayload);
+                }
+            }
+        }
 
         internal TcpWorldReceiver(IPEndPoint server, byte[] token, WorldDownload download)
         {
@@ -108,7 +119,7 @@ namespace CS2M.Networking
                         if (_closed) throw new OperationCanceledException();
                         if (_download.Add(i, block)) PatchedBytes += block.Length;
                     }
-                }, bytes => PatchPayload += bytes, stop).ConfigureAwait(false);
+                }, bytes => { lock (_download) PatchPayload += bytes; }, stop).ConfigureAwait(false);
             }
             catch (Exception ex) when (!stop.IsCancellationRequested)
             {

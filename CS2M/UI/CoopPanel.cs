@@ -41,6 +41,12 @@ namespace CS2M.UI
             AddBinding(new TriggerBinding<string>(Mod.Name, "FocusChatPlayer", FocusChatPlayer));
             AddBinding(new TriggerBinding<int>(Mod.Name, "FocusMarker", id => FocusPlayer(id, true)));
             AddBinding(new TriggerBinding<string>(Mod.Name, "FocusHistory", FocusHistory));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "ReturnView", key => HandleView(key, true)));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "ForgetView", key => HandleView(key, false)));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "CheckEdit", key => ReviewEdit(key, r => r.CheckAgain())));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "SkipEdit", key => ReviewEdit(key, r => r.Skip(ToolSyncState.History))));
+            AddBinding(new TriggerBinding<string>(Mod.Name, "RetryEdit", key => ReviewEdit(key, r =>
+                r.Retry(NetworkInterface.Instance.LocalPlayer, World.GetExistingSystemManaged<ToolSyncReplaySystem>()))));
             AddBinding(new TriggerBinding(Mod.Name, "FocusDifference", () =>
                 Focus(SectorRepair.TryGetFocus(out var p), p)));
         }
@@ -96,9 +102,31 @@ namespace CS2M.UI
             Focus(false, default);
         }
 
+        private void HandleView(string key, bool restore)
+        {
+            var review = NetworkInterface.Instance.LocalPlayer.Review;
+            if (!CanInspect || key != ToolSyncState.Session.ToString() || review.View is not { } view) return;
+            if (!restore || World.GetExistingSystemManaged<PlayerCursorSystem>()?.RestoreView(view) == true)
+                review.View = null;
+            else Focus(false, default);
+        }
+
+        private void ReviewEdit(string key, Action<ConstructionReview> action)
+        {
+            var review = NetworkInterface.Instance.LocalPlayer.Review;
+            if (CanInspect && review.First is { } row && key == HistoryRow.Key(row)) action(review);
+        }
+
         private void FocusHistory(string key)
         {
             if (!CanInspect) return;
+            if (NetworkInterface.Instance.LocalPlayer.Review.First is { HasPosition: true } first &&
+                HistoryRow.Key(first) == key)
+            {
+                Focus(true, new float3(first.X, first.Y, first.Z));
+                if (!_focusFailed.value) World.GetExistingSystemManaged<PlayerCursorSystem>()?.HighlightHistory(first);
+                return;
+            }
             // Resolve a stable key, not an array index that shifts as new edits arrive.
             foreach (var row in ToolSyncState.History.Entries)
             {
@@ -213,6 +241,27 @@ namespace CS2M.UI
                     queued > 0 ? "pending" : SectorRepair.Status == 3 ? "repaired" : "ready";
                 writer.TypeBegin(typeof(CoopOverview).FullName);
                 writer.PropertyName("host"); writer.Write(host);
+                var review = network.LocalPlayer.Review;
+                var first = review.First;
+                writer.PropertyName("viewKey"); writer.Write(review.View.HasValue ? ToolSyncState.Session.ToString() : "");
+                writer.PropertyName("reviewCount"); writer.Write(review.Count);
+                var pending = first == null && !host ? ToolSyncState.Outbox.FirstPending : 0;
+                string pendingKey = "";
+                if (pending != 0)
+                    foreach (var row in ToolSyncState.History.Entries)
+                        if (row.Author == network.LocalPlayer.PlayerId && row.ActionSeq == pending && row.HasPosition)
+                        {
+                            pendingKey = HistoryRow.Key(row);
+                            break;
+                        }
+                writer.PropertyName("pendingKey"); writer.Write(pendingKey);
+                writer.PropertyName("reviewKey"); writer.Write(first == null ? "" : HistoryRow.Key(first));
+                writer.PropertyName("reviewTool"); writer.Write(first?.ToolName ?? "");
+                writer.PropertyName("reviewSeq"); writer.Write(first?.ActionSeq ?? 0);
+                writer.PropertyName("reviewLocated"); writer.Write(first?.HasPosition == true);
+                writer.PropertyName("reviewState"); writer.Write(review.State);
+                writer.PropertyName("canRetry"); writer.Write(network.LocalPlayer.CanEdit && !network.LocalPlayer.Resync.Checking &&
+                    ToolSyncState.CanCompareWorld && !stream.HasGap && stream.AppliedThrough == stream.ReceivedThrough);
                 writer.PropertyName("state"); writer.Write(state);
                 writer.PropertyName("ping"); writer.Write(_ping);
                 writer.PropertyName("queue"); writer.Write(queued);
@@ -236,6 +285,8 @@ namespace CS2M.UI
                 // with the same type from the first render, even when the panel is closed.
                 writer.PropertyName("lastPacket"); writer.Write(host ? -1 : network.LocalPlayer.LastPacketAgeMs);
                 writer.PropertyName("received"); writer.Write(host ? network.Journal.Revision : stream.ReceivedThrough);
+                writer.PropertyName("processed"); writer.Write(host ? network.Journal.Revision : stream.ProcessedThrough);
+                writer.PropertyName("gap"); writer.Write(!host && stream.HasGap);
                 writer.PropertyName("applied"); writer.Write(host ? network.Journal.Revision : stream.AppliedThrough);
                 writer.PropertyName("failed"); writer.Write(host ? 0L : stream.FailedRevision);
                 writer.PropertyName("reason"); writer.Write(host ? "" : stream.FailureReason ?? "");

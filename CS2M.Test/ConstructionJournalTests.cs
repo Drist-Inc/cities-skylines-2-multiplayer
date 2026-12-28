@@ -88,6 +88,29 @@ namespace CS2M.Test
         }
 
         [Test]
+        public void ReceiptsFollowEachQueuesOwnLimitAndReset()
+        {
+            var journal = new ConstructionJournal(maxActions: 2, maxBytes: 16);
+            byte[] Reject(uint seq) => journal.Decide(2, seq, ConstructionResult.Rejected,
+                "changed", EncodeRevision);
+            var first = journal.Append(Edit(1, 1), EncodeRevision);
+            var refused = Reject(1);
+            Assert.That(Reject(1), Is.SameAs(refused));
+            Reject(2);
+            Assert.That(journal.TryGetReceipt(2, 1, out _), Is.True);
+            Reject(3);
+            Assert.That(journal.TryGetReceipt(2, 1, out _), Is.False);
+            Assert.That(journal.TryGetReceipt(1, 1, out var saved), Is.True);
+            Assert.That(saved, Is.SameAs(first.Receipt));
+            journal.Append(Edit(1, 2), EncodeRevision);
+            Assert.That(journal.TryGetReceipt(1, 1, out _), Is.False);
+            Assert.That(journal.TryGetReceipt(2, 2, out _), Is.True);
+            journal.Clear();
+            Assert.That(journal.TryGetReceipt(2, 2, out _), Is.False);
+            Assert.That(journal.TryGetReceipt(1, 2, out _), Is.False);
+        }
+
+        [Test]
         public void ReplayingAMiddleGapDeliversEveryRevisionExactlyOnce()
         {
             var journal = new ConstructionJournal();
@@ -172,7 +195,7 @@ namespace CS2M.Test
         }
 
         [Test]
-        public void RetriesBackOffAndStopUntilTheGapCloses()
+        public void PartialReplayRestartsTheBackoffForTheNextMissingRevision()
         {
             var receiver = new ConstructionReceiver();
             receiver.Observe(2);
@@ -183,10 +206,78 @@ namespace CS2M.Test
             Assert.That(receiver.ShouldRequest(4500), Is.True);
             Assert.That(receiver.Accept(1), Is.True);
             receiver.Observe(2);
-            Assert.That(receiver.ShouldRequest(60000), Is.False);
+            Assert.That(receiver.ShouldRequest(5999), Is.False);
+            Assert.That(receiver.ShouldRequest(6000), Is.True);
             Assert.That(receiver.Accept(2), Is.True);
             receiver.Observe(3);
-            Assert.That(receiver.ShouldRequest(60001), Is.True);
+            Assert.That(receiver.ShouldRequest(7499), Is.False);
+            Assert.That(receiver.ShouldRequest(7500), Is.True);
+        }
+
+        [Test]
+        public void UnchangedGapWarnsOnceAndKeepsRetryingSlowlyDespiteDuplicates()
+        {
+            var receiver = new ConstructionReceiver();
+            receiver.Reset(7);
+            Assert.That(receiver.Accept(9), Is.False);
+            Assert.That(receiver.ShouldRequest(0), Is.True);
+            Assert.That(receiver.ShouldRequest(1500), Is.True);
+            Assert.That(receiver.ShouldRequest(4500), Is.True);
+            Assert.That(receiver.Accept(9), Is.False);
+            Assert.That(receiver.Accept(7), Is.False);
+            receiver.Observe(10);
+            Assert.That(receiver.WarnIfStalled(10499), Is.False);
+            Assert.That(receiver.WarnIfStalled(10500), Is.True);
+            Assert.That(receiver.ShouldRequest(19499), Is.False);
+            Assert.That(receiver.ShouldRequest(19500), Is.True);
+            Assert.That(receiver.ShouldRequest(34499), Is.False);
+            Assert.That(receiver.ShouldRequest(34500), Is.True);
+            Assert.That(receiver.WarnIfStalled(34500), Is.False);
+            for (int i = 8; i <= 10; i++) Assert.That(receiver.Accept(i), Is.True);
+            Assert.That(receiver.ShouldRequest(60000), Is.False);
+            Assert.That(receiver.AppliedThrough, Is.EqualTo(7));
+        }
+
+        [Test]
+        public void ExpiredHistoryOnlyStopsRequestsForItsOwnMissingPosition()
+        {
+            var receiver = new ConstructionReceiver();
+            receiver.Observe(5);
+            Assert.That(receiver.ShouldRequest(50), Is.True);
+            receiver.Accept(1);
+            Assert.That(receiver.ShouldRequest(1550), Is.True);
+            Assert.That(receiver.MarkHistoryExpired(0), Is.False);
+            Assert.That(receiver.MarkHistoryExpired(1), Is.True);
+            Assert.That(receiver.MarkHistoryExpired(1), Is.False);
+            Assert.That(receiver.ShouldRequest(120000), Is.False);
+            Assert.That(receiver.HasGap, Is.True);
+            Assert.That(receiver.Accept(2), Is.True);
+            Assert.That(receiver.ShouldRequest(120001), Is.True);
+            Assert.That(receiver.MarkHistoryExpired(2), Is.True);
+            receiver.Reset(2);
+            receiver.Observe(5);
+            Assert.That(receiver.MarkHistoryExpired(2), Is.False);
+            Assert.That(receiver.ShouldRequest(120002), Is.True);
+        }
+
+        [Test]
+        public void ComparisonRequiresAllRevisionsToFinishAndStillExposesAnyFailure()
+        {
+            var receiver = new ConstructionReceiver();
+            receiver.Reset(7);
+            receiver.Observe(9);
+            Assert.That(receiver.CanCompare(7), Is.False);
+            receiver.Accept(8);
+            receiver.Accept(9);
+            receiver.Complete(8, "Missing prefab");
+            Assert.That(receiver.CanCompare(9), Is.False);
+            receiver.Complete(9);
+            receiver.Complete(8);
+            Assert.That(receiver.CanCompare(8), Is.False);
+            Assert.That(receiver.CanCompare(9), Is.True);
+            Assert.That(receiver.ConfirmCompleteBindings(9), Is.False);
+            Assert.That(receiver.FailedRevision, Is.EqualTo(8));
+            Assert.That(receiver.AppliedThrough, Is.EqualTo(7));
         }
 
         [Test]

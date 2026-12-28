@@ -48,6 +48,7 @@
         </Reference>
         <Reference Include="Unity.Entities">
         </Reference>
+        <Reference Include="Game" />
         <Reference Include="Unity.Mathematics" />
         <Reference Include="UnityEngine">
         </Reference>

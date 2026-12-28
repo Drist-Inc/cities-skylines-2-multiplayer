@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using CS2M.API.Commands;
 using CS2M.Commands.Data.Internal;
 using LiteNetLib;
 
@@ -23,9 +24,17 @@ namespace CS2M.Networking
         private volatile int _usedLanes;
         private int _closed;
         // Only the main thread records and delivers edits. The map sender runs separately.
-        private readonly Queue<byte[]> _edits = new();
-        private const int MaxEditBytes = 16 * 1024 * 1024;
-        private int _queuedBytes;
+        private readonly WorldEditQueue _edits;
+        internal const int BatchBytes = 256 * 1024;
+        internal const int BatchPackets = 64;
+        private bool _finishing;
+        private int _sentEdits;
+        private int _lastEditCount = -1;
+        private int _lastQueued;
+        private long _lastDrainProgress;
+        internal bool Draining { get; private set; }
+        internal bool AwaitingAck { get; private set; }
+        internal string RefreshReason => _edits.Failure;
         private bool _snapshotWritten;
         public long SnapshotRevision { get; private set; }
         internal WorldSnapshot Snapshot { get; private set; }
@@ -36,16 +45,33 @@ namespace CS2M.Networking
         public bool Ready => _have.Task.Status == TaskStatus.RanToCompletion;
         internal CancellationToken Stopped => _stop.Token;
 
-        public WorldUpload(int id) => Id = id;
+        public WorldUpload(int id, Func<Stream> openSpill = null)
+        {
+            Id = id;
+            _edits = new WorldEditQueue(openSpill);
+        }
 
         internal string ExpireIfIdle(long elapsedMs, NetPeer peer, bool allBlocksSent)
         {
             if (_stop.IsCancellationRequested) return null;
-            int queued = 0;
-            for (int lane = 0; lane < _usedLanes; lane++)
-                queued += peer.GetPacketsCountInReliableQueue(Channel(lane), true);
-            string reason = _deadline.Expired(elapsedMs, _bitmapLength != 0, Ready,
-                _tcp?.Written ?? 0, _sentBlocks, queued, allBlocksSent);
+            string reason;
+            if (Draining)
+            {
+                int queued = peer.GetPacketsCountInReliableQueue((byte)DeliveryChannel.Gameplay, true);
+                if (_lastEditCount != _sentEdits || queued < _lastQueued) _lastDrainProgress = elapsedMs;
+                _lastEditCount = _sentEdits;
+                _lastQueued = queued;
+                reason = elapsedMs - _lastDrainProgress >= WorldTransferDeadline.DownloadIdleMs ?
+                    "sending pending edits" : null;
+            }
+            else
+            {
+                int queued = 0;
+                for (int lane = 0; lane < _usedLanes; lane++)
+                    queued += peer.GetPacketsCountInReliableQueue(Channel(lane), true);
+                reason = _deadline.Expired(elapsedMs, _bitmapLength != 0, Ready,
+                    _tcp?.Written ?? 0, _sentBlocks, queued, allBlocksSent);
+            }
             if (reason == null || Interlocked.CompareExchange(ref _closed, 1, 0) != 0)
                 return null;
             Cancel();
@@ -63,32 +89,51 @@ namespace CS2M.Networking
         {
             // Until the registry is serialized, committed edits are part of the save.
             if (!_snapshotWritten || _stop.IsCancellationRequested) return true;
-            if (packet.Length > MaxEditBytes - _queuedBytes) return false;
-            _edits.Enqueue(packet);
-            _queuedBytes += packet.Length;
-            return true;
+            return _edits.Enqueue(packet);
         }
 
-        public bool Finish(int transferId, Action<byte[]> send, out int sent)
+        public bool Finish(int transferId, Action<byte[]> send, out int sent, Func<bool> canSend = null)
         {
             sent = 0;
-            if (transferId != Id || !Ready || !_snapshotWritten ||
-                Interlocked.CompareExchange(ref _closed, 1, 0) != 0)
-                return false;
-
+            if (transferId != Id || !Ready || !_snapshotWritten || _closed != 0 || _finishing || AwaitingAck) return false;
+            // Only a matching ClientLevelLoaded can start the flush. The client
+            // can now accept a replacement manifest if storage failed.
+            Draining = _finishing = true;
             try
             {
-                while (_edits.Count > 0)
+                int packets = 0, bytes = 0;
+                while (_edits.HasPackets)
                 {
-                    send(_edits.Dequeue());
-                    sent++;
+                    if (canSend != null && (packets >= BatchPackets || bytes >= BatchBytes || !canSend()))
+                    {
+                        AwaitingAck = packets != 0;
+                        return false;
+                    }
+                    if (!_edits.TryTake(out var packet)) return false;
+                    send(packet);
+                    sent = ++_sentEdits;
+                    if (_stop.IsCancellationRequested) return false;
+                    ++packets;
+                    bytes += packet.Length;
                 }
+                if (RefreshReason != null || _stop.IsCancellationRequested) return false;
+                sent = _sentEdits;
+                Cancel();
                 return true;
             }
-            finally
+            catch
             {
                 Cancel();
+                throw;
             }
+            finally { _finishing = false; }
+        }
+
+        internal void Acknowledge(int transferId, int sent, bool panelLimit = false)
+        {
+            if (!AwaitingAck || transferId != Id || sent != _sentEdits) return;
+            if (panelLimit) _edits.Fail("pending client panels blocked by a missing revision");
+            AwaitingAck = false;
         }
 
         public void Cancel()
@@ -97,8 +142,8 @@ namespace CS2M.Networking
             _stop.Cancel();
             _tcp?.Dispose();
             _have.TrySetCanceled();
-            _edits.Clear();
-            _queuedBytes = 0;
+            Draining = AwaitingAck = false;
+            _edits.Dispose();
         }
 
         public void AcceptHave(WorldTransferCommand cmd)

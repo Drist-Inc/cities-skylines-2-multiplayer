@@ -43,7 +43,7 @@ namespace CS2M.Helpers
     ///     Optional localhost automation bridge for automated E2E multiplayer testing.
     ///     Completely inactive unless the CS2M_TEST_PIPE environment variable specifies a TCP port.
     /// </summary>
-    internal sealed class TestPipeServer : IDisposable
+    internal sealed partial class TestPipeServer : IDisposable
     {
         private sealed class PendingRequest
         {
@@ -61,6 +61,25 @@ namespace CS2M.Helpers
         private CancellationTokenSource _cts;
 
         public static TestPipeServer Instance { get; private set; }
+
+#if CS2M_TEST_FAULTS
+        private int _skipSession;
+        private int _dropRequestSession = -1;
+        internal bool DropRequest()
+        {
+            if (_dropRequestSession != ToolSyncState.Session) return false;
+            _dropRequestSession = -1;
+            return true;
+        }
+        private long _skipRevision;
+        internal bool DropOnce(long revision)
+        {
+            if (revision <= 0 || _skipSession != ToolSyncState.Session || _skipRevision != revision) return false;
+            _skipRevision = 0;
+            Log.Info($"[TestPipe] Skipped incoming revision {revision}.");
+            return true;
+        }
+#endif
 
         public static void TryStartFromEnvironment()
         {
@@ -183,7 +202,8 @@ namespace CS2M.Helpers
             string verb = parts[0].ToLowerInvariant();
             NetworkInterface net = NetworkInterface.Instance;
 
-            if (verb is "place_tree" or "place_object" or "place_road" or "place_area" or "bulldoze_net")
+            if (verb is "place_tree" or "place_object" or "place_road" or "place_area" or "bulldoze_net"
+                or "test_networks" or "test_areas" or "test_tax" or "test_speed")
             {
                 if (GameManager.instance?.gameMode != GameMode.Game)
                     return "{\"ok\":false,\"error\":\"no city\"}";
@@ -194,6 +214,76 @@ namespace CS2M.Helpers
             {
                 case "ping":
                     return "{\"ok\":true,\"pong\":true}";
+#if CS2M_TEST_FAULTS
+                case "test_tiles":
+                case "test_historical":
+                    return ProbeCity(parts, net);
+                case "test_surface":
+                    return ProbeSurface(parts, net);
+                case "test_buildings":
+                case "test_ground":
+                case "test_zones":
+                case "place_building":
+                case "nearby_buildings":
+                    return ProbeBuildings(parts, net);
+                case "test_skip":
+                case "test_drop_request":
+                case "test_review":
+                case "test_retry":
+                case "test_restore_view":
+                case "test_focus_view":
+                case "test_timeout":
+                case "test_swap_trees":
+                {
+                    if (Environment.GetEnvironmentVariable("CS2M_TEST_DISPOSABLE") != "1" ||
+                        net.LocalPlayer.PlayerType != PlayerType.CLIENT ||
+                        net.LocalPlayer.Username != "TestClient")
+                        return "{\"ok\":false,\"error\":\"requires disposable client\"}";
+                    if (verb is "test_review" or "test_retry" or "test_restore_view" or "test_drop_request" or "test_focus_view")
+                    {
+                        var local = net.LocalPlayer;
+                        if (local.PlayerStatus != PlayerStatus.PLAYING) return "{\"ok\":false}";
+                        var review = local.Review;
+                        var game = World.DefaultGameObjectInjectionWorld;
+                        var cursors = game.GetExistingSystemManaged<PlayerCursorSystem>();
+                        if (verb == "test_focus_view") cursors?.Focus(new float3(-640, 505, -140));
+                        if (verb == "test_drop_request" && local.CanEdit) Instance._dropRequestSession = ToolSyncState.Session;
+                        if (verb == "test_retry") review.Retry(local, game.GetExistingSystemManaged<ToolSyncReplaySystem>());
+                        if (verb == "test_restore_view" && review.View is { } view && cursors?.RestoreView(view) == true)
+                            review.View = null;
+                        var pos = cursors?.RememberView();
+                        var mouse = Game.Input.InputManager.instance.mousePosition;
+                        var camera = game.GetExistingSystemManaged<Game.Rendering.CameraUpdateSystem>()?.gamePlayController;
+                        string edge = $"\"edge\":{Bool(camera != null && camera.edgeScrolling)},\"inside\":{Bool(PlayerCursorSystem.InsideMap(mouse.x, mouse.y, UnityEngine.Screen.width, UnityEngine.Screen.height))}";
+                        string Point(CameraBookmark? p) => p is { } v ? FormattableString.Invariant(
+                            $"[{v.Pivot.x:F2},{v.Pivot.y:F2},{v.Pivot.z:F2},{v.Zoom:F2},{v.Rotation.x:F2},{v.Rotation.y:F2}]") : "null";
+                        return $"{{\"ok\":true,{edge},\"canEdit\":{Bool(local.CanEdit)},\"state\":\"{review.State}\"," +
+                            $"\"count\":{review.Count},\"seq\":{review.First?.ActionSeq ?? 0},\"current\":{Point(pos)},\"saved\":{Point(review.View)}}}";
+                    }
+                    if (verb == "test_timeout" && net.LocalPlayer.PlayerStatus is
+                        PlayerStatus.PLAYING or PlayerStatus.DOWNLOADING_MAP or PlayerStatus.LOADING_MAP)
+                        return $"{{\"ok\":{Bool(net.LocalPlayer.Disconnected(LiteNetLib.DisconnectReason.Timeout))}}}";
+                    if (ToolBusy(net) || net.LocalPlayer.PlayerStatus != PlayerStatus.PLAYING)
+                        return "{\"ok\":false,\"error\":\"busy\"}";
+                    if (verb == "test_skip")
+                    {
+                        Instance._skipSession = ToolSyncState.Session;
+                        Instance._skipRevision = net.LocalPlayer.Construction.ReceivedThrough + 1;
+                        return $"{{\"ok\":true,\"skip\":{Instance._skipRevision}}}";
+                    }
+                    var world = World.DefaultGameObjectInjectionWorld;
+                    var reg = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+                    if (verb != "test_swap_trees" || parts.Length != 3 ||
+                        !ulong.TryParse(parts[1], out ulong a) || !ulong.TryParse(parts[2], out ulong b) ||
+                        a == b || !reg.TryGetEntity(a, out var first) || !reg.TryGetEntity(b, out var second) ||
+                        !world.EntityManager.HasComponent<Game.Objects.Tree>(first) ||
+                        !world.EntityManager.HasComponent<Game.Objects.Tree>(second))
+                        return "{\"ok\":false,\"error\":\"requires two different trees\"}";
+                    reg.RegisterWithExplicitId(first, b);
+                    reg.RegisterWithExplicitId(second, a);
+                    return "{\"ok\":true}";
+                }
+#endif
 
                 case "test_view":
                 {
@@ -331,6 +421,12 @@ namespace CS2M.Helpers
                         Message = msg
                     });
                     return "{\"ok\":true}";
+                }
+
+                case "test_speed":
+                {
+                    var sim = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<SimulationSystem>();
+                    return FormattableString.Invariant($"{{\"ok\":true,\"speed\":{sim.selectedSpeed}}}");
                 }
 
                 case "speed":
@@ -501,20 +597,27 @@ namespace CS2M.Helpers
                 {
                     string cityName = line.Length > 10 ? line.Substring(10) : "CS2M City";
                     World w = World.DefaultGameObjectInjectionWorld;
-                    var city = w?.GetOrCreateSystemManaged<CitySystem>();
-                    var names = w?.GetOrCreateSystemManaged<NameSystem>();
-                    if (city == null || names == null || city.City == Entity.Null) return "{\"ok\":false,\"error\":\"no City/NameSystem\"}";
-                    names.SetCustomName(city.City, cityName);
-                    return $"{{\"ok\":true,\"name\":\"{Escape(names.GetRenderedLabelName(city.City))}\"}}";
+                    var toolbar = w?.GetExistingSystemManaged<ToolbarBottomUISystem>();
+                    if (toolbar == null || ToolBusy(net)) return "{\"ok\":false,\"error\":\"no active city\"}";
+                    HarmonyLib.AccessTools.DeclaredMethod(typeof(ToolbarBottomUISystem), "SetCityName")
+                        .Invoke(toolbar, new object[] { cityName });
+                    goto case "get_city_name";
                 }
 
                 case "get_city_name":
                 {
                     World w = World.DefaultGameObjectInjectionWorld;
-                    var city = w?.GetOrCreateSystemManaged<CitySystem>();
-                    var names = w?.GetOrCreateSystemManaged<NameSystem>();
-                    if (city == null || names == null || city.City == Entity.Null) return "{\"ok\":false,\"error\":\"no City/NameSystem\"}";
-                    return $"{{\"ok\":true,\"name\":\"{Escape(names.GetRenderedLabelName(city.City))}\"}}";
+                    var config = w?.GetExistingSystemManaged<CityConfigurationSystem>();
+                    if (config == null) return "{\"ok\":false,\"error\":\"no active city\"}";
+                    return $"{{\"ok\":true,\"name\":\"{Escape(config.cityName)}\"}}";
+                }
+
+                case "test_tax":
+                {
+                    var tax = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<TaxSystem>();
+                    if (parts.Length == 2 && int.TryParse(parts[1], out int rate) && rate >= 0 && rate <= 20)
+                        tax.TaxRate = rate;
+                    return $"{{\"ok\":true,\"rate\":{tax.TaxRate}}}";
                 }
 
                 case "tax":
@@ -562,60 +665,86 @@ namespace CS2M.Helpers
                     return $"{{\"ok\":true,\"loan\":{loan.CurrentLoan.m_Amount}}}";
                 }
 
+                case "test_areas":
+                {
+                    var world = World.DefaultGameObjectInjectionWorld;
+                    var reg = world.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
+                    var em = world.EntityManager;
+                    var rows = new List<string>();
+                    using var query = em.CreateEntityQuery(ComponentType.ReadOnly<Game.Areas.Node>(),
+                        ComponentType.Exclude<Temp>(), ComponentType.Exclude<Deleted>());
+                    using var all = query.ToEntityArray(Allocator.Temp);
+                    foreach (var e in all)
+                    {
+                        if (!(em.HasComponent<Game.Areas.District>(e) || em.HasComponent<LeisureDistrict>(e))) continue;
+                        var nodes = em.GetBuffer<Game.Areas.Node>(e, true);
+                        reg.TryGetNetId(e, out var id);
+                        string kind = em.HasComponent<LeisureDistrict>(e) ? "park" : "district";
+                        rows.Add($"{{\"kind\":\"{kind}\",\"id\":{id},\"nodes\":{nodes.Length},\"key\":\"{Escape(reg.GetCanonicalKey(e))}\"}}");
+                    }
+                    return $"{{\"ok\":true,\"items\":[{string.Join(",", rows)}]}}";
+                }
+
+                case "test_networks":
                 case "place_road":
                 {
-                    // place_road <x1> <z1> <x2> <z2> [prefabFilter]
+                    // place_road <x1> <z1> <x2> <z2> [exact prefab name]
                     var inv = System.Globalization.CultureInfo.InvariantCulture;
-                    if (parts.Length < 5 ||
-                        !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, inv, out float x1) ||
-                        !float.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out float z1) ||
-                        !float.TryParse(parts[3], System.Globalization.NumberStyles.Float, inv, out float x2) ||
-                        !float.TryParse(parts[4], System.Globalization.NumberStyles.Float, inv, out float z2))
+                    float x1 = 0, z1 = 0, x2 = 0, z2 = 0;
+                    if (verb == "place_road" && (parts.Length < 5 ||
+                        !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, inv, out x1) ||
+                        !float.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out z1) ||
+                        !float.TryParse(parts[3], System.Globalization.NumberStyles.Float, inv, out x2) ||
+                        !float.TryParse(parts[4], System.Globalization.NumberStyles.Float, inv, out z2)))
                     {
-                        return "{\"ok\":false,\"error\":\"usage: place_road <x1> <z1> <x2> <z2> [prefabFilter]\"}";
+                        return "{\"ok\":false,\"error\":\"usage: place_road <x1> <z1> <x2> <z2> [prefab name]\"}";
                     }
 
-                    if (!math.all(math.isfinite(new float4(x1, z1, x2, z2))) ||
-                        math.distancesq(new float2(x1, z1), new float2(x2, z2)) < 0.01f)
+                    if (verb == "place_road" && (!math.all(math.isfinite(new float4(x1, z1, x2, z2))) ||
+                        math.distancesq(new float2(x1, z1), new float2(x2, z2)) < 0.01f))
                         return "{\"ok\":false,\"error\":\"invalid endpoints\"}";
-                    string filter = parts.Length > 5 ? parts[5] : "Alley";
+                    string filter = parts.Length > 5 ? string.Join(" ", parts.Skip(5)) : "Alley";
                     World world = World.DefaultGameObjectInjectionWorld;
                     var em = world.EntityManager;
                     var prefabSys = world.GetOrCreateSystemManaged<PrefabSystem>();
                     var terrain = world.GetOrCreateSystemManaged<TerrainSystem>();
 
-                    // Find matching RoadPrefab entity
+                    // Never substitute an arbitrary road when a test requests a specific network.
+                    var choices = new List<string>();
                     Entity roadPrefabEntity = Entity.Null;
                     string chosenName = "";
-                    using (EntityQuery q = em.CreateEntityQuery(ComponentType.ReadOnly<RoadData>(), ComponentType.ReadOnly<PrefabData>()))
+                    using (EntityQuery q = em.CreateEntityQuery(ComponentType.ReadOnly<NetData>(), ComponentType.ReadOnly<PrefabData>()))
                     using (NativeArray<Entity> prefabs = q.ToEntityArray(Allocator.Temp))
                     {
                         foreach (Entity pe in prefabs)
                         {
+                            if (!(prefabSys.GetPrefab<PrefabBase>(pe) is RoadPrefab or TrackPrefab or
+                                PathwayPrefab or PowerLinePrefab or PipelinePrefab)) continue;
                             string pname = prefabSys.GetPrefabName(pe);
-                            if (roadPrefabEntity == Entity.Null)
+                            if (verb == "test_networks") choices.Add($"\"{Escape(pname)}\"");
+                            if (string.Equals(pname, filter, StringComparison.OrdinalIgnoreCase))
                             {
                                 roadPrefabEntity = pe;
                                 chosenName = pname;
-                            }
-                            if (!string.IsNullOrEmpty(filter) && pname != null &&
-                                pname.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                roadPrefabEntity = pe;
-                                chosenName = pname;
-                                break;
+                                if (verb != "test_networks") break;
                             }
                         }
                     }
 
+                    if (verb == "test_networks")
+                        return $"{{\"ok\":true,\"names\":[{string.Join(",", choices)}]}}";
                     if (roadPrefabEntity == Entity.Null)
                     {
-                        return "{\"ok\":false,\"error\":\"no RoadData prefab found\"}";
+                        return "{\"ok\":false,\"error\":\"no matching network prefab\"}";
                     }
 
                     TerrainHeightData hData = terrain.GetHeightData();
                     float y1 = TerrainUtils.SampleHeight(ref hData, new float3(x1, 0f, z1));
                     float y2 = TerrainUtils.SampleHeight(ref hData, new float3(x2, 0f, z2));
+                    float height = em.HasComponent<PipelineData>(roadPrefabEntity) ||
+                        filter.IndexOf("Cable", StringComparison.OrdinalIgnoreCase) >= 0 ? -10f : 0f;
+                    y1 += height;
+                    y2 += height;
                     float3 p1 = new float3(x1, y1, z1);
                     float3 p2 = new float3(x2, y2, z2);
                     float3 dir = math.normalizesafe(p2 - p1, new float3(0f, 0f, 1f));
@@ -645,7 +774,7 @@ namespace CS2M.Helpers
                             m_Flags = CoursePosFlags.IsLast | CoursePosFlags.FreeHeight
                         },
                         m_Curve = NetUtils.StraightCurve(p1, p2),
-                        m_Elevation = float2.zero,
+                        m_Elevation = new float2(height),
                         m_Length = len,
                         m_FixedIndex = -1
                     });

@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using CS2M.API.Commands;
 using CS2M.Commands.Data.City;
 using CS2M.Systems;
@@ -10,6 +12,7 @@ using Game.Simulation;
 using Game.Tools;
 using Game.UI;
 using Game.UI.InGame;
+using HarmonyLib;
 using Unity.Entities;
 using UnityEngine;
 
@@ -19,29 +22,59 @@ namespace CS2M.Commands.Handler.City
     {
         public TaxRateHandler() { TransactionCmd = false; RelayOnServer = true; }
 
-        protected override void Handle(TaxRateCommand cmd)
-        {
-            var tax = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<TaxSystem>();
-            if (tax == null) return;
+        // The panel completes TaxSystem.Readers before writing the native array,
+        // then refreshes the affected rates, limits and income estimates.
+        private static readonly Action<TaxationUISystem, int> SetTotal =
+            AccessTools.MethodDelegate<Action<TaxationUISystem, int>>(
+                AccessTools.DeclaredMethod(typeof(TaxationUISystem), "SetTaxRate"));
+        private static readonly Action<TaxationUISystem, int, int> SetArea =
+            AccessTools.MethodDelegate<Action<TaxationUISystem, int, int>>(
+                AccessTools.DeclaredMethod(typeof(TaxationUISystem), "SetAreaTaxRate"));
+        private static readonly Action<TaxationUISystem, int, int, int> SetResource =
+            AccessTools.MethodDelegate<Action<TaxationUISystem, int, int, int>>(
+                AccessTools.DeclaredMethod(typeof(TaxationUISystem), "SetResourceTaxRate"));
 
+        internal static bool TryGetTarget(TaxRateCommand cmd, out int area, out int resource)
+        {
+            area = 0;
+            resource = -1;
             switch (cmd.Kind)
             {
+                case TaxChangeKind.Total:
+                    return true;
                 case TaxChangeKind.Area:
-                    tax.SetTaxRate((TaxAreaType)cmd.Key, cmd.Rate);
-                    break;
+                    area = cmd.Key;
+                    return area >= (int)TaxAreaType.Residential && area <= (int)TaxAreaType.Office;
                 case TaxChangeKind.ResidentialJobLevel:
-                    tax.SetResidentialTaxRate(cmd.Key, cmd.Rate);
-                    break;
+                    area = (int)TaxAreaType.Residential;
+                    resource = cmd.Key;
+                    return resource >= 0 && resource < 5;
                 case TaxChangeKind.CommercialResource:
-                    tax.SetCommercialTaxRate((Resource)cmd.ResourceKey, cmd.Rate);
+                    area = (int)TaxAreaType.Commercial;
                     break;
                 case TaxChangeKind.IndustrialResource:
-                    tax.SetIndustrialTaxRate((Resource)cmd.ResourceKey, cmd.Rate);
+                    area = (int)TaxAreaType.Industrial;
                     break;
                 case TaxChangeKind.OfficeResource:
-                    tax.SetOfficeTaxRate((Resource)cmd.ResourceKey, cmd.Rate);
+                    area = (int)TaxAreaType.Office;
                     break;
+                default:
+                    return false;
             }
+
+            if (cmd.ResourceKey <= 0 || cmd.ResourceKey >= (long)Resource.Last) return false;
+            resource = EconomyUtils.GetResourceIndex((Resource)cmd.ResourceKey);
+            return resource >= 0;
+        }
+
+        protected override void Handle(TaxRateCommand cmd)
+        {
+            if (!TryGetTarget(cmd, out int area, out int resource)) return;
+            var panel = World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<TaxationUISystem>();
+            if (panel == null) return;
+            if (cmd.Kind == TaxChangeKind.Total) SetTotal(panel, cmd.Rate);
+            else if (cmd.Kind == TaxChangeKind.Area) SetArea(panel, area, cmd.Rate);
+            else SetResource(panel, resource, area, cmd.Rate);
         }
     }
 
@@ -49,16 +82,20 @@ namespace CS2M.Commands.Handler.City
     {
         public ServiceBudgetHandler() { TransactionCmd = false; RelayOnServer = true; }
 
+        private static readonly Action<ServiceBudgetUISystem, Entity, int> SetBudget =
+            AccessTools.MethodDelegate<Action<ServiceBudgetUISystem, Entity, int>>(
+                AccessTools.DeclaredMethod(typeof(ServiceBudgetUISystem), "SetServiceBudget"));
+
         protected override void Handle(ServiceBudgetCommand cmd)
         {
             World world = World.DefaultGameObjectInjectionWorld;
             var prefabs = world?.GetOrCreateSystemManaged<PrefabTableSystem>();
-            var budget = world?.GetOrCreateSystemManaged<CityServiceBudgetSystem>();
+            var budget = world?.GetExistingSystemManaged<ServiceBudgetUISystem>();
             if (prefabs == null || budget == null) return;
 
             if (prefabs.TryResolvePrefab(cmd.ServicePrefab, out Entity serviceEntity))
             {
-                budget.SetServiceBudget(serviceEntity, cmd.Percentage);
+                SetBudget(budget, serviceEntity, cmd.Percentage);
             }
         }
     }
@@ -67,18 +104,16 @@ namespace CS2M.Commands.Handler.City
     {
         public ServiceFeeHandler() { TransactionCmd = false; RelayOnServer = true; }
 
+        private static readonly Action<ServiceBudgetUISystem, PlayerResource, float> SetFee =
+            AccessTools.MethodDelegate<Action<ServiceBudgetUISystem, PlayerResource, float>>(
+                AccessTools.DeclaredMethod(typeof(ServiceBudgetUISystem), "SetServiceFee"));
+
         protected override void Handle(ServiceFeeCommand cmd)
         {
-            World world = World.DefaultGameObjectInjectionWorld;
-            var citySystem = world?.GetOrCreateSystemManaged<CitySystem>();
-            if (citySystem == null || citySystem.City == Entity.Null) return;
-
-            EntityManager em = world.EntityManager;
-            if (em.HasBuffer<ServiceFee>(citySystem.City))
-            {
-                DynamicBuffer<ServiceFee> fees = em.GetBuffer<ServiceFee>(citySystem.City);
-                ServiceFeeSystem.SetFee((PlayerResource)cmd.Resource, fees, cmd.Amount);
-            }
+            if (cmd.Resource < 0 || cmd.Resource >= (int)PlayerResource.Count ||
+                float.IsNaN(cmd.Amount) || float.IsInfinity(cmd.Amount)) return;
+            var budget = World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<ServiceBudgetUISystem>();
+            if (budget != null) SetFee(budget, (PlayerResource)cmd.Resource, cmd.Amount);
         }
     }
 
@@ -104,26 +139,10 @@ namespace CS2M.Commands.Handler.City
             var devTree = world?.GetOrCreateSystemManaged<DevTreeSystem>();
             if (prefabs == null || devTree == null) return;
 
-            if (prefabs.TryResolvePrefab(cmd.NodePrefab, out Entity nodeEntity))
+            if (prefabs.TryResolvePrefab(cmd.NodePrefab, out Entity nodeEntity) &&
+                world.EntityManager.HasComponent<Game.Prefabs.DevTreeNodeData>(nodeEntity))
             {
                 devTree.Purchase(nodeEntity);
-            }
-        }
-    }
-
-    public class MapTileUnlockHandler : CommandHandler<MapTileUnlockCommand>
-    {
-        public MapTileUnlockHandler() { TransactionCmd = false; RelayOnServer = true; }
-
-        protected override void Handle(MapTileUnlockCommand cmd)
-        {
-            World world = World.DefaultGameObjectInjectionWorld;
-            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-            if (registry == null) return;
-
-            if (registry.TryGetEntity(cmd.TileNetId, out Entity tile))
-            {
-                MapTilePurchaseSystem.UnlockTile(world.EntityManager, tile);
             }
         }
     }
@@ -141,7 +160,9 @@ namespace CS2M.Commands.Handler.City
             var city = world?.GetOrCreateSystemManaged<CitySystem>();
             if (prefabs == null || registry == null || policies == null || city == null) return;
 
-            if (!prefabs.TryResolvePrefab(cmd.PolicyPrefab, out Entity policyEntity))
+            if (float.IsNaN(cmd.Adjustment) || float.IsInfinity(cmd.Adjustment) ||
+                !prefabs.TryResolvePrefab(cmd.PolicyPrefab, out Entity policyEntity) ||
+                !world.EntityManager.HasComponent<Game.Prefabs.PolicyData>(policyEntity))
             {
                 return;
             }
@@ -156,7 +177,7 @@ namespace CS2M.Commands.Handler.City
                 return;
             }
 
-            if (target != Entity.Null)
+            if (target != Entity.Null && !world.EntityManager.HasComponent<Deleted>(target))
             {
                 policies.SetPolicy(target, policyEntity, cmd.Active, cmd.Adjustment);
             }
@@ -170,24 +191,20 @@ namespace CS2M.Commands.Handler.City
         protected override void Handle(CustomNameCommand cmd)
         {
             World world = World.DefaultGameObjectInjectionWorld;
-            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-            var names = world?.GetOrCreateSystemManaged<NameSystem>();
-            var city = world?.GetOrCreateSystemManaged<CitySystem>();
-            if (registry == null || names == null || city == null) return;
-
-            Entity target = Entity.Null;
+            if (world == null) return;
             if (cmd.IsCityTarget)
             {
-                target = city.City;
-            }
-            else if (!registry.TryGetEntity(cmd.TargetNetId, out target))
-            {
+                world.GetOrCreateSystemManaged<CityConfigurationSystem>().cityName = cmd.Name ?? string.Empty;
                 return;
             }
 
-            if (target != Entity.Null)
+            var registry = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+            if (registry != null && registry.TryGetEntity(cmd.TargetNetId, out Entity target) &&
+                !world.EntityManager.HasComponent<Deleted>(target))
             {
-                names.SetCustomName(target, cmd.Name ?? string.Empty);
+                world.GetOrCreateSystemManaged<NameSystem>().SetCustomName(target, cmd.Name ?? string.Empty);
+                if (world.EntityManager.HasComponent<Route>(target))
+                    world.GetExistingSystemManaged<TransportationOverviewUISystem>()?.RequestUpdate();
             }
         }
     }
@@ -196,46 +213,46 @@ namespace CS2M.Commands.Handler.City
     {
         public RouteColorHandler() { TransactionCmd = false; RelayOnServer = true; }
 
+        // Let the game enqueue the route, its vehicles and ColorUpdated together.
+        // Adding components while reading RouteVehicle invalidates its buffer.
+        private static readonly Action<TransportationOverviewUISystem, Entity, Color32> SetLineColor =
+            AccessTools.MethodDelegate<Action<TransportationOverviewUISystem, Entity, Color32>>(
+                AccessTools.DeclaredMethod(typeof(TransportationOverviewUISystem), "SetLineColor"));
+
         protected override void Handle(RouteColorCommand cmd)
         {
             World world = World.DefaultGameObjectInjectionWorld;
-            var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-            if (registry == null || !registry.TryGetEntity(cmd.RouteNetId, out Entity route))
-            {
-                return;
-            }
-
-            EntityManager em = world.EntityManager;
-            var color = new Color32(cmd.R, cmd.G, cmd.B, cmd.A);
-            if (em.HasComponent<Game.Routes.Color>(route))
-            {
-                em.SetComponentData(route, new Game.Routes.Color(color));
-            }
-            else
-            {
-                em.AddComponentData(route, new Game.Routes.Color(color));
-            }
-
-            if (em.HasBuffer<RouteVehicle>(route))
-            {
-                DynamicBuffer<RouteVehicle> vehicles = em.GetBuffer<RouteVehicle>(route);
-                for (int i = 0; i < vehicles.Length; i++)
-                {
-                    Entity v = vehicles[i].m_Vehicle;
-                    if (em.Exists(v))
-                    {
-                        em.AddComponentData(v, new Game.Routes.Color(color));
-                    }
-                }
-            }
-
-            em.AddComponent<Updated>(route);
+            var registry = world?.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+            if (registry == null || !registry.TryGetEntity(cmd.RouteNetId, out Entity route) ||
+                !Injections.RouteInfoColorPatch.CanSetColor(world.EntityManager, route)) return;
+            var overview = world.GetExistingSystemManaged<TransportationOverviewUISystem>();
+            if (overview == null) return;
+            SetLineColor(overview, route, new Color32(cmd.R, cmd.G, cmd.B, cmd.A));
+            var info = world.GetExistingSystemManaged<SelectedInfoUISystem>();
+            if (info?.selectedEntity == route) info.RequestUpdate();
         }
     }
 
     public class ServiceDistrictSyncHandler : CommandHandler<ServiceDistrictSyncCommand>
     {
         public ServiceDistrictSyncHandler() { TransactionCmd = false; RelayOnServer = true; }
+
+        // Null means the sender has no such buffer. An empty list clears it.
+        internal static bool TryResolveDistricts(List<ulong> ids, Func<ulong, Entity> resolve, out Entity[] districts)
+        {
+            districts = null;
+            if (ids == null) return true;
+            var result = new Entity[ids.Count];
+            for (int i = 0; i < result.Length; i++)
+            {
+                if (ids[i] == 0) return false;
+                result[i] = resolve(ids[i]);
+                if (result[i] == Entity.Null) return false;
+            }
+
+            districts = result;
+            return true;
+        }
 
         protected override void Handle(ServiceDistrictSyncCommand cmd)
         {
@@ -247,47 +264,69 @@ namespace CS2M.Commands.Handler.City
             }
 
             EntityManager em = world.EntityManager;
-            if (!em.Exists(target)) return;
+            if (em.HasComponent<Deleted>(target) ||
+                (cmd.DistrictNetIds == null && cmd.OverlayDistrictNetIds == null) ||
+                (cmd.DistrictNetIds != null && !em.HasBuffer<ServiceDistrict>(target)) ||
+                (cmd.OverlayDistrictNetIds != null && !em.HasBuffer<ServiceOverlayDistrict>(target))) return;
 
-            bool changed = false;
-            if (cmd.DistrictNetIds != null && em.HasBuffer<ServiceDistrict>(target))
+            Entity Resolve(ulong id, bool overlay)
+            {
+                if (!registry.TryGetEntity(id, out Entity district) || em.HasComponent<Deleted>(district)) return Entity.Null;
+                bool matches = overlay ? em.HasComponent<OverlayDistrict>(district) : em.HasComponent<District>(district);
+                return matches ? district : Entity.Null;
+            }
+
+            if (!TryResolveDistricts(cmd.DistrictNetIds, id => Resolve(id, false), out Entity[] districts) ||
+                !TryResolveDistricts(cmd.OverlayDistrictNetIds, id => Resolve(id, true), out Entity[] overlays)) return;
+            if (districts != null)
             {
                 DynamicBuffer<ServiceDistrict> buf = em.GetBuffer<ServiceDistrict>(target);
-                buf.Clear();
-                foreach (ulong dId in cmd.DistrictNetIds)
-                {
-                    if (registry.TryGetEntity(dId, out Entity dEnt) && em.Exists(dEnt))
-                    {
-                        buf.Add(new ServiceDistrict(dEnt));
-                    }
-                }
-                changed = true;
+                buf.ResizeUninitialized(districts.Length);
+                for (int i = 0; i < districts.Length; i++) buf[i] = new ServiceDistrict(districts[i]);
             }
 
-            if (cmd.OverlayDistrictNetIds != null && em.HasBuffer<ServiceOverlayDistrict>(target))
+            if (overlays != null)
             {
                 DynamicBuffer<ServiceOverlayDistrict> buf = em.GetBuffer<ServiceOverlayDistrict>(target);
-                buf.Clear();
-                foreach (ulong dId in cmd.OverlayDistrictNetIds)
-                {
-                    if (registry.TryGetEntity(dId, out Entity dEnt) && em.Exists(dEnt))
-                    {
-                        buf.Add(new ServiceOverlayDistrict(dEnt));
-                    }
-                }
-                changed = true;
+                buf.ResizeUninitialized(overlays.Length);
+                for (int i = 0; i < overlays.Length; i++) buf[i] = new ServiceOverlayDistrict(overlays[i]);
             }
 
-            if (changed)
-            {
-                em.AddComponent<Updated>(target);
-            }
+            em.AddComponent<Updated>(target);
+            var info = world.GetExistingSystemManaged<SelectedInfoUISystem>();
+            if (info?.selectedEntity == target) info.RequestUpdate();
+            if (world.GetExistingSystemManaged<ToolSystem>()?.activeTool is SelectionToolSystem selection &&
+                selection.selectionType == SelectionType.ServiceDistrict && selection.selectionOwner == target)
+                selection.requestSelectionUpdate = true;
         }
     }
 
     public class VehicleModelSyncHandler : CommandHandler<VehicleModelSyncCommand>
     {
         public VehicleModelSyncHandler() { TransactionCmd = false; RelayOnServer = true; }
+
+        internal static bool TryResolveModels(List<VehicleModelEntry> entries, Func<NetPrefabKey, Entity> resolve,
+            out (Entity Primary, Entity Secondary)[] models)
+        {
+            models = null;
+            if (entries == null) return false;
+            var result = new (Entity Primary, Entity Secondary)[entries.Count];
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                if (entry == null || (entry.Primary == null && entry.Secondary == null)) return false;
+                // Either slot may intentionally be empty, but an unknown prefab
+                // must not erase a valid model from the previous selection.
+                Entity primary = entry.Primary == null ? Entity.Null : resolve(entry.Primary);
+                Entity secondary = entry.Secondary == null ? Entity.Null : resolve(entry.Secondary);
+                if ((entry.Primary != null && primary == Entity.Null) ||
+                    (entry.Secondary != null && secondary == Entity.Null)) return false;
+                result[i] = (primary, secondary);
+            }
+
+            models = result;
+            return true;
+        }
 
         protected override void Handle(VehicleModelSyncCommand cmd)
         {
@@ -300,21 +339,21 @@ namespace CS2M.Commands.Handler.City
             }
 
             EntityManager em = world.EntityManager;
-            if (!em.Exists(target) || !em.HasBuffer<VehicleModel>(target)) return;
+            if (em.HasComponent<Deleted>(target) || !em.HasBuffer<VehicleModel>(target)) return;
+            Entity Resolve(NetPrefabKey key) => prefabs.TryResolvePrefab(key, out Entity model) &&
+                (em.HasComponent<Game.Prefabs.VehicleData>(model) || em.HasComponent<Game.Prefabs.WorkVehicleData>(model))
+                ? model : Entity.Null;
+            if (!TryResolveModels(cmd.Models, Resolve, out var models)) return;
 
             DynamicBuffer<VehicleModel> buf = em.GetBuffer<VehicleModel>(target);
-            buf.Clear();
-            if (cmd.Models != null)
+            buf.ResizeUninitialized(models.Length);
+            for (int i = 0; i < models.Length; i++)
             {
-                foreach (VehicleModelEntry entry in cmd.Models)
-                {
-                    prefabs.TryResolvePrefab(entry.Primary, out Entity p);
-                    prefabs.TryResolvePrefab(entry.Secondary, out Entity s);
-                    buf.Add(new VehicleModel { m_PrimaryPrefab = p, m_SecondaryPrefab = s });
-                }
+                buf[i] = new VehicleModel { m_PrimaryPrefab = models[i].Primary, m_SecondaryPrefab = models[i].Secondary };
             }
 
-            em.AddComponent<Updated>(target);
+            var info = world.GetExistingSystemManaged<SelectedInfoUISystem>();
+            if (info?.selectedEntity == target) info.RequestUpdate();
         }
     }
 }

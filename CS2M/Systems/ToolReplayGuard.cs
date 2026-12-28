@@ -82,6 +82,8 @@ namespace CS2M.Systems
                     return "Null tool definition";
                 }
 
+                if ((definition.Flags & (uint)Game.Tools.CreationFlags.Permanent) != 0)
+                    return "Permanent definition cannot be replayed as a preview";
                 if (definition.MissingDependency) return "Unregistered tool dependency";
                 if (definition.AttachedPrefab != null)
                 {
@@ -104,6 +106,17 @@ namespace CS2M.Systems
                 if (definition.AreaNodes != null && definition.AreaNodes.Exists(n => n == null ||
                     !IsFinite(n.X) || !IsFinite(n.Y) || !IsFinite(n.Z) || !IsFinite(n.Elevation)))
                     return "Invalid area boundary";
+
+                if (definition.ObjectDef is { } obj && !IsFinite(obj)) return "Invalid object geometry";
+                if (definition.OwnerDef is { } owner && !IsFinite(owner)) return "Invalid owner transform";
+                if (definition.Zoning is { } zone && !IsFinite(zone)) return "Invalid zoning geometry";
+                // GenerateBrushes divides the stroke length by a quarter of the brush size.
+                if (definition.BrushDef is { } brush && (!IsFinite(brush) || brush.Size <= 0 || brush.Time < 0))
+                    return "Invalid brush stroke";
+                // A receipt alone cannot establish which competing brush won.
+                // The author must apply the host's ordered action as well.
+                if (validateDependencies && !cmd.AwaitHost && (definition.Zoning != null || definition.BrushDef != null))
+                    return "Surface editing requires host confirmation";
 
                 if (definition.RouteWaypoints != null)
                 {
@@ -152,6 +165,31 @@ namespace CS2M.Systems
 
             return null;
         }
+
+        private static bool IsFinite(ObjectDefinitionDto o) =>
+            IsFinite(o.PosX) && IsFinite(o.PosY) && IsFinite(o.PosZ) &&
+            IsFinite(o.LocalPosX) && IsFinite(o.LocalPosY) && IsFinite(o.LocalPosZ) &&
+            IsFinite(o.ScaleX) && IsFinite(o.ScaleY) && IsFinite(o.ScaleZ) &&
+            IsFinite(o.RotX) && IsFinite(o.RotY) && IsFinite(o.RotZ) && IsFinite(o.RotW) &&
+            IsFinite(o.LocalRotX) && IsFinite(o.LocalRotY) && IsFinite(o.LocalRotZ) && IsFinite(o.LocalRotW) &&
+            IsFinite(o.Elevation) && IsFinite(o.Intensity) && IsFinite(o.Age);
+
+        private static bool IsFinite(OwnerDefinitionDto o) =>
+            IsFinite(o.PosX) && IsFinite(o.PosY) && IsFinite(o.PosZ) &&
+            IsFinite(o.RotX) && IsFinite(o.RotY) && IsFinite(o.RotZ) && IsFinite(o.RotW);
+
+        private static bool IsFinite(BrushDefinitionDto b) =>
+            IsFinite(b.LineAx) && IsFinite(b.LineAy) && IsFinite(b.LineAz) &&
+            IsFinite(b.LineBx) && IsFinite(b.LineBy) && IsFinite(b.LineBz) &&
+            IsFinite(b.TargetX) && IsFinite(b.TargetY) && IsFinite(b.TargetZ) &&
+            IsFinite(b.StartX) && IsFinite(b.StartY) && IsFinite(b.StartZ) &&
+            IsFinite(b.Angle) && IsFinite(b.Size) && IsFinite(b.Strength) && IsFinite(b.Time);
+
+        private static bool IsFinite(ZoningDto z) =>
+            IsFinite(z.Ax) && IsFinite(z.Ay) && IsFinite(z.Az) &&
+            IsFinite(z.Bx) && IsFinite(z.By) && IsFinite(z.Bz) &&
+            IsFinite(z.Cx) && IsFinite(z.Cy) && IsFinite(z.Cz) &&
+            IsFinite(z.Dx) && IsFinite(z.Dy) && IsFinite(z.Dz);
 
         private static bool IsFinite(NetCourseDto c) =>
             IsFinite(c.Ax) && IsFinite(c.Ay) && IsFinite(c.Az) &&

@@ -4,6 +4,7 @@ using CS2M.API.Networking;
 using CS2M.Commands.Data.Internal;
 using CS2M.Networking;
 using CS2M.Systems;
+using CS2M.Util;
 using Unity.Entities;
 
 namespace CS2M.Commands.Handler.Internal
@@ -32,12 +33,19 @@ namespace CS2M.Commands.Handler.Internal
             if (cmd.RepairId != 0 && (!player.Resync.Checking || cmd.RepairId != player.Resync.Id)) return;
             if (cmd.HistoryExpired)
             {
-                player.Resync.Observe(cmd.RepairId, player.NowMs, false, false, true);
+                // A reply belongs to the requested position. Another replay can
+                // have filled that hole while this response was in flight.
+                if (cmd.Revision != stream.ReceivedThrough) return;
+                if (cmd.RepairId != 0)
+                    player.Resync.Observe(cmd.RepairId, player.NowMs, false, false, true);
+                else if (stream.MarkHistoryExpired(cmd.Revision))
+                    Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
+                        "CS2M.UI.Resync.HistoryExpired".Translate());
                 return;
             }
             stream.Observe(cmd.Revision);
             // Only compare like-for-like snapshots. A receipt can still be in flight.
-            if (stream.ReceivedThrough != cmd.Revision || stream.HasGap || !ToolSyncState.CanCompareWorld ||
+            if (!stream.CanCompare(cmd.Revision) || !ToolSyncState.CanCompareWorld ||
                 ToolSyncState.Outbox.Count != 0 || ToolSyncState.PendingLocalAction != null ||
                 ToolSyncState.PendingClientCreated.Count != 0) return;
 
@@ -71,7 +79,7 @@ namespace CS2M.Commands.Handler.Internal
             if (guard.ConsecutiveMismatches >= 6 && SectorRepair.NeedsAttention && guard.ShouldWarn())
             {
                 Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning,
-                    "City still differs from the host. Use the resync button if any changes are missing.");
+                    "CS2M.UI.Resync.Mismatch".Translate());
             }
         }
     }
@@ -101,35 +109,31 @@ namespace CS2M.Commands.Handler.Internal
                     var journal = NetworkInterface.Instance.Journal;
                     if (player.PlayerStatus != PlayerStatus.PLAYING) return;
                     bool available = journal.TryReplay(cmd.AfterRevision, player.PlayerId, player.JoinedThrough, player.SendConstruction);
+                    if (!available)
+                    {
+                        CommandInternal.Instance.SendToClient(player, new WorldChecksumCommand
+                        {
+                            HistoryExpired = true, RepairId = cmd.RepairId, Revision = cmd.AfterRevision
+                        });
+                        return;
+                    }
                     if (cmd.RepairId > 0)
                     {
-                        if (available && !SectorRepair.CanInspect(NetworkInterface.Instance)) return;
+                        if (!SectorRepair.CanInspect(NetworkInterface.Instance)) return;
                         var registry = World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
                         if (registry == null) return;
-                        var sample = available ? SimulationSyncSystem.SampleWorld(registry) :
-                            new WorldChecksumCommand { HistoryExpired = true };
+                        var sample = SimulationSyncSystem.SampleWorld(registry);
                         sample.RepairId = cmd.RepairId;
                         CommandInternal.Instance.SendToClient(player, sample);
                         return;
                     }
-                    if (available)
-                    {
-                        Log.Info($"[ToolSync] Replayed revisions after {cmd.AfterRevision} through {journal.Revision} for #{player.PlayerId}.");
-                    }
-                    else
-                    {
-                        CommandInternal.Instance.SendToClient(player, new ChatMessageCommand
-                        {
-                            Username = Mod.Name,
-                            Message = "The missing changes are no longer in the host history. Use /resync to reload the city."
-                        });
-                    }
+                    Log.Info($"[ToolSync] Replayed revisions after {cmd.AfterRevision} through {journal.Revision} for #{player.PlayerId}.");
                     return;
                 }
                 if (cmd.Origin is not (ResyncOrigin.Toolbar or ResyncOrigin.Chat) ||
                     player.PlayerStatus != PlayerStatus.PLAYING) return;
                 Log.Info($"[Resync] Player '{player.Username}' (id={player.PlayerId}) requested full world resync. Source={cmd.Origin}, host revision={NetworkInterface.Instance.Journal.Revision}.");
-                Chat.Instance?.PrintGameMessage($"Re-synchronizing world for {player.Username}...");
+                Chat.Instance?.PrintGameMessage("CS2M.UI.Resync.Sending".Translate(player.Username));
                 NetworkInterface.Instance.SendWorldToPlayer(player);
             }
         }

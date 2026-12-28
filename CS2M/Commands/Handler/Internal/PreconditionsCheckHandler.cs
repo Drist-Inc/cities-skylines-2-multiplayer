@@ -64,6 +64,7 @@ namespace CS2M.Commands.Handler.Internal
                 NetworkInterface.Instance.LocalPlayer.SendToClient(peer, new PreconditionsSuccessCommand
                 {
                     AssignedPlayerId = remotePlayer.PlayerId,
+                    CitySession = NetworkInterface.Instance.Journal.SessionId,
                     ServerUsername = NetworkInterface.Instance.LocalPlayer.Username ?? "Host",
                     JoinedPlayerIds = joinedIds,
                     JoinedPlayerNames = joinedNames

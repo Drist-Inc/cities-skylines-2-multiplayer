@@ -13,6 +13,7 @@ using CS2M.Networking;
 using Game;
 using Game.Areas;
 using Game.Common;
+using Game.Input;
 using Game.Net;
 using Game.Prefabs;
 using Game.Routes;
@@ -40,19 +41,64 @@ namespace CS2M.Systems
         public static readonly ConstructionOutbox Outbox = new();
         public static readonly ConstructionHistory History = new();
         public static ToolActionCommand PendingLocalAction;
-        public static Entity PendingServiceDistrictOwner;
+        public static ServiceDistrictSelection PendingServiceDistricts;
         public static readonly LocalConstructionBatches<(Entity entity, string key)> PendingClientCreated = new();
 
         public static bool CanCompareWorld => Incoming.Count == 0 && PendingRemoteAction == null && RemotePreview == null;
 
+        internal const string HostQueueFull = "Host construction queue full";
+
+        // Only uncommitted host requests may be refused. A client must keep
+        // every revision it has already accepted from the host.
+        internal static bool TryQueueHost(ToolActionCommand cmd)
+        {
+            int inCommit = PendingRemoteAction == null ? 0 : 1;
+            if (Incoming.Count + inCommit >= ConstructionOutbox.Capacity) return false;
+            Incoming.Enqueue(cmd);
+            return true;
+        }
+
+        internal static ToolActionCommand LocalAction(string toolName, List<SerializedToolDefinition> definitions, bool awaitHost)
+        {
+            var network = NetworkInterface.Instance;
+            var local = network.LocalPlayer;
+            return new ToolActionCommand
+            {
+                SenderId = local.PlayerId,
+                AwaitHost = awaitHost,
+                BaseRevision = local.PlayerType == PlayerType.CLIENT ? local.Construction.AppliedThrough : network.Journal.Revision,
+                ActionSeq = NextActionSeq++,
+                ToolName = toolName ?? "Unknown",
+                Definitions = definitions
+            };
+        }
+
+        internal static bool QueueLocalRequest(ToolActionCommand cmd, PlayerType type, long now, bool reviewing = false)
+        {
+            if (type != PlayerType.CLIENT && type != PlayerType.SERVER) return false;
+            bool full = type == PlayerType.CLIENT && !reviewing &&
+                Outbox.Count + NetworkInterface.Instance.LocalPlayer.Review.Count >= ConstructionOutbox.Capacity;
+            if (type == PlayerType.SERVER ? !TryQueueHost(cmd) : full || !Outbox.Enqueue(cmd, now))
+            {
+                if (type == PlayerType.CLIENT && Outbox.IsAwaitingRemoval(cmd, now)) return false;
+                string reason = type == PlayerType.SERVER ? HostQueueFull : "Construction queue full";
+                History.Record(cmd, "rejected", reason);
+                if (Guard.ShouldWarn())
+                    Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, $"{reason}. Wait before retrying.");
+                return false;
+            }
+            History.Record(cmd, "pending");
+            return true;
+        }
+
         private static bool _offerInput;
         internal static void OfferInputAfterCommit() => _offerInput = Incoming.Count > 0;
 
-        public static bool ReserveRemoteFrame(bool playing, bool editing = false)
+        public static bool ReserveRemoteFrame(bool playing, bool editing = false, bool drawing = false)
         {
             // A busy peer must not monopolize ToolUpdate for an entire burst.
             // Never interrupt a preview, its cleanup, or a pending commit.
-            bool yield = _offerInput && editing && playing && RemotePreview == null && PendingRemoteAction == null;
+            bool yield = (drawing || (_offerInput && editing)) && playing && RemotePreview == null && PendingRemoteAction == null;
             _offerInput = false;
             if (yield) return RemoteFrame = false;
             RemoteFrame = RemotePreview != null || (playing && Incoming.Count > 0 && Incoming.Peek() is ToolActionCommand);
@@ -72,7 +118,7 @@ namespace CS2M.Systems
             RemoteFrame = false;
             _offerInput = false;
             PendingLocalAction = null;
-            PendingServiceDistrictOwner = Entity.Null;
+            PendingServiceDistricts = null;
             PendingClientCreated.Clear();
         }
     }
@@ -87,7 +133,8 @@ namespace CS2M.Systems
         private PrefabTableSystem _prefabTable;
         private NetworkEntityRegistrySystem _registry;
         private EntityQuery _definitionQuery;
-        private EntityQuery _tempBrushQuery;
+        private EntityQuery _zonePreviews;
+        internal readonly ToolInputOverrides InputOverrides = new();
 
         protected override void OnCreate()
         {
@@ -98,9 +145,9 @@ namespace CS2M.Systems
             _definitionQuery = GetEntityQuery(
                 ComponentType.ReadOnly<CreationDefinition>(),
                 ComponentType.Exclude<Deleted>());
-            _tempBrushQuery = GetEntityQuery(
-                ComponentType.ReadOnly<Brush>(),
-                ComponentType.ReadOnly<Temp>());
+            _zonePreviews = GetEntityQuery(ComponentType.ReadOnly<Game.Zones.Block>(),
+                ComponentType.ReadOnly<Game.Zones.Cell>(), ComponentType.ReadOnly<Temp>(),
+                ComponentType.Exclude<Deleted>());
         }
 
         protected override void OnUpdate()
@@ -110,7 +157,8 @@ namespace CS2M.Systems
                 return;
             }
 
-            if (NetworkInterface.Instance.LocalPlayer.PlayerStatus != PlayerStatus.PLAYING)
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (local.PlayerStatus != PlayerStatus.PLAYING || !local.CanEdit)
             {
                 return;
             }
@@ -118,13 +166,6 @@ namespace CS2M.Systems
             if (_toolSystem == null || _toolSystem.applyMode != ApplyMode.Apply)
             {
                 return;
-            }
-
-            if (_toolSystem.activeTool is SelectionToolSystem selTool &&
-                selTool.selectionType == SelectionType.ServiceDistrict &&
-                selTool.selectionOwner != Entity.Null)
-            {
-                ToolSyncState.PendingServiceDistrictOwner = selTool.selectionOwner;
             }
 
             string toolName = _toolSystem.activeTool?.toolID ?? _toolSystem.activeTool?.GetType().Name ?? "Unknown";
@@ -135,6 +176,13 @@ namespace CS2M.Systems
         {
             var cmd = Capture(toolName);
             if (cmd == null) return 0;
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT &&
+                !ToolSyncState.Outbox.ReserveLocal(cmd))
+            {
+                ToolSyncState.History.Record(cmd, "failed", "Could not reserve local construction");
+                Log.Warn($"[ToolSync] Could not reserve local {toolName} #{cmd.ActionSeq}.");
+                return 0;
+            }
             ToolSyncState.PendingLocalAction = cmd;
             return cmd.Definitions.Count;
         }
@@ -143,12 +191,14 @@ namespace CS2M.Systems
         {
             if (_toolSystem.applyMode != ApplyMode.Apply || _toolSystem.activeTool == null)
                 return false;
-            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT && !ToolSyncState.Outbox.CanQueue)
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (local.CanEdit && (ToolSyncState.PendingLocalAction != null ||
+                (local.PlayerType == PlayerType.CLIENT && !ToolSyncState.Outbox.CanQueue)))
             {
                 if (ToolSyncState.Guard.ShouldWarn())
                     Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, "Construction queue full. Wait for the host before retrying.");
             }
-            else if (RequestAuthoritative(_toolSystem.activeTool.toolID) == 0) return false;
+            else if (local.CanEdit && RequestAuthoritative(_toolSystem.activeTool.toolID) == 0) return false;
             // Same phase and barrier as ToolOutputSystem's ApplyMode.Clear branch.
             World.GetExistingSystemManaged<UpdateSystem>().Update(SystemUpdatePhase.ClearTool);
             _toolSystem.RequireFullUpdate();
@@ -162,9 +212,11 @@ namespace CS2M.Systems
             try
             {
                 var local = NetworkInterface.Instance.LocalPlayer;
-                if (local.PlayerType == PlayerType.NONE || local.PlayerStatus != PlayerStatus.PLAYING) return -1;
+                if (local.PlayerType == PlayerType.NONE || local.PlayerStatus != PlayerStatus.PLAYING || !local.CanEdit) return -1;
                 var cmd = Capture(toolName, constructionOnly: true);
-                if (cmd == null) return 0;
+                // An unchanged zone selection or a missing brush is not a local-only
+                // edit. Clear it without falling through to speculative ApplyTool.
+                if (cmd == null) return _toolSystem.activeTool is ZoneToolSystem or TerrainToolSystem ? -1 : 0;
                 string reason = ToolSyncState.Guard.GetRejection(cmd);
                 if (reason != null)
                 {
@@ -173,21 +225,13 @@ namespace CS2M.Systems
                     if (ToolSyncState.Guard.ShouldWarn())
                         Chat.Instance?.PrintGameMessage(Chat.MessageType.Warning, "Construction cancelled. A target could not be verified.");
                 }
-                else if (local.PlayerType == PlayerType.SERVER)
+                else if (ToolSyncState.QueueLocalRequest(cmd, local.PlayerType, local.NowMs))
                 {
-                    // Serialize both directions through the same preview and commit
-                    // phases. The host cannot overtake an already queued client edit.
-                    ToolSyncState.History.Record(cmd, "pending");
-                    ToolSyncState.Incoming.Enqueue(cmd);
-                    return cmd.Definitions.Count;
-                }
-                else
-                {
-                    if (ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs)) return -1;
-                    ToolSyncState.History.Record(cmd, "pending");
-                    if (!ToolSyncState.Outbox.Enqueue(cmd, local.NowMs)) return -1;
-                    ToolSyncState.Outbox.Pump(local.NowMs, local.SendToServer);
-                    Log.Info($"[ToolSync] Awaiting host before {toolName} #{cmd.ActionSeq}.");
+                    if (local.PlayerType == PlayerType.CLIENT)
+                    {
+                        ToolSyncState.Outbox.Pump(local.NowMs, local.SendToServer);
+                        Log.Info($"[ToolSync] Awaiting host before {toolName} #{cmd.ActionSeq}.");
+                    }
                     return cmd.Definitions.Count;
                 }
             }
@@ -218,6 +262,13 @@ namespace CS2M.Systems
 
         private ToolActionCommand Capture(string toolName, bool constructionOnly = false)
         {
+            if (_toolSystem.activeTool is ZoneToolSystem zoneTool)
+            {
+                if (!constructionOnly) return null;
+                var rows = ZoneCapture.Read(World, _zonePreviews, _prefabTable, zoneTool);
+                if (rows == null || rows.Count == 0) return null;
+                return ToolSyncState.LocalAction(toolName, rows, awaitHost: true);
+            }
             using NativeArray<Entity> entities = _definitionQuery.ToEntityArray(Allocator.Temp);
             if (entities.Length == 0)
             {
@@ -229,7 +280,10 @@ namespace CS2M.Systems
                 bool construction = false;
                 foreach (var e in entities)
                 {
-                    if ((EntityManager.GetComponentData<CreationDefinition>(e).m_Flags & CreationFlags.Delete) != 0 ||
+                    var flags = EntityManager.GetComponentData<CreationDefinition>(e).m_Flags;
+                    if ((flags & CreationFlags.Permanent) != 0) continue;
+                    if ((flags & CreationFlags.Delete) != 0 ||
+                        EntityManager.HasComponent<BrushDefinition>(e) || EntityManager.HasComponent<Zoning>(e) ||
                         EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e) ||
                         EntityManager.HasComponent<Upgraded>(e) || EntityManager.HasBuffer<WaypointDefinition>(e) ||
                         (toolName is "Area Tool" or "AreaTool" && EntityManager.HasBuffer<Game.Areas.Node>(e)))
@@ -241,43 +295,41 @@ namespace CS2M.Systems
                 if (!construction) return null;
             }
 
-            var network = NetworkInterface.Instance;
-            var local = network.LocalPlayer;
-            var cmd = new ToolActionCommand
-            {
-                SenderId = local.PlayerId,
-                AwaitHost = constructionOnly,
-                BaseRevision = local.PlayerType == PlayerType.CLIENT ? local.Construction.AppliedThrough : network.Journal.Revision,
-                ActionSeq = ToolSyncState.NextActionSeq++,
-                ToolName = toolName ?? "Unknown",
-                Definitions = new List<SerializedToolDefinition>(entities.Length)
-            };
+            var local = NetworkInterface.Instance.LocalPlayer;
+            var cmd = ToolSyncState.LocalAction(toolName, new List<SerializedToolDefinition>(entities.Length), constructionOnly);
 
+            int missing = 0;
+            bool hasDelete = false;
             for (int i = 0; i < entities.Length; i++)
             {
                 Entity e = entities[i];
                 SerializedToolDefinition dto = SerializeDefinition(e);
                 if (dto != null)
                 {
+                    if (dto.MissingDeleteDependency) missing++;
+                    if ((dto.Flags & (uint)CreationFlags.Delete) != 0) hasDelete = true;
                     cmd.Definitions.Add(dto);
                 }
             }
 
             if (cmd.Definitions.Count > 0)
             {
-                var referenced = new HashSet<ulong>();
+                HashSet<ulong> referenced = null;
                 void Remember(ulong id, bool includeEndpoints = true)
                 {
-                    if (id != 0 && referenced.Add(id) && _registry.TryGetEntity(id, out var item))
+                    if (id != 0 && (referenced ??= new HashSet<ulong>()).Add(id) && _registry.TryGetEntity(id, out var item))
                     {
                         bool edge = EntityManager.HasComponent<Edge>(item);
+                        bool networkTarget = edge || EntityManager.HasComponent<Game.Net.Node>(item);
+                        var witness = networkTarget ? RoadWitness.Capture(_registry, item) : null;
                         cmd.References.Add(new EntityNetIdBinding
                         {
                             NetId = id,
                             CanonicalKey = _registry.GetCanonicalKey(item),
-                            Detail = edge || EntityManager.HasComponent<Game.Net.Node>(item) ? _registry.Describe(item) : null,
-                            Witness = edge || EntityManager.HasComponent<Game.Net.Node>(item)
-                                ? RoadWitness.Capture(_registry, item) : null
+                            // A witness already covers the junction context. Only a
+                            // demolition receipt or a missing witness needs its exact digest.
+                            Detail = networkTarget && (hasDelete || witness == null) ? _registry.Describe(item) : null,
+                            Witness = witness
                         });
                         // A bulldozer definition often has no NetCourse. Include both
                         // junctions so splitting a neighbouring edge invalidates the click.
@@ -312,7 +364,6 @@ namespace CS2M.Systems
                     ToolSelection.TryUseSelectionRevision(cmd, local.Construction, LiveTarget))
                     Log.Info($"[ToolSync] Fresh {cmd.ToolName} seq={cmd.ActionSeq}, selected at {cmd.BaseRevision}, " +
                              $"applied through {local.Construction.AppliedThrough}, first failure {local.Construction.FailedRevision}.");
-                int missing = cmd.Definitions.FindAll(d => d.MissingDeleteDependency).Count;
                 if (missing > 0)
                     Log.Warn($"[ToolSync] {cmd.ToolName} seq={cmd.ActionSeq} has {missing} unresolved deletion dependencies.");
                 SerializedToolDefinition first = cmd.Definitions[0];
@@ -358,7 +409,9 @@ namespace CS2M.Systems
                 || EntityManager.HasBuffer<Game.Areas.Node>(e) || EntityManager.HasComponent<Upgraded>(e)
                 || EntityManager.HasComponent<BrushDefinition>(e) || EntityManager.HasComponent<Zoning>(e))
             {
-                dto.MissingDependency = (cd.m_Original != Entity.Null && originalNetId == 0) ||
+                dto.MissingDependency = (cd.m_Prefab != Entity.Null && prefabKey == null) ||
+                    (cd.m_SubPrefab != Entity.Null && subPrefabKey == null) ||
+                    (cd.m_Original != Entity.Null && originalNetId == 0) ||
                     (cd.m_Owner != Entity.Null && ownerNetId == 0) ||
                     (cd.m_Attached != Entity.Null && attachedNetId == 0 && attachedPrefab == null);
                 if (deleting) dto.MissingDeleteDependency = originalNetId == 0 || dto.MissingDependency;
@@ -410,6 +463,7 @@ namespace CS2M.Systems
             {
                 OwnerDefinition ow = EntityManager.GetComponentData<OwnerDefinition>(e);
                 _prefabTable.TryGetPrefabKey(ow.m_Prefab, out NetPrefabKey owPrefab);
+                dto.MissingDependency |= ow.m_Prefab != Entity.Null && owPrefab == null;
                 dto.OwnerDef = new OwnerDefinitionDto
                 {
                     Prefab = owPrefab,
@@ -421,17 +475,8 @@ namespace CS2M.Systems
             if (EntityManager.HasComponent<BrushDefinition>(e))
             {
                 BrushDefinition bd = EntityManager.GetComponentData<BrushDefinition>(e);
-                float strength = bd.m_Strength;
-                // TerrainToolSystem.Cancel inverts Temp Brush.m_Strength without negating BrushDefinition
-                if (!_tempBrushQuery.IsEmptyIgnoreFilter)
-                {
-                    using NativeArray<Brush> tempBrushes = _tempBrushQuery.ToComponentDataArray<Brush>(Allocator.Temp);
-                    if (tempBrushes.Length > 0 && tempBrushes[0].m_Strength < 0f && strength > 0f)
-                    {
-                        strength = -strength;
-                    }
-                }
                 _prefabTable.TryGetPrefabKey(bd.m_Tool, out NetPrefabKey toolPrefab);
+                dto.MissingDependency |= bd.m_Tool != Entity.Null && toolPrefab == null;
                 dto.BrushDef = new BrushDefinitionDto
                 {
                     ToolPrefab = toolPrefab,
@@ -439,7 +484,7 @@ namespace CS2M.Systems
                     LineBx = bd.m_Line.b.x, LineBy = bd.m_Line.b.y, LineBz = bd.m_Line.b.z,
                     Angle = bd.m_Angle,
                     Size = bd.m_Size,
-                    Strength = strength,
+                    Strength = InputOverrides.BrushStrength(bd.m_Strength, UnityEngine.Time.frameCount),
                     Time = bd.m_Time,
                     TargetX = bd.m_Target.x, TargetY = bd.m_Target.y, TargetZ = bd.m_Target.z,
                     StartX = bd.m_Start.x, StartY = bd.m_Start.y, StartZ = bd.m_Start.z
@@ -455,7 +500,7 @@ namespace CS2M.Systems
                     Bx = z.m_Position.b.x, By = z.m_Position.b.y, Bz = z.m_Position.b.z,
                     Cx = z.m_Position.c.x, Cy = z.m_Position.c.y, Cz = z.m_Position.c.z,
                     Dx = z.m_Position.d.x, Dy = z.m_Position.d.y, Dz = z.m_Position.d.z,
-                    Flags = (uint)z.m_Flags
+                    Flags = InputOverrides.ZoneFlags((uint)z.m_Flags, UnityEngine.Time.frameCount)
                 };
             }
 
@@ -545,6 +590,58 @@ namespace CS2M.Systems
         }
     }
 
+    // On the first secondary click the game changes the Temp cells or brushes
+    // in place. The definitions still describe the primary preview until the
+    // next ToolOutputBarrier. Subsequent drag frames carry their own sign/flags.
+    internal sealed class ToolInputOverrides
+    {
+        internal int? DezoneFrame;
+        internal int? InvertBrushFrame;
+
+        internal uint ZoneFlags(uint flags, int frame) => DezoneFrame == frame
+            ? (flags & ~(uint)ZoningFlags.Zone) | (uint)(ZoningFlags.Dezone | ZoningFlags.Overwrite)
+            : flags;
+
+        internal float BrushStrength(float strength, int frame) =>
+            InvertBrushFrame == frame ? -strength : strength;
+    }
+
+    [HarmonyPatch(typeof(ZoneToolSystem), "SetZoneType")]
+    internal static class DezonePatch
+    {
+        private static void Postfix(ZoneToolSystem __instance)
+        {
+            if (__instance.applyMode != ApplyMode.Apply || !CityPatchGuard.ShouldSend()) return;
+            var capture = __instance.World.GetExistingSystemManaged<ToolSyncCaptureSystem>();
+            if (capture != null) capture.InputOverrides.DezoneFrame = UnityEngine.Time.frameCount;
+        }
+    }
+
+    [HarmonyPatch(typeof(ToolBaseSystem), "InvertBrushes")]
+    internal static class InvertBrushesPatch
+    {
+        private static void Postfix(ToolBaseSystem __instance)
+        {
+            if (__instance.applyMode != ApplyMode.Apply || !CityPatchGuard.ShouldSend()) return;
+            var capture = __instance.World.GetExistingSystemManaged<ToolSyncCaptureSystem>();
+            if (capture != null) capture.InputOverrides.InvertBrushFrame = UnityEngine.Time.frameCount;
+        }
+    }
+
+    // SelectionToolSystem schedules the district buffer update and then uses
+    // ApplyMode.Clear. It never enters ApplyTool. Snapshot before scheduling,
+    // and only publish a changed selection after ToolOutputBarrier has run.
+    [HarmonyPatch(typeof(SelectionToolSystem), "UpdateServiceDistricts")]
+    internal static class ServiceDistrictSelectionPatch
+    {
+        private static void Prefix(SelectionToolSystem __instance)
+        {
+            if (!CityPatchGuard.ShouldSend() || __instance.selectionType != SelectionType.ServiceDistrict) return;
+            ToolSyncState.PendingServiceDistricts ??=
+                ServiceDistrictSelection.Capture(__instance.World.EntityManager, __instance.selectionOwner);
+        }
+    }
+
     // Queue the edit before the host or client creates or removes any entities.
     // A refusal leaves no speculative objects. Remote replay invokes
     // ApplyTool directly and cannot produce another request.
@@ -603,11 +700,11 @@ namespace CS2M.Systems
                 return;
             }
 
-            if (ToolSyncState.PendingServiceDistrictOwner != Entity.Null)
+            if (ToolSyncState.PendingServiceDistricts is { } before)
             {
-                Entity owner = ToolSyncState.PendingServiceDistrictOwner;
-                ToolSyncState.PendingServiceDistrictOwner = Entity.Null;
-                CityPatchGuard.BroadcastServiceDistricts(owner);
+                ToolSyncState.PendingServiceDistricts = null;
+                if (CityPatchGuard.ShouldSend() && before.ChangedTo(ServiceDistrictSelection.Capture(EntityManager, before.Owner)))
+                    CityPatchGuard.BroadcastServiceDistricts(before.Owner);
             }
 
             ToolActionCommand pending = ToolSyncState.PendingLocalAction;
@@ -617,6 +714,12 @@ namespace CS2M.Systems
             }
 
             ToolSyncState.PendingLocalAction = null;
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (local.PlayerType == PlayerType.CLIENT && !ToolSyncState.Outbox.CommitLocal(pending))
+            {
+                Log.Warn($"[ToolSync] Lost reservation for local {pending.ToolName} #{pending.ActionSeq}.");
+                return;
+            }
             if (!Command.IsMultiplayerActive)
             {
                 return;
@@ -624,7 +727,7 @@ namespace CS2M.Systems
 
             var created = _registry.CollectCreated();
 
-            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
+            if (local.PlayerType == PlayerType.SERVER)
             {
                 pending.AssignedBindings = new List<EntityNetIdBinding>(created.Count);
                 foreach (var (e, key) in created)
@@ -642,16 +745,9 @@ namespace CS2M.Systems
                 ToolSyncState.History.Record(pending, "applied");
                 Log.Debug($"[ToolSync] Server broadcast {pending.ToolName} seq={pending.ActionSeq} with {pending.AssignedBindings.Count} NetId bindings.");
             }
-            else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
+            else if (local.PlayerType == PlayerType.CLIENT)
             {
                 ToolSyncState.PendingClientCreated.Add(pending.ActionSeq, created);
-                var local = NetworkInterface.Instance.LocalPlayer;
-                if (!ToolSyncState.Outbox.Enqueue(pending, local.NowMs))
-                {
-                    ToolSyncState.PendingClientCreated.Take(pending.ActionSeq);
-                    Log.Warn($"[ToolSync] Construction queue full at #{pending.ActionSeq}.");
-                    return;
-                }
                 ToolSyncState.History.Record(pending, "pending");
                 ToolSyncState.Outbox.Pump(local.NowMs, local.SendToServer);
                 Log.Debug($"[ToolSync] Client sent {pending.ToolName} seq={pending.ActionSeq} ({created.Count} local entities awaiting NetId bind).");
@@ -664,12 +760,25 @@ namespace CS2M.Systems
     [HarmonyPatch(typeof(ToolSystem), "ToolUpdate")]
     internal static class RemoteToolFramePatch
     {
+        private static readonly Func<ToolBaseSystem, IProxyAction> Primary =
+            AccessTools.MethodDelegate<Func<ToolBaseSystem, IProxyAction>>(AccessTools.PropertyGetter(typeof(ToolBaseSystem), "applyAction"));
+        private static readonly Func<ToolBaseSystem, IProxyAction> Secondary =
+            AccessTools.MethodDelegate<Func<ToolBaseSystem, IProxyAction>>(AccessTools.PropertyGetter(typeof(ToolBaseSystem), "secondaryApplyAction"));
+
+        // The native tools switch modes on the release frame. Skipping that
+        // frame can leave a brush painting after the button was released.
+        private static bool Active(IProxyAction action) => action != null &&
+            (action.IsPressed() || action.WasPressedThisFrame() || action.WasReleasedThisFrame());
+
         private static bool Prefix(ToolSystem __instance)
         {
             if (ToolSyncState.Incoming.Count == 0 && ToolSyncState.RemotePreview == null) return true;
+            var tool = __instance.activeTool;
+            var local = NetworkInterface.Instance.LocalPlayer;
+            bool drawing = local.CanEdit && (tool is ZoneToolSystem or TerrainToolSystem) && (Active(Primary(tool)) || Active(Secondary(tool)));
             return !ToolSyncState.ReserveRemoteFrame(
-                NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.PLAYING,
-                __instance.activeTool != null && __instance.activeTool is not DefaultToolSystem);
+                local.PlayerStatus == PlayerStatus.PLAYING,
+                local.CanEdit && tool != null && tool is not DefaultToolSystem, drawing);
         }
     }
 
@@ -729,6 +838,7 @@ namespace CS2M.Systems
                 if (!network.LocalPlayer.Construction.Accept(cmd.Revision)) return;
                 if (cmd.SenderId == network.LocalPlayer.PlayerId)
                     ToolSyncState.Outbox.MarkReceived(cmd.ActionSeq);
+                ToolSyncState.Incoming.Enqueue(cmd);
             }
             else
             {
@@ -744,27 +854,21 @@ namespace CS2M.Systems
                 cmd.Revision = 0;
                 cmd.AssignedBindings = null;
                 cmd.Decorations = null;
+                if (!ToolSyncState.TryQueueHost(cmd))
+                {
+                    Decide(cmd, ConstructionResult.Rejected, ToolSyncState.HostQueueFull);
+                    return;
+                }
             }
-            ToolSyncState.Incoming.Enqueue(cmd);
             ToolSyncState.History.Record(cmd, "pending");
         }
 
         public void EnqueueBindings(EntityNetIdBindCommand cmd)
         {
             var local = NetworkInterface.Instance.LocalPlayer;
-            if (cmd == null || local.PlayerType != PlayerType.CLIENT) return;
-            if (cmd.Result == ConstructionResult.Applied)
-            {
-                if (!local.Construction.Accept(cmd.Revision)) return;
-                ToolSyncState.Outbox.Acknowledge(cmd.ActionSeq);
-            }
-            else if (cmd.Revision != 0) return;
-            else if (cmd.Result == ConstructionResult.AlreadyRemoved)
-            {
-                if (!ToolSyncState.Outbox.Acknowledge(cmd.ActionSeq)) return;
-            }
-            else if (cmd.Result != ConstructionResult.Rejected ||
-                     !ToolSyncState.Outbox.Reject(cmd.ActionSeq, local.NowMs, cmd.Reason)) return;
+            if (local.PlayerType != PlayerType.CLIENT ||
+                !ToolSyncState.Outbox.AcceptReceipt(cmd, local.Construction, local.NowMs)) return;
+            ToolSyncState.PendingClientCreated.Received(cmd.ActionSeq);
             ToolSyncState.Incoming.Enqueue(cmd);
         }
 
@@ -804,8 +908,13 @@ namespace CS2M.Systems
                     Log.Error($"[ToolSync] Receipt failed seq={bind.ActionSeq}", ex);
                     FinishReceipt(bind, "failed", "Could not bind receipt");
                 }
+                finally
+                {
+                    ToolSyncState.Outbox.Acknowledge(bind.ActionSeq);
+                }
             }
 
+            if (!reserved && ToolSyncState.RemotePreview == null) _previewGate.Reset();
             if (!reserved || queue.Count == 0 || ToolSyncState.PendingRemoteAction != null) return;
 
             var cmd = (ToolActionCommand)queue.Peek();
@@ -1146,9 +1255,22 @@ namespace CS2M.Systems
         private bool CanResolve(ulong id) =>
             id == 0 || (_registry.TryGetEntity(id, out Entity entity) && IsLive(entity));
 
-        private bool CanResolve(NetPrefabKey key) =>
-            key == null || (_prefabTable.TryResolvePrefab(key, out Entity entity) &&
-                            IsLive(entity) && EntityManager.HasComponent<PrefabData>(entity));
+        private bool CanResolve(NetPrefabKey key) => CanResolve(key, out _);
+
+        private bool CanResolve(NetPrefabKey key, out Entity entity)
+        {
+            entity = Entity.Null;
+            return key == null || (_prefabTable.TryResolvePrefab(key, out entity) &&
+                IsLive(entity) && EntityManager.HasComponent<PrefabData>(entity));
+        }
+
+        private Entity OriginalPrefab(ulong id)
+        {
+            if (!_registry.TryGetEntity(id, out Entity original) || !EntityManager.HasComponent<PrefabRef>(original))
+                return Entity.Null;
+            var source = EntityManager.GetComponentData<PrefabRef>(original).m_Prefab;
+            return IsLive(source) && EntityManager.HasComponent<PrefabData>(source) ? source : Entity.Null;
+        }
 
         private bool ValidRoute(SerializedToolDefinition dto)
         {
@@ -1183,7 +1305,7 @@ namespace CS2M.Systems
 
         // Check the whole batch before changing the local preview. Check it again
         // before ApplyTool because the simulation ran between the two frames.
-        private string ValidateReferences(ToolActionCommand cmd)
+        internal string ValidateReferences(ToolActionCommand cmd)
         {
             if (cmd.References != null)
             {
@@ -1211,12 +1333,27 @@ namespace CS2M.Systems
                      !EntityManager.HasComponent<PrefabRef>(victim)))
                     return $"Unsafe demolition target #{dto.OriginalNetId}";
                 if (!ToolExtras.CanResolve(dto.Extras, _prefabTable)) return "Unresolved tool component prefab";
-                if (!CanResolve(dto.Prefab) || !CanResolve(dto.SubPrefab) || !CanResolve(dto.AttachedPrefab) ||
+                if (!CanResolve(dto.Prefab, out var prefab) || !CanResolve(dto.SubPrefab) || !CanResolve(dto.AttachedPrefab) ||
                     !CanResolve(dto.OwnerDef?.Prefab) || !CanResolve(dto.BrushDef?.ToolPrefab))
                     return "Unresolved tool prefab";
 
                 if (!CanResolve(dto.OriginalNetId) || !CanResolve(dto.OwnerNetId) || !CanResolve(dto.AttachedNetId))
                     return "Missing or deleted tool target";
+
+                // GenerateZones reads the supplied prefab even for dezoning.
+                // GenerateBrushes and GenerateAreas can read the original's prefab instead.
+                if (dto.Zoning != null && !EntityManager.HasComponent<ZoneData>(prefab))
+                    return "Invalid zoning prefab";
+                if (dto.BrushDef != null && !EntityManager.HasComponent<BrushData>(
+                        dto.OriginalNetId != 0 ? OriginalPrefab(dto.OriginalNetId) : prefab))
+                    return "Invalid brush prefab";
+                if (dto.AreaNodes != null && !EntityManager.HasComponent<AreaData>(
+                        dto.OriginalNetId != 0 && (dto.Flags & (uint)CreationFlags.Replace) == 0
+                            ? OriginalPrefab(dto.OriginalNetId) : prefab))
+                    return "Invalid area prefab";
+                if (dto.ObjectDef != null && !EntityManager.HasComponent<ObjectData>(prefab) &&
+                    !EntityManager.HasComponent<ObjectData>(OriginalPrefab(dto.OriginalNetId)))
+                    return "Invalid object prefab";
 
                 if (dto.RouteWaypoints != null && !ValidRoute(dto))
                     return "Unresolved route or waypoint";
@@ -1239,8 +1376,7 @@ namespace CS2M.Systems
                         return "Invalid original network prefab";
                 }
 
-                if (dto.Prefab != null && (!_prefabTable.TryResolvePrefab(dto.Prefab, out Entity prefab) ||
-                    !EntityManager.HasComponent<NetData>(prefab)))
+                if (dto.Prefab != null && !EntityManager.HasComponent<NetData>(prefab))
                     return "Invalid network prefab";
             }
             return null;
@@ -1406,7 +1542,7 @@ namespace CS2M.Systems
             }
 
             ToolExtras.Spawn(EntityManager, e, _prefabTable, dto.Extras);
-            if (dto.AreaNodes != null && dto.AreaNodes.Count > 0)
+            if (dto.AreaNodes != null)
             {
                 DynamicBuffer<Game.Areas.Node> buf = EntityManager.AddBuffer<Game.Areas.Node>(e);
                 foreach (AreaNodeDto n in dto.AreaNodes)

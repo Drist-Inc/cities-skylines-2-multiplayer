@@ -13,6 +13,49 @@ namespace CS2M.Test
     public sealed class ConstructionRecoveryTests
     {
         [Test]
+        public void SamePositionUpgradeOrChangedRoadEndpointStillTriggersRecovery()
+        {
+            SectorRecord Road(string prefab, ulong end, float x)
+            {
+                var row = new SectorRecord
+                {
+                    Id = 14, X = x, Detail = "road", Curve = new float[12],
+                    Key = ToolBindingMatcher.PositionKey("2|e8,0|" + prefab, (int)Math.Round(x * 100f), 0, 0),
+                    Links = new ulong[] { 70, end }
+                };
+                row.Fingerprint = SectorPrecision.Fingerprint(row, prefab);
+                return row;
+            }
+
+            var local = Road("RoadPrefab:Small", 72, 0.049f);
+            var moved = Road("RoadPrefab:Small", 72, 0.051f);
+            var upgrade = Road("RoadPrefab:Wide", 72, local.X);
+            var reconnected = Road("RoadPrefab:Small", 75, local.X);
+            Assert.That(SectorPrecision.Classify(local, moved), Is.EqualTo(SectorPrecision.Rounding));
+            Assert.That(SectorRepair.IsMaterialChange(local, moved), Is.False);
+            Assert.That(SectorRepair.IsMaterialChange(local, upgrade), Is.True);
+            Assert.That(SectorRepair.IsMaterialChange(local, reconnected), Is.True);
+        }
+
+        [Test]
+        public void LateOrDuplicateSectorResponsesCannotAdvanceAnotherRequest()
+        {
+            var request = new SectorCommand { Survey = 4, Revision = 8, Page = 2, WorldHash = 9 };
+            var reply = new SectorCommand { Reply = true, Survey = 4, Revision = 8, Page = 2, WorldHash = 9 };
+            Assert.That(SectorRepair.AcceptsReply(request, reply, 10, 0), Is.False);
+            Assert.That(SectorRepair.AcceptsReply(request, reply, 100, 100), Is.True);
+            Assert.That(SectorRepair.AcceptsReply(request, reply, 101, 100), Is.False);
+            request.Page++;
+            Assert.That(SectorRepair.AcceptsReply(request, reply, 102, 200), Is.False);
+            request.Page--;
+            request.Survey++;
+            Assert.That(SectorRepair.AcceptsReply(request, reply, 102, 200), Is.False);
+            request.Survey--;
+            request.Revision++;
+            Assert.That(SectorRepair.AcceptsReply(request, reply, 102, 200), Is.False);
+        }
+
+        [Test]
         public void HistoryKeepsTheLastHundredAcrossResyncWithoutDuplicatingConfirmations()
         {
             var history = new ConstructionHistory();

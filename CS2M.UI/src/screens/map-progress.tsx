@@ -14,8 +14,41 @@ const downloadTransport = bindValue<string>(mod.id, "DownloadTransport", "");
 const repairDone = bindValue<number>(mod.id, "RepairDone", 0);
 const repairTotal = bindValue<number>(mod.id, "RepairTotal", 0);
 
+const phases = ["Host", "Cache", "Network", "Map", "Simulation"] as const;
+type Phase = typeof phases[number];
+type TransferDetails = Record<Lowercase<Phase>, number> & {
+    phase: Phase | "Idle" | "Summary";
+    cachedBytes: number;
+    payloadBytes: number;
+    verifiedRate: number;
+    editsDone: number;
+    editsTotal: number;
+};
+const transferDetails = bindValue<TransferDetails | null>(mod.id, "TransferDetails", null);
+
 const duration = (seconds: number) => Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 const mib = (bytes: number) => <LocalizedNumber value={bytes / 1048576} unit={Unit.FloatSingleFraction} signed={false}/>;
+
+function Timings({details}: {details: TransferDetails}) {
+    const active = details.phase === "Summary" ? phases.length : phases.findIndex(phase => phase === details.phase);
+    return <div className={styles.timings}>
+        {phases.slice(0, active + 1).map((phase, index) => {
+            const ms = details[phase.toLowerCase() as Lowercase<Phase>];
+            const bytes = phase === "Cache" && active > index ? details.cachedBytes :
+                phase === "Network" ? details.payloadBytes : null;
+            return <div className={styles.row} key={phase}>
+                <span className={index === active ? styles.current : undefined}>
+                    <LocalizedString id={"CS2M.UI.Transfer.time" + phase}/>
+                </span>
+                {bytes !== null && <span className={styles.bytes}>{mib(bytes)} MiB</span>}
+                <span className={styles.elapsed}>
+                    <LocalizedNumber value={ms / 1000} unit={Unit.FloatSingleFraction} signed={false}/>
+                    {" "}<LocalizedString id="CS2M.UI.Transfer.seconds"/>
+                </span>
+            </div>;
+        })}
+    </div>;
+}
 
 function MapProgress() {
     const status = useValue(playerStatus);
@@ -27,12 +60,22 @@ function MapProgress() {
     const transport = useValue(downloadTransport);
     const checked = useValue(repairDone);
     const targets = useValue(repairTotal);
+    const details = useValue(transferDetails);
+    const verifiedRate = details?.phase === "Network" ? details.verifiedRate : speed;
+    const summary = status === "PLAYING" && !wait && details?.phase === "Summary";
+    const starting = status === "PLAYING" && !wait && details?.phase === "Simulation";
+    const applying = starting && details.editsTotal > 0 && details.editsDone < details.editsTotal;
+    const showTimes = status !== "PLAYING" || starting || summary || (stage === "prepare" && details?.phase === "Host");
     const total = done + remaining;
     const downloading = status === "DOWNLOADING_MAP" && stage === "" && total > 0;
     const repairing = status === "PLAYING" && stage === "repair" && targets > 0 && checked <= targets;
     let title: string;
     switch (status) {
         case "PLAYING":
+            if (summary || starting) {
+                title = summary ? "CS2M.UI.Transfer.ready" : "CS2M.UI.Transfer.sync";
+                break;
+            }
             if (!(wait > 0)) return null;
             title = stage === "repair" || stage === "fallback" || stage === "verified" ?
                 "CS2M.UI.Transfer." + stage : "CS2M.UI.Transfer.prepare";
@@ -54,16 +97,18 @@ function MapProgress() {
             return null;
     }
 
-    const progress = downloading ? 100 * done / total : repairing ? 100 * checked / targets : null;
+    const progress = downloading ? 100 * done / total : repairing ? 100 * checked / targets :
+        applying ? 100 * details.editsDone / details.editsTotal : null;
     return (
         <div className={styles.layer}>
             <div className={styles.panel} role="status">
                 <div className={styles.row}>
                     <span><LocalizedString id={title}/></span>
                     {repairing && <span>{`${checked} / ${targets}`}</span>}
+                    {applying && <span>{`${details.editsDone} / ${details.editsTotal}`}</span>}
                     {progress !== null && <span className={styles.percent}>{`${Math.floor(progress)}%`}</span>}
                 </div>
-                {progress === null && stage !== "verified" && stage !== "fallback" &&
+                {progress === null && !summary && stage !== "verified" && stage !== "fallback" &&
                     <div className={styles.track}><div className={styles.waiting}/></div>}
                 {progress !== null &&
                     <div className={styles.track} role="progressbar" aria-valuenow={Math.floor(progress)}>
@@ -74,8 +119,14 @@ function MapProgress() {
                         <span>{mib(done)} / {mib(total)} MiB</span>
                         {transport && <span>{transport}</span>}
                         {speed > 0 && <span>{mib(speed)} MiB/s</span>}
-                        {speed > 0 && remaining > 0 && <span>{`≈ ${duration(Math.ceil(remaining / speed))}`}</span>}
+                        {verifiedRate > 0 && remaining > 0 && <span>{`≈ ${duration(Math.ceil(remaining / verifiedRate))}`}</span>}
                     </div>}
+                {downloading && remaining > 0 &&
+                    <div className={styles.row}>
+                        <span><LocalizedString id="CS2M.UI.Transfer.remaining"/></span>
+                        <span>{mib(remaining)} MiB</span>
+                    </div>}
+                {showTimes && details && details.phase !== "Idle" && <Timings details={details}/>}
             </div>
         </div>
     );

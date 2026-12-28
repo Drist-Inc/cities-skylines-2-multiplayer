@@ -188,17 +188,23 @@ namespace CS2M.Test
             };
             try
             {
-                // A random free UDP port can still be in use by another TCP connection.
-                // Reserve the TCP side first and start UDP on the same numeric port.
+                // The ephemeral allocator may return a whole run of ports
+                // excluded by the other protocol on Windows. Use independent
+                // loopback candidates and hold TCP while LiteNetLib binds UDP.
                 bool started = false;
-                for (int attempt = 0; attempt < 8 && !started; ++attempt)
+                var ports = new Random();
+                for (int attempt = 0; attempt < 16 && !started; ++attempt)
                 {
-                    var reservation = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
-                    reservation.Start();
+                    int port = ports.Next(16000, 46000);
+                    var reservation = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
                     try
                     {
-                        started = host.Start(IPAddress.Loopback, IPAddress.IPv6Loopback,
-                            ((IPEndPoint)reservation.LocalEndpoint).Port);
+                        try { reservation.Start(); }
+                        catch (SocketException e) when (e.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+                        {
+                            continue;
+                        }
+                        started = host.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, port);
                     }
                     finally { reservation.Stop(); }
                 }

@@ -78,3 +78,35 @@ test("repair progress never leaks into fallback, success or the next download", 
     assert.equal(render({PlayerStatus: "INACTIVE"}), "game");
     assert.equal(render({PlayerStatus: "PLAYING", ResyncWaitSeconds: 0, DownloadStage: "repair"}), "game");
 });
+
+test("full resync shows host wait, reused bytes, network payload and remaining snapshot data separately", () => {
+    const render = fixture();
+    const mib = 1024 * 1024;
+    const details = phase => ({phase, host: 1200, cache: 500, network: 1700, map: 4400, simulation: 600,
+        cachedBytes: 4 * mib, payloadBytes: 0.5 * mib, verifiedRate: 2 * mib,
+        editsDone: 0, editsTotal: 0});
+    const wait = render({PlayerStatus: "PLAYING", ResyncWaitSeconds: 25,
+        DownloadStage: "prepare", TransferDetails: details("Host")});
+    assert.match(wait, /Transfer.prepare.*timeHost.*1.2/);
+    assert.doesNotMatch(wait, /timeCache|MiB/);
+    const cache = render({PlayerStatus: "DOWNLOADING_MAP", ResyncWaitSeconds: 0,
+        DownloadStage: "cache", TransferDetails: details("Cache")});
+    assert.match(cache, /timeHost.*timeCache.*0.5/);
+    assert.doesNotMatch(cache, /MiB|timeNetwork/);
+    const transfer = render({DownloadStage: "", DownloadDone: 6 * mib, DownloadRemaining: 2 * mib, DownloadSpeed: mib / 2,
+        TransferDetails: details("Network")});
+    assert.match(transfer, /75%.*0.5 MiB\/s.*0:01.*remaining.*2.0 MiB.*timeCache.*4.0 MiB.*timeNetwork.*0.5 MiB.*1.7/);
+    const loading = render({PlayerStatus: "LOADING_MAP", TransferDetails: details("Map")});
+    assert.match(loading, /timeMap.*4.4/);
+    assert.doesNotMatch(loading, /remaining|timeSimulation/);
+    const starting = render({PlayerStatus: "PLAYING", TransferDetails: details("Simulation")});
+    assert.match(starting, /timeSimulation.*0.6/);
+    assert.doesNotMatch(starting, /progressbar|NaN|%/);
+    const replay = render({TransferDetails: {...details("Simulation"), editsDone: 17, editsTotal: 20}});
+    assert.match(replay, /Transfer.sync.*17 \/ 20.*85%.*progressbar/);
+    const complete = render({TransferDetails: details("Summary")});
+    assert.match(complete, /Transfer.ready.*timeHost.*timeSimulation.*0.6/);
+    assert.doesNotMatch(complete, /remaining|progressbar/);
+    assert.doesNotMatch(render({ResyncWaitSeconds: 20, DownloadStage: "repair"}), /timeHost|MiB|Transfer.ready/);
+    assert.equal(render({TransferDetails: details("Idle"), ResyncWaitSeconds: 0}), "game");
+});

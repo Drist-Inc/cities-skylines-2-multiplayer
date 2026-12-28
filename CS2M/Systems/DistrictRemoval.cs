@@ -123,7 +123,7 @@ namespace CS2M.Systems
             var net = NetworkInterface.Instance;
             var local = net.LocalPlayer;
             var registry = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
-            if (!CityPatchGuard.ShouldSend() || registry == null || !registry.TryGetNetId(target, out ulong id))
+            if (!local.CanEdit || !CityPatchGuard.ShouldSend() || registry == null || !registry.TryGetNetId(target, out ulong id))
                 return false;
             string detail = Detail(world.EntityManager, registry, target, mode);
             if (string.IsNullOrEmpty(detail)) return false;
@@ -142,10 +142,7 @@ namespace CS2M.Systems
             if (!Valid(cmd)) return false;
             if (local.PlayerType == PlayerType.CLIENT && registry.TryGetEntity(id, out var bound) && bound == target)
                 ToolSelection.TryUsePanelRevision(cmd, local.Construction);
-            if (ToolSyncState.Outbox.IsAwaitingRemoval(cmd, local.NowMs)) return false;
-            if (local.PlayerType == PlayerType.SERVER) ToolSyncState.Incoming.Enqueue(cmd);
-            else if (!ToolSyncState.Outbox.Enqueue(cmd, local.NowMs)) return false;
-            ToolSyncState.History.Record(cmd, "pending");
+            if (!ToolSyncState.QueueLocalRequest(cmd, local.PlayerType, local.NowMs)) return false;
             if (local.PlayerType == PlayerType.CLIENT) ToolSyncState.Outbox.Pump(local.NowMs, local.SendToServer);
             Log.Info($"[ToolSync] Requested {mode} removal, id={id}, seq={cmd.ActionSeq}.");
             return true;
@@ -238,14 +235,19 @@ namespace CS2M.Systems
             }
         }
 
-        private bool ApplyPanelRemoval(ToolActionCommand cmd)
+        internal bool ValidPanelTarget(ToolActionCommand cmd, out Entity entity)
         {
+            entity = Entity.Null;
             if (!DistrictDeletePatch.Valid(cmd)) return false;
             var proof = cmd.References[0];
-            if (!_registry.TryGetEntity(proof.NetId, out var entity) ||
-                proof.CanonicalKey != _registry.GetCanonicalKey(entity) ||
-                proof.Detail != DistrictDeletePatch.Detail(EntityManager, _registry, entity, cmd.Removal))
-                return false;
+            return _registry.TryGetEntity(proof.NetId, out entity) &&
+                proof.CanonicalKey == _registry.GetCanonicalKey(entity) &&
+                proof.Detail == DistrictDeletePatch.Detail(EntityManager, _registry, entity, cmd.Removal);
+        }
+
+        private bool ApplyPanelRemoval(ToolActionCommand cmd)
+        {
+            if (!ValidPanelTarget(cmd, out var entity)) return false;
             if (cmd.Removal is AreaRemoval.District or AreaRemoval.Upgrade or AreaRemoval.TransportLine)
                 World.GetExistingSystemManaged<EndFrameBarrier>().CreateCommandBuffer().AddComponent<Deleted>(entity);
             else

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using CS2M.API.Commands;
+using CS2M.Commands.Data.Internal;
 using CS2M.Commands.Data.Tools;
 
 namespace CS2M.Networking
@@ -35,6 +36,12 @@ namespace CS2M.Networking
         // A refusal or an already-completed demolition consumes no world revision.
         // Keep those responses separately so retries cannot evict actual edits.
         private readonly Queue<(int author, uint seq, byte[] packet)> _decisions = new();
+        // The queues own the packets and their independent eviction budgets.
+        // Both fresh edits and retries hit this index on the simulation thread.
+        private readonly Dictionary<(int author, uint seq), (byte[] packet, ConstructionResult result, long revision)> _receipts = new();
+        private readonly Dictionary<int, (string name, uint last)> _departed = new();
+        private readonly Queue<int> _departureOrder = new();
+        internal string SessionId { get; private set; } = Guid.NewGuid().ToString("N");
         // The send queue can outlive replay packets. Keep only the two latest
         // revisions per ID, with bounded identity evidence for confirmed deletes.
         // No references to serialized actions, road witnesses or mutable bindings.
@@ -67,6 +74,9 @@ namespace CS2M.Networking
 
         public void Clear()
         {
+            SessionId = Guid.NewGuid().ToString("N");
+            _departed.Clear();
+            _departureOrder.Clear();
             Revision = 0;
             _entries.Clear();
             _changes.Clear();
@@ -74,6 +84,7 @@ namespace CS2M.Networking
             _expiredThrough = 0;
             _proofChars = 0;
             _decisions.Clear();
+            _receipts.Clear();
             _decisionBytes = 0;
             _bytes = 0;
         }
@@ -90,10 +101,12 @@ namespace CS2M.Networking
             Revision = cmd.Revision;
             RecordTargets(cmd.References);
             _entries.Enqueue(entry);
+            if (receipt != null) _receipts[(entry.Author, entry.ActionSeq)] = (receipt, ConstructionResult.Applied, Revision);
             _bytes += entry.Size;
             while (_entries.Count > _maxActions || _bytes > _maxBytes)
             {
                 var oldest = _entries.Dequeue();
+                if (oldest.Receipt != null) ForgetReceipt(oldest.Author, oldest.ActionSeq, oldest.Receipt);
                 _bytes -= oldest.Size;
             }
             return entry;
@@ -144,9 +157,14 @@ namespace CS2M.Networking
             if (TryGetReceipt(author, seq, out byte[] prior)) return prior;
             var packet = encode(new EntityNetIdBindCommand { ActionSeq = seq, Result = result, Reason = reason });
             _decisions.Enqueue((author, seq, packet));
+            _receipts[(author, seq)] = (packet, result, 0);
             _decisionBytes += packet.Length;
             while (_decisions.Count > _maxActions || _decisionBytes > _maxBytes)
-                _decisionBytes -= _decisions.Dequeue().packet.Length;
+            {
+                var oldest = _decisions.Dequeue();
+                ForgetReceipt(oldest.author, oldest.seq, oldest.packet);
+                _decisionBytes -= oldest.packet.Length;
+            }
             return packet;
         }
 
@@ -196,9 +214,12 @@ namespace CS2M.Networking
                 return ConstructionResult.Rejected;
             }
             bool allRemoved = cmd.Definitions.Count > 0 && cmd.Definitions.TrueForAll(IsDelete);
-            var victims = new HashSet<ulong>();
+            HashSet<ulong> victims = null;
             if (allRemoved)
+            {
+                victims = new HashSet<ulong>();
                 foreach (var def in cmd.Definitions) victims.Add(def.OriginalNetId);
+            }
             ulong changed = 0;
             foreach (var target in cmd.References)
             {
@@ -215,22 +236,44 @@ namespace CS2M.Networking
             return ConstructionResult.Rejected;
         }
 
+        private void ForgetReceipt(int author, uint seq, byte[] packet)
+        {
+            if (_receipts.TryGetValue((author, seq), out var current) && ReferenceEquals(current.packet, packet))
+                _receipts.Remove((author, seq));
+        }
+
         public bool TryGetReceipt(int author, uint actionSeq, out byte[] receipt)
         {
-            foreach (var decision in _decisions)
+            bool found = _receipts.TryGetValue((author, actionSeq), out var item);
+            receipt = item.packet;
+            return found;
+        }
+
+        internal void Depart(int id, string name, uint last)
+        {
+            if (id <= 0 || _departed.ContainsKey(id)) return;
+            if (_departureOrder.Count >= 64) _departed.Remove(_departureOrder.Dequeue());
+            _departureOrder.Enqueue(id);
+            _departed.Add(id, (name, last));
+        }
+
+        // The ordered channel fences earlier edits. An evicted receipt is never proof
+        // that the edit failed. Only sequences beyond the high water mark are absent.
+        internal ReviewResult Review(int sender, string name, uint last, int author, uint seq, out long revision)
+        {
+            revision = 0;
+            if (seq == 0 || sender <= 0 || author <= 0) return ReviewResult.Unknown;
+            if (author != sender)
             {
-                if (decision.author != author || decision.seq != actionSeq) continue;
-                receipt = decision.packet;
-                return true;
+                if (!_departed.TryGetValue(author, out var old) || old.name != name) return ReviewResult.Unknown;
+                last = old.last;
             }
-            foreach (var entry in _entries)
+            if (_receipts.TryGetValue((author, seq), out var item))
             {
-                if (entry.Author != author || entry.ActionSeq != actionSeq || entry.Receipt == null) continue;
-                receipt = entry.Receipt;
-                return true;
+                revision = item.revision;
+                return item.result == ConstructionResult.Rejected ? ReviewResult.Rejected : ReviewResult.Applied;
             }
-            receipt = null;
-            return false;
+            return seq > last ? ReviewResult.Missing : ReviewResult.Unknown;
         }
 
         public bool TryReplay(long after, int player, long joinedThrough, Action<byte[]> send)
@@ -247,10 +290,12 @@ namespace CS2M.Networking
     internal sealed class ConstructionReceiver
     {
         internal const string IncompleteBindings = "Incomplete construction bindings";
+        private const long FirstRetryMs = 1500;
         private readonly List<(long revision, string reason)> _failures = new();
         private long _observed;
-        private long _retryAt;
+        private long _lastRequest = -FirstRetryMs;
         private int _requests;
+        private bool _historyExpired, _warned;
         public long ReceivedThrough { get; private set; }
         public long AppliedThrough { get; private set; }
         // Includes failed replays. Only a fresh selection with its own complete
@@ -260,6 +305,11 @@ namespace CS2M.Networking
         public string FailureReason { get; private set; }
         private long _processedThrough;
         public bool HasGap => _observed > ReceivedThrough;
+        // Include holes seen before a dependent UI action arrived. Later edits
+        // must not move this action's prerequisite as the queue drains.
+        internal long ObservedThrough => _observed;
+        internal bool CanCompare(long revision) =>
+            !HasGap && revision == ReceivedThrough && revision == _processedThrough;
 
         public void Reset(long snapshot)
         {
@@ -268,7 +318,8 @@ namespace CS2M.Networking
             FailureReason = null;
             _failures.Clear();
             _requests = 0;
-            _retryAt = 0;
+            _lastRequest = -FirstRetryMs;
+            _historyExpired = _warned = false;
         }
 
         // Called only after ModificationEnd or a receipt has been checked. Keep the
@@ -302,7 +353,7 @@ namespace CS2M.Networking
 
         internal bool CanRetryCreation(long revision) =>
             revision > 0 && _failures.Count == 1 && FailedRevision == revision &&
-            revision == _processedThrough && !HasGap && ReceivedThrough == revision;
+            CanCompare(revision);
 
         internal void CompleteCreationRetry(long revision, bool bound)
         {
@@ -321,8 +372,7 @@ namespace CS2M.Networking
 
         public bool ConfirmRepair(long revision)
         {
-            if (FailedRevision == 0 || HasGap || revision != ReceivedThrough || _processedThrough != revision)
-                return false;
+            if (FailedRevision == 0 || !CanCompare(revision)) return false;
             _failures.Clear();
             RecalculateApplied();
             return true;
@@ -335,14 +385,36 @@ namespace CS2M.Networking
             Observe(revision);
             if (revision <= ReceivedThrough || revision != ReceivedThrough + 1) return false;
             ReceivedThrough = revision;
-            if (!HasGap) _requests = 0;
+            // A partial replay moves the first missing revision. Keep the host
+            // cooldown, but don't carry a long backoff over to the next hole.
+            _requests = 0;
+            _historyExpired = false;
+            if (!HasGap) _warned = false;
             return true;
         }
 
         public bool ShouldRequest(long nowMs)
         {
-            if (!HasGap || nowMs < _retryAt || _requests >= 3) return false;
-            _retryAt = nowMs + (1500L << _requests++);
+            if (!HasGap || _historyExpired) return false;
+            long delay = _requests switch { 0 or 1 => FirstRetryMs, 2 => 3000, _ => 15000 };
+            if (nowMs - _lastRequest < delay) return false;
+            _lastRequest = nowMs;
+            if (_requests < 4) ++_requests;
+            return true;
+        }
+
+        internal bool WarnIfStalled(long nowMs)
+        {
+            if (!HasGap || _historyExpired || _warned || _requests < 3 ||
+                (_requests == 3 && nowMs - _lastRequest < 6000)) return false;
+            _warned = true;
+            return true;
+        }
+
+        internal bool MarkHistoryExpired(long afterRevision)
+        {
+            if (!HasGap || _requests == 0 || _historyExpired || afterRevision != ReceivedThrough) return false;
+            _historyExpired = true;
             return true;
         }
     }

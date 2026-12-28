@@ -42,9 +42,6 @@ namespace CS2M.UI
         private PlayerNameStore _playerNames;
         private readonly Stopwatch _nameEdited = new();
 
-        private readonly Stopwatch _downloadTimer = new();
-        private int _lastDownloadDone = 0;
-
         private ChatPanel ChatPanel { get; } = new();
 
         protected override void OnStartRunning()
@@ -102,6 +99,7 @@ namespace CS2M.UI
             AddBinding(_downloadSpeed = new ValueBinding<int>(Mod.Name, "DownloadSpeed", 0));
             AddBinding(_downloadTransport = new ValueBinding<string>(Mod.Name, "DownloadTransport", ""));
             AddBinding(_downloadStage = new ValueBinding<string>(Mod.Name, "DownloadStage", ""));
+            RegisterTransferDetails();
             AddBinding(_joinErrorMessage = new ValueBinding<List<string>>(Mod.Name, "JoinErrorMessage",
                 new List<string>(), new ListWriter<string>()));
             AddBinding(_connectedPlayers = new ValueBinding<List<string>>(Mod.Name, "ConnectedPlayers",
@@ -121,6 +119,8 @@ namespace CS2M.UI
             };
             player.PlayerStatusChangedEvent += (_, status) =>
             {
+                _timings.Status(status, player.NowMs);
+                PublishTransferDetails(player.NowMs);
                 if (status != PlayerStatus.PLAYING)
                 {
                     ChatPanel.ResetResyncWait();
@@ -284,28 +284,29 @@ namespace CS2M.UI
             AddBinding(new TriggerBinding(Mod.Name, "RequestResync", ChatPanel.RequestResync));
         }
 
-        public void SetDownloadStage(string value) => _downloadStage.Update(value);
+        public void SetDownloadStage(string value)
+        {
+            if (value == "cache")
+            {
+                long now = NetworkInterface.Instance.LocalPlayer.NowMs;
+                _timings.BeginCache(now);
+                PublishTransferDetails(now);
+            }
+            _downloadStage.Update(value);
+        }
 
         public void SetDownloadTransport(string value) => _downloadTransport.Update(value);
 
-        public void SetLoadProgress(int downloadDone, int downloadRemaining, bool reset = false)
+        public void SetLoadProgress(int downloadDone, int downloadRemaining, bool reset = false, long wireBytes = 0)
         {
-            if (reset || downloadDone == 0)
+            if (reset)
             {
-                _downloadTimer.Restart();
-                _lastDownloadDone = downloadDone;
-                _downloadSpeed.Update(0);
+                long now = NetworkInterface.Instance.LocalPlayer.NowMs;
+                _timings.EndCache(downloadDone, now);
+                PublishTransferDetails(now);
             }
-
-            long elapsedMillis = _downloadTimer.ElapsedMilliseconds;
-            if (elapsedMillis > 500)
-            {
-                int bytesDiff = downloadDone - _lastDownloadDone;
-                _downloadTimer.Restart();
-                _lastDownloadDone = downloadDone;
-                _downloadSpeed.Update((int)System.Math.Min(int.MaxValue, (long)bytesDiff * 1000 / elapsedMillis));
-            }
-
+            _timings.Received(downloadDone, wireBytes);
+            if (reset || downloadDone == 0) _downloadSpeed.Update(0);
             _downloadDone.Update(downloadDone);
             _downloadRemaining.Update(downloadRemaining);
         }

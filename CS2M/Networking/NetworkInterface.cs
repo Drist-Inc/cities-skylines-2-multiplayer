@@ -45,6 +45,11 @@ namespace CS2M.Networking
         public NetworkInterface()
         {
             ResetPlayerLists();
+            LocalPlayer.PlayerStatusChangedEvent += (_, current) =>
+            {
+                if (current == PlayerStatus.INACTIVE && LocalPlayer.PlayerType == PlayerType.CLIENT)
+                    ResetPlayerLists();
+            };
         }
 
         public static NetworkInterface Instance => _instance ??= new NetworkInterface();
@@ -58,7 +63,7 @@ namespace CS2M.Networking
         {
             _lastSnapshot = null;
             Journal.Clear();
-            foreach (var remote in PlayerListConnected.OfType<RemotePlayer>()) remote.Upload?.Cancel();
+            foreach (var remote in PlayerListConnected.OfType<RemotePlayer>()) remote.CancelTransfer();
             PlayerListConnected.Clear();
             PlayerListJoined.Clear();
             PlayerListConnected.Add(LocalPlayer);
@@ -68,6 +73,15 @@ namespace CS2M.Networking
 
         public void OnUpdate()
         {
+            if (LocalPlayer.PlayerType == PlayerType.SERVER)
+            {
+                for (int i = 0; i < PlayerListConnected.Count; i++)
+                {
+                    if (PlayerListConnected[i] is RemotePlayer { Upload: { Draining: true, AwaitingAck: false } upload } player &&
+                        player.NetPeer?.ConnectionState == ConnectionState.Connected)
+                        FinishLoading(player, upload.Id);
+                }
+            }
             LocalPlayer.OnUpdate();
         }
 
@@ -83,7 +97,7 @@ namespace CS2M.Networking
 
         public void StartServer(ConnectionConfig connectionConfig)
         {
-            if (HostRecovery.IsRestoring) return;
+            if (!LocalPlayer.CanStartSession) return;
             ResetPlayerLists();
             LocalPlayer.PlayerId = 0;
             Command.LocalPlayerId = 0;
@@ -91,6 +105,7 @@ namespace CS2M.Networking
                 .GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
                 .EnsureAllPersistentEntitiesRegistered();
             if (LocalPlayer.Playing(connectionConfig)) HostRecovery.Start();
+            else LocalPlayer.PlayerId = Command.LocalPlayerId = -1;
         }
 
         public void StopServer()
@@ -132,13 +147,17 @@ namespace CS2M.Networking
             LocalPlayer.SendToOtherClients(message, excludePeer);
         }
 
-        public RemotePlayer GetPlayerByPeer(NetPeer peer)
+        // LiteNetLib recycles numeric peer IDs. A delayed event from the
+        // previous connection must not match the new occupant of the slot.
+        private static RemotePlayer FindPeer(List<Player> players, NetPeer peer)
         {
             if (peer == null) return null;
-            return PlayerListConnected
-                .OfType<RemotePlayer>()
-                .FirstOrDefault(p => p.NetPeer != null && p.NetPeer.Id == peer.Id);
+            for (int i = 0; i < players.Count; i++)
+                if (players[i] is RemotePlayer remote && ReferenceEquals(remote.NetPeer, peer)) return remote;
+            return null;
         }
+
+        public RemotePlayer GetPlayerByPeer(NetPeer peer) => FindPeer(PlayerListConnected, peer);
 
         public RemotePlayer GetPlayerById(int playerId)
         {
@@ -152,13 +171,7 @@ namespace CS2M.Networking
             return GetPlayerByPeer(peer) != null;
         }
 
-        public bool IsPeerJoined(NetPeer peer)
-        {
-            if (peer == null) return false;
-            return PlayerListJoined
-                .OfType<RemotePlayer>()
-                .Any(p => p.NetPeer != null && p.NetPeer.Id == peer.Id);
-        }
+        public bool IsPeerJoined(NetPeer peer) => FindPeer(PlayerListJoined, peer) != null;
 
         public RemotePlayer CreateConnectedPlayer(NetPeer peer, string username)
         {
@@ -176,20 +189,24 @@ namespace CS2M.Networking
 
         public void SendWorldToPlayer(RemotePlayer player)
         {
-            if (player?.NetPeer == null || player.Upload != null) return;
+            if (player?.NetPeer == null || player.Upload != null || !PlayerListConnected.Contains(player) ||
+                LocalPlayer.PlayerType != PlayerType.SERVER || player.NetPeer.ConnectionState != ConnectionState.Connected) return;
 
             var upload = new WorldUpload(++_nextTransferId);
+            bool Active() => player.Upload == upload && !upload.Stopped.IsCancellationRequested &&
+                player.NetPeer.ConnectionState == ConnectionState.Connected;
             player.Upload = upload;
             player.SetStatus(PlayerStatus.DOWNLOADING_MAP);
             TaskManager.instance.EnqueueTask("CS2M_WorldTransfer", async () =>
             {
                 try
                 {
+                    if (!Active()) return;
                     var world = World.DefaultGameObjectInjectionWorld;
                     var helper = world.GetOrCreateSystemManaged<SaveLoadHelper>();
                     var stream = await helper.SaveGame(WorldDownload.BlockSize,
-                        () => upload.MarkSnapshotWritten(Journal.Revision));
-                    if (player.Upload != upload) return;
+                        () => upload.MarkSnapshotWritten(Journal.Revision), upload.Stopped);
+                    if (!Active()) return;
 
                     HostRecovery.Snapshot(stream, upload.SnapshotRevision);
                     var blocks = stream.GetSlices();
@@ -197,7 +214,7 @@ namespace CS2M.Networking
                     var previous = _lastSnapshot;
                     var manifest = await Task.Run(() => upload.Prepare(blocks, checked((int)stream.Length),
                         previous, patches));
-                    if (player.Upload != upload) return;
+                    if (!Active()) return;
                     bool offered = upload.OfferTcp(manifest, player.NetPeer.Address, LocalPlayer.LocalPort, blocks);
                     Log.Info($"[WorldTransfer] #{upload.Id} manifest {manifest.Manifest.TotalBytes} bytes, TCP offered={offered}.");
                     // Older 1.3.2 clients ignore unknown transfer kinds. Keep the manifest
@@ -206,29 +223,32 @@ namespace CS2M.Networking
                     LocalPlayer.SendToClient(player.NetPeer, manifest);
                     string summary = await Task.Run(() => upload.SendAsync(player.NetPeer, blocks, CommandInternal.Instance.Serialize));
                     Log.Info(summary);
-                    if (player.Upload == upload)
+                    if (Active())
                     {
                         if (patches) _lastSnapshot = upload.Snapshot;
                         player.SetStatus(PlayerStatus.LOADING_MAP);
                     }
                 }
-                catch (OperationCanceledException) when (player.Upload != upload ||
-                                                         player.NetPeer.ConnectionState != ConnectionState.Connected)
+                catch (OperationCanceledException) when (!Active())
                 {
                     // A disconnect cancels only this peer's transfer.
                 }
                 catch (Exception ex)
                 {
                     Log.Error($"[WorldTransfer] Failed transferring world to '{player.Username}'", ex);
-                    if (player.Upload == upload) player.Disconnect();
+                    if (Active()) player.Disconnect();
                 }
             });
         }
 
         public void HandlePreconditionsSuccess(PreconditionsSuccessCommand cmd)
         {
+            if (LocalPlayer.PlayerType != PlayerType.CLIENT ||
+                LocalPlayer.PlayerStatus != PlayerStatus.CONNECTION_ESTABLISHED) return;
             ResetPlayerLists();
             LocalPlayer.PlayerId = cmd.AssignedPlayerId;
+            if (!LocalPlayer.Review.Enter(cmd.CitySession, LocalPlayer.Username))
+                ToolSyncState.History.Clear();
             Command.LocalPlayerId = cmd.AssignedPlayerId;
 
             if (cmd.JoinedPlayerIds != null && cmd.JoinedPlayerNames != null)
@@ -264,10 +284,35 @@ namespace CS2M.Networking
                 return;
             }
 
+            if (player.Upload?.Draining != true) FinishLoading(player, transferId);
+        }
+
+        private void FinishLoading(RemotePlayer player, int transferId)
+        {
             // Queue the backlog on the same ordered channel as live commands, before
             // advertising the player as joined or releasing the simulation barrier.
-            if (!player.FinishWorldTransfer(transferId, out int sent)) return;
+            if (!player.FinishWorldTransfer(transferId, out int sent))
+            {
+                var upload = player.Upload;
+                if (upload == null || upload.Id != transferId || !upload.Draining) return;
+                if (upload.RefreshReason != null)
+                {
+                    Log.Warn($"[WorldTransfer] #{transferId} failed retaining edits ({upload.RefreshReason}). Preparing a fresh snapshot.");
+                    player.CancelTransfer();
+                    SendWorldToPlayer(player);
+                }
+                else if (upload.AwaitingAck && sent > 0)
+                    SendToClient(player, new WorldEditsCommand
+                    {
+                        TransferId = transferId, Revision = Journal.Revision, Sent = sent
+                    });
+                return;
+            }
             player.JoinedThrough = Journal.Revision;
+            SendToClient(player, new WorldEditsCommand
+            {
+                TransferId = transferId, Revision = player.JoinedThrough, Sent = sent, Final = true
+            });
             player.ReplayCooldown.Reset();
             // This also applies to an existing player completing a full resync.
             World.DefaultGameObjectInjectionWorld?.GetExistingSystemManaged<SimulationSyncSystem>()?.SendJoinSpeed(player);
@@ -290,7 +335,7 @@ namespace CS2M.Networking
 
         public void HandleRemotePlayerJoined(int playerId, string username)
         {
-            if (playerId == LocalPlayer.PlayerId) return;
+            if (LocalPlayer.PlayerType != PlayerType.CLIENT || playerId == LocalPlayer.PlayerId) return;
             if (PlayerListJoined.Any(p => p.PlayerId == playerId)) return;
 
             var remote = new RemotePlayer(playerId, username, PlayerType.CLIENT);
@@ -302,6 +347,7 @@ namespace CS2M.Networking
 
         public void HandleRemotePlayerLeft(int playerId)
         {
+            if (LocalPlayer.PlayerType != PlayerType.CLIENT) return;
             RemotePlayer remote = GetPlayerById(playerId);
             if (remote == null) return;
 
@@ -314,10 +360,11 @@ namespace CS2M.Networking
 
         public void HandlePlayerDisconnected(RemotePlayer player, string reason)
         {
-            if (player == null) return;
+            if (player == null || !PlayerListConnected.Remove(player)) return;
 
             bool wasJoined = PlayerListJoined.Remove(player);
-            PlayerListConnected.Remove(player);
+            if (LocalPlayer.PlayerType == PlayerType.SERVER)
+                Journal.Depart(player.PlayerId, player.Username, player.LastAcceptedAction);
             player.HandleDisconnect();
             TransactionHandler.ClearTransactions(player.PlayerId);
 

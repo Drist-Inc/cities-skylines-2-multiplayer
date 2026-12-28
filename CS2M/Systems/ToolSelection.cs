@@ -2,10 +2,43 @@ using System;
 using System.Collections.Generic;
 using CS2M.Commands.Data.Tools;
 using CS2M.Networking;
+using Game.Areas;
 using Game.Tools;
+using Unity.Entities;
 
 namespace CS2M.Systems
 {
+    internal sealed class ServiceDistrictSelection
+    {
+        internal readonly Entity Owner;
+        internal readonly HashSet<(Entity district, bool overlay)> Districts = new();
+
+        internal ServiceDistrictSelection(Entity owner) => Owner = owner;
+
+        internal bool ChangedTo(ServiceDistrictSelection next) =>
+            next != null && Owner == next.Owner && !Districts.SetEquals(next.Districts);
+
+        internal static ServiceDistrictSelection Capture(EntityManager em, Entity owner)
+        {
+            if (owner == Entity.Null || !em.Exists(owner) || em.HasComponent<Game.Common.Deleted>(owner) ||
+                em.HasComponent<Temp>(owner)) return null;
+            var selection = new ServiceDistrictSelection(owner);
+            if (em.HasBuffer<ServiceDistrict>(owner))
+            {
+                var districts = em.GetBuffer<ServiceDistrict>(owner, true);
+                for (int i = 0; i < districts.Length; i++)
+                    selection.Districts.Add((districts[i].m_District, false));
+            }
+            if (em.HasBuffer<ServiceOverlayDistrict>(owner))
+            {
+                var overlays = em.GetBuffer<ServiceOverlayDistrict>(owner, true);
+                for (int i = 0; i < overlays.Length; i++)
+                    selection.Districts.Add((overlays[i].m_District, true));
+            }
+            return selection;
+        }
+    }
+
     // Only exists on the capturing client. The wire format still uses the
     // ordinary NetId, canonical key, geometry witness and detail fields.
     internal readonly struct SelectionTarget

@@ -10,8 +10,10 @@ import mod from "../../mod.json";
 
 type Player = {id: number, name: string, local: boolean, cursor: boolean, marker: boolean, latency: number};
 type Overview = {
+    viewKey: string, reviewCount: number, reviewKey: string, reviewState: string, reviewTool: string,
+    reviewSeq: number, reviewLocated: boolean, canRetry: boolean, pendingKey: string,
     host: boolean, state: string, ping: number, queue: number, pause: string, pausedBy: string,
-    overlap: string, players: Player[], received: number, applied: number, failed: number,
+    overlap: string, players: Player[], received: number, processed: number, gap: boolean, applied: number, failed: number,
     reason: string, outbox: number, differences: number, focus: boolean, lastPacket: number,
     population: number, lines: number, services: number, production: number, demand: number,
     money: number, hasMoney: boolean, unlimitedMoney: boolean,
@@ -38,7 +40,7 @@ const Latency = ({ms}: {ms: number}) => {
 };
 
 const ToolName = ({name}: {name: string}) => {
-    const known = /^(Area|Bulldoze|Default|Net|Object|Route|Selection|Terrain|Upgrade|Water|Zone) Tool$/.exec(name);
+    const known = /^(Area|Bulldoze|Default|Net|Object|Route|Selection|Terrain|Upgrade|Water|Zone) ?Tool$/.exec(name);
     return known ? <L label={known[1].toLowerCase()}/> : <>{name || "?"}</>;
 };
 
@@ -49,7 +51,9 @@ const reasons = new Map([
     ["No host confirmation", "timeout"],
     ["Missing or deleted tool target", "unresolved"],
     ["No construction preview was generated", "noPreview"],
-    ["Game rejected the preview or an original entity was deleted", "gameRejected"]
+    ["Game rejected the preview", "gameRejected"],
+    ["Game rejected the preview or an original entity was deleted", "gameRejected"],
+    ["Host construction queue full", "hostFull"]
 ]);
 
 const Reason = ({text}: {text: string}) => {
@@ -125,10 +129,13 @@ export const CoopIcon = () => {
                 {data.overlap && <div className={styles.overlap}><Value label="overlap" value={data.overlap}/></div>}
                 {pin && <Button variant="flat" className={styles.pin}
                     onSelect={() => trigger(mod.id, "FocusMarker", pin.id)}><Value label="marker" value={pin.name}/></Button>}
+                {!visible && data.viewKey && <Button variant="flat" className={styles.pin}
+                    onSelect={() => trigger(mod.id, "ReturnView", data.viewKey)}><L label="returnView"/></Button>}
                 <button className={styles.readout} onClick={toggle}>
                     <span className={statusColor(data.state)}>
                         {data.state === "ready" && data.ping >= 0 ? <Latency ms={data.ping}/> : <L label={data.state}/>}
                     </span>
+                    {data.reviewCount > 0 && <span className={styles.metric + " " + styles.notice}><Value label="reviewCount" value={data.reviewCount}/></span>}
                     {data.queue > 0 && <span className={styles.metric}><Value label="queue" value={data.queue}/></span>}
                     {data.pause && <span className={styles.metric + " " + styles.notice}><L label={data.pause}/></span>}
                 </button>
@@ -206,7 +213,7 @@ const Players = ({players}: {players: Player[]}) => (
     </div>
 );
 
-const SyncStatus = ({data}: {data: Overview}) => (
+export const SyncStatus = ({data}: {data: Overview}) => (
     <div className={styles.section}>
         <div className={styles.row}>
             <span className={styles.heading + " " + statusColor(data.state)}><L label={data.state}/></span>
@@ -219,6 +226,8 @@ const SyncStatus = ({data}: {data: Overview}) => (
         </div>}
         {data.host ? <Stat label="revision" value={data.applied}/> : <>
             <Stat label="received" value={data.received}/>
+            {data.gap && <Stat label="waitingRevision" value={data.received + 1}/>}
+            {data.processed > data.applied && <Stat label="processed" value={data.processed}/>}
             <Stat label="appliedThrough" value={data.applied}/>
             <Stat label="outbox" value={data.outbox}/>
         </>}
@@ -279,6 +288,43 @@ const LocalSave = () => {
     );
 };
 
+export const Recovery = ({data}: {data: Overview}) => {
+    const key = data.reviewKey;
+    const state = data.reviewState;
+    const waiting = state === "query" || state === "waiting";
+    return <>
+        {data.viewKey && <div className={styles.row}>
+            <Button variant="flat" className={styles.link}
+                onSelect={() => trigger(mod.id, "ReturnView", data.viewKey)}><L label="returnView"/></Button>
+            <Button variant="flat" className={styles.link}
+                onSelect={() => trigger(mod.id, "ForgetView", data.viewKey)}><L label="dismissView"/></Button>
+        </div>}
+        {!key && data.pendingKey && <div className={styles.row}>
+            <Value label="reviewCount" value={data.outbox}/>
+            <Button variant="flat" className={styles.link}
+                onSelect={() => trigger(mod.id, "FocusHistory", data.pendingKey)}><L label="show"/></Button>
+        </div>}
+        {key && <div className={styles.section}>
+            <div className={styles.heading}><Value label="reviewCount" value={data.reviewCount}/></div>
+            <div className={styles.row}>
+                <span><ToolName name={data.reviewTool}/>{" № " + data.reviewSeq}</span>
+                {data.reviewLocated && <Button variant="flat" className={styles.link}
+                    onSelect={() => trigger(mod.id, "FocusHistory", key)}><L label="show"/></Button>}
+            </div>
+            <div className={styles.hint}><L label={waiting ? "reviewWaiting" : "review_" + state}/></div>
+            {!waiting && <div className={styles.row}>
+                {state === "unknown" && <Button variant="flat" className={styles.link}
+                    onSelect={() => trigger(mod.id, "CheckEdit", key)}><L label="checkEdit"/></Button>}
+                {(state === "missing" || state === "declined") && data.canRetry &&
+                    <Button variant="flat" className={styles.link}
+                        onSelect={() => trigger(mod.id, "RetryEdit", key)}><L label="retryEdit"/></Button>}
+                <Button variant="flat" className={styles.link}
+                    onSelect={() => trigger(mod.id, "SkipEdit", key)}><L label="skipEdit"/></Button>
+            </div>}
+        </div>}
+    </>;
+};
+
 const CoopPanel = (props: {onClose: () => void}) => {
     const data = useValue(overview);
     const failed = useValue(focusFailed);
@@ -311,6 +357,7 @@ const CoopPanel = (props: {onClose: () => void}) => {
                     <Stat label="waste" value={data.garbageProduction} unit={Unit.WeightPerMonth}/>
                     {!data.host && <LocalSave/>}
                 </div>
+                <Recovery data={data}/>
                 <EditHistory checking={data.state === "checking"}/>
                 <SyncStatus data={data}/>
             </Scrollable>

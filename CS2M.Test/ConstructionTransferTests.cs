@@ -6,6 +6,7 @@ using System.Net;
 using System.Threading;
 using CS2M.API.Commands;
 using CS2M.API.Networking;
+using CS2M.Commands.Data.City;
 using CS2M.Commands.Data.Internal;
 using CS2M.Commands.Data.Tools;
 using CS2M.Networking;
@@ -90,6 +91,9 @@ namespace CS2M.Test
                 upload.MarkSnapshotWritten();
                 player.DeliverConstruction(Edit(2, "Object Tool"), null);
                 AcceptManifest(upload);
+                var rate = new TaxRateCommand { Kind = TaxChangeKind.Total, Rate = 14 };
+                Assert.That(NetworkManager.RequiresPanelPhase(rate), Is.True);
+                player.DeliverConstruction(MessagePackSerializer.Serialize<CommandBase>(rate, model), null);
                 player.DeliverConstruction(Edit(3, "Net Tool"), null);
                 player.SetStatus(PlayerStatus.LOADING_MAP);
                 peer.Send(new byte[] { 4 }, 0, Net.DeliveryMethod.ReliableOrdered);
@@ -99,7 +103,7 @@ namespace CS2M.Test
                 var loaded = (ClientLevelLoadedCommand)MessagePackSerializer.Deserialize<CommandBase>(reader.GetRemainingBytes(), model);
                 player.DeliverConstruction(Edit(4, "Object Tool"), resync ? peer : null);
                 Assert.That(player.FinishWorldTransfer(loaded.TransferId, out int sent), Is.True);
-                Assert.That(sent, Is.EqualTo(3));
+                Assert.That(sent, Is.EqualTo(4));
                 Assert.That(player.FinishWorldTransfer(loaded.TransferId, out _), Is.False);
                 player.DeliverConstruction(Edit(5, "Own local edit"), peer);
                 player.DeliverConstruction(Edit(6, "Net Tool"), null);
@@ -116,9 +120,17 @@ namespace CS2M.Test
                     return;
                 }
                 Assert.That(loadedMap, Is.True);
-                var action = (ToolActionCommand)MessagePackSerializer.Deserialize<CommandBase>(bytes, model);
+                var command = MessagePackSerializer.Deserialize<CommandBase>(bytes, model);
                 Assert.That(channel, Is.EqualTo((byte)DeliveryChannel.Gameplay));
                 Assert.That(delivery, Is.EqualTo(Net.DeliveryMethod.ReliableOrdered));
+                if (command is TaxRateCommand rate)
+                {
+                    Assert.That(rate.Kind, Is.EqualTo(TaxChangeKind.Total));
+                    Assert.That(rate.Rate, Is.EqualTo(14));
+                    received.Add(0);
+                    return;
+                }
+                var action = (ToolActionCommand)command;
                 Assert.That(action.AssignedBindings[0].NetId, Is.EqualTo(100 + action.ActionSeq));
                 received.Add(action.ActionSeq);
             };
@@ -134,7 +146,7 @@ namespace CS2M.Test
                     guest.PollEvents();
                     Thread.Sleep(1);
                 }
-                Assert.That(received, Is.EqualTo(new uint[] { 2, 3, 4, 6 }));
+                Assert.That(received, Is.EqualTo(new uint[] { 2, 0, 3, 4, 6 }));
             }
             finally
             {

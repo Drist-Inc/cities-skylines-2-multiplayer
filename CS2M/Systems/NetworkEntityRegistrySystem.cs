@@ -80,7 +80,8 @@ namespace CS2M.Systems
 
         private readonly Dictionary<Entity, ulong> _entityToNetId = new();
         private readonly Dictionary<ulong, Entity> _netIdToEntity = new();
-        // Only non-tree entries need to be rehashed from ECS every sample.
+        // Standalone trees stay in the incremental cache. Owned trees can
+        // move when a road is rebuilt without changing their entity handle.
         private readonly Dictionary<Entity, byte> _entityKind = new();
         private readonly List<Entity> _pendingKinds = new();
         private TreeChecksums<Entity> _trees;
@@ -307,15 +308,59 @@ namespace CS2M.Systems
             if (WarmingKinds) _trees.Reserve(Math.Min(RegisteredCount, EntityKindWarmup.Limit));
         }
 
-        private void CacheKind(Entity e, ulong id, byte kind)
+        // Reuse read-only lookups within one warmup slice or checksum. Never
+        // retain them across a structural change or complete jobs per tree.
+        private struct TreeComponents
         {
-            if (kind != KindTree)
+            public bool Ready;
+            public ComponentLookup<Transform> Transforms;
+            public ComponentLookup<PrefabRef> Prefabs;
+            public ComponentLookup<Owner> Owners;
+        }
+
+        private void PrepareTreeComponents(ref TreeComponents trees)
+        {
+            if (trees.Ready) return;
+            EntityManager.CompleteDependencyBeforeRO<Transform>();
+            EntityManager.CompleteDependencyBeforeRO<PrefabRef>();
+            EntityManager.CompleteDependencyBeforeRO<Owner>();
+            trees.Transforms = GetComponentLookup<Transform>(true);
+            trees.Prefabs = GetComponentLookup<PrefabRef>(true);
+            trees.Owners = GetComponentLookup<Owner>(true);
+            trees.Ready = true;
+        }
+
+        private ulong GetCachedPrefabHash(Entity prefab)
+        {
+            if (prefab == Entity.Null) return 0;
+            if (_prefabHashCache.TryGetValue(prefab, out ulong cached)) return cached;
+            ulong hash = SectorPrecision.PrefabHash(_prefabTable.GetPrefabDebugName(prefab));
+            _prefabHashCache[prefab] = hash;
+            return hash;
+        }
+
+        private ulong TreeFingerprint(Entity e, ulong id, ref TreeComponents trees)
+        {
+            float3 p = trees.Transforms.TryGetComponent(e, out var transform)
+                ? transform.m_Position : GetEntityPosition(e);
+            ulong prefab = trees.Prefabs.TryGetComponent(e, out var reference)
+                ? GetCachedPrefabHash(reference.m_Prefab) : 0;
+            return SectorPrecision.TreeFingerprint(id, prefab, p.x, p.z);
+        }
+
+        private void CacheKind(Entity e, ulong id, byte kind, ref TreeComponents trees)
+        {
+            if (kind == KindTree)
             {
-                _entityKind.Add(e, kind);
-                return;
+                PrepareTreeComponents(ref trees);
+                if (!trees.Owners.HasComponent(e))
+                {
+                    if (_trees.Count == 0) _trees.Checked(EntityManager.GetComponentOrderVersion<Tree>());
+                    _trees.Add(e, id, TreeFingerprint(e, id, ref trees));
+                    return;
+                }
             }
-            if (_trees.Count == 0) _trees.Checked(EntityManager.GetComponentOrderVersion<Tree>());
-            _trees.Add(e, id);
+            _entityKind.Add(e, kind);
         }
 
         internal void WarmEntityKinds(int frame)
@@ -323,6 +368,7 @@ namespace CS2M.Systems
             if (!_kindWarmup.BeginFrame(frame)) return;
             long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 2000;
             EntityArchetype previous = default;
+            TreeComponents trees = default;
             bool haveKind = false;
             byte kind = 0;
             // The simulation may tick several times per rendered frame. Never carry
@@ -343,7 +389,7 @@ namespace CS2M.Systems
                     previous = archetype;
                     haveKind = true;
                 }
-                CacheKind(e, id, kind);
+                CacheKind(e, id, kind, ref trees);
             }
         }
 
@@ -491,8 +537,9 @@ namespace CS2M.Systems
 
         private int _lastChecksumSession = -1;
 
-        private int PrepareChecksum(out int checkedTrees)
+        private int PrepareChecksum(out int checkedTrees, out TreeComponents trees)
         {
+            trees = default;
             checkedTrees = 0;
             _kindWarmup.Reset();
             PurgeMarkedDeletedFast();
@@ -502,7 +549,7 @@ namespace CS2M.Systems
                 if (!_entityToNetId.TryGetValue(e, out var id) || _entityKind.ContainsKey(e) || _trees.Contains(e))
                     continue;
                 if (!EntityManager.Exists(e)) { RemoveBinding(e); continue; }
-                CacheKind(e, id, ClassifyEntity(e));
+                CacheKind(e, id, ClassifyEntity(e), ref trees);
                 ++classified;
             }
             _pendingKinds.Clear();
@@ -520,7 +567,7 @@ namespace CS2M.Systems
                         (stale ??= new List<Entity>()).Add(pair.Key);
                         continue;
                     }
-                    CacheKind(pair.Key, pair.Value, ClassifyEntity(pair.Key));
+                    CacheKind(pair.Key, pair.Value, ClassifyEntity(pair.Key), ref trees);
                     ++classified;
                 }
                 if (stale != null) foreach (var e in stale) RemoveBinding(e);
@@ -540,7 +587,7 @@ namespace CS2M.Systems
                     if (lookup.HasComponent(e, out bool exists)) continue;
                     if (!exists) { RemoveBinding(e); continue; }
                     _trees.Remove(e);
-                    CacheKind(e, _entityToNetId[e], ClassifyEntity(e));
+                    CacheKind(e, _entityToNetId[e], ClassifyEntity(e), ref trees);
                     ++classified;
                 }
                 _trees.Checked(version);
@@ -557,7 +604,7 @@ namespace CS2M.Systems
                 Log.Info($"[SyncPerf] Starting first world checksum, entities={RegisteredCount}.");
             }
             long started = Stopwatch.GetTimestamp();
-            int classified = PrepareChecksum(out int checkedTrees);
+            int classified = PrepareChecksum(out int checkedTrees, out var treeComponents);
             Sectors.Begin();
 
             int roadNodes = 0;
@@ -567,31 +614,6 @@ namespace CS2M.Systems
             int areas = 0;
             int routes = 0;
             int trees = _trees.Count;
-
-            const ulong fnvOffset = 14695981039346656037UL;
-            const ulong fnvPrime = 1099511628211UL;
-
-            ulong GetCachedPrefabHash(Entity prefabEntity)
-            {
-                if (prefabEntity == Entity.Null) return 0UL;
-                if (_prefabHashCache.TryGetValue(prefabEntity, out ulong cached))
-                {
-                    return cached;
-                }
-
-                string name = _prefabTable.GetPrefabDebugName(prefabEntity);
-                ulong h = fnvOffset;
-                if (!string.IsNullOrEmpty(name))
-                {
-                    for (int i = 0; i < name.Length; i++)
-                    {
-                        h ^= name[i];
-                        h *= fnvPrime;
-                    }
-                }
-                _prefabHashCache[prefabEntity] = h;
-                return h;
-            }
 
             ulong xorAcc = _trees.Xor;
             ulong sumAcc = _trees.Sum;
@@ -610,6 +632,16 @@ namespace CS2M.Systems
                 }
 
                 ulong netId = _entityToNetId[e];
+                if (kind == KindTree)
+                {
+                    ++trees;
+                    PrepareTreeComponents(ref treeComponents);
+                    ulong treeHash = TreeFingerprint(e, netId, ref treeComponents);
+                    Sectors.Put(netId, treeHash);
+                    xorAcc ^= treeHash;
+                    sumAcc = unchecked(sumAcc + treeHash);
+                    continue;
+                }
 
                 if ((kind & KindNode) != 0) roadNodes++;
                 if ((kind & KindEdge) != 0) roadEdges++;

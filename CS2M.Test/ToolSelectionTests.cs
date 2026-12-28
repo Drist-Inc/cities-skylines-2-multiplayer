@@ -38,7 +38,7 @@ namespace CS2M.Test
             var cmd = new ToolActionCommand
             {
                 ActionSeq = 9, SenderId = 1, BaseRevision = 32, ToolName = tool,
-                AwaitHost = tool is not ("Zone Tool" or "Terrain Tool"),
+                AwaitHost = true,
                 Definitions = { definition }
             };
             foreach (var id in targets) cmd.References.Add(Link(id));

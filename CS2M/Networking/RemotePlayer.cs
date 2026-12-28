@@ -17,32 +17,40 @@ namespace CS2M.Networking
         internal readonly Stopwatch BindingRefreshCooldown = new();
         private WorldUpload _watched;
 
-        internal bool DeliverConstruction(byte[] packet, NetPeer origin)
+        internal void DeliverConstruction(byte[] packet, NetPeer origin)
         {
-            if (NetPeer?.ConnectionState != ConnectionState.Connected) return true;
+            if (NetPeer?.ConnectionState != ConnectionState.Connected) return;
             // A resync replaces even an originating client's local preview.
-            if (Upload != null) return Upload.QueueEdit(packet);
-            if (PlayerStatus == PlayerStatus.PLAYING && NetPeer != origin)
+            if (Upload != null)
+                Upload.QueueEdit(packet);
+            else if (PlayerStatus == PlayerStatus.PLAYING && NetPeer != origin)
                 SendConstruction(packet);
-            return true;
         }
 
         internal void SendConstruction(byte[] packet) =>
             NetPeer.Send(packet, (byte)DeliveryChannel.Gameplay, DeliveryMethod.ReliableOrdered);
 
+        // Do not move an entire file-backed backlog into the transport's RAM queue.
+        private bool CanSendPending() => NetPeer?.ConnectionState == ConnectionState.Connected &&
+            NetPeer.GetPacketsCountInReliableQueue((byte)DeliveryChannel.Gameplay, true) < 256;
+
         internal bool FinishWorldTransfer(int transferId, out int sent)
         {
             sent = 0;
+            var upload = Upload;
             try
             {
-                if (Upload == null || !Upload.Finish(transferId, SendConstruction, out sent))
+                if (upload == null || !upload.Finish(transferId, SendConstruction, out sent, CanSendPending) || Upload != upload)
                     return false;
             }
             catch
             {
                 // A failed backlog flush cannot leave a cancelled upload holding the pause.
-                Upload = null;
-                Disconnect();
+                if (Upload == upload)
+                {
+                    Upload = null;
+                    Disconnect();
+                }
                 throw;
             }
             Upload = null;
@@ -141,10 +149,18 @@ namespace CS2M.Networking
             NetPeer?.Disconnect();
         }
 
+        internal void CancelTransfer()
+        {
+            // Invalidate queued save/manifest continuations before notifying
+            // cancellation listeners. The next session can reuse the player ID.
+            var old = Upload;
+            Upload = null;
+            old?.Cancel();
+        }
+
         public void HandleDisconnect()
         {
-            Upload?.Cancel();
-            Upload = null;
+            CancelTransfer();
             PlayerStatus = PlayerStatus.INACTIVE;
         }
     }

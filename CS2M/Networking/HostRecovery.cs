@@ -155,6 +155,7 @@ namespace CS2M.Networking
         }
 
         private static bool CanRestore() => _session == null && InGame(GameMode.MainMenu) &&
+            !NetworkInterface.Instance.LocalPlayer.LoadingSave &&
             NetworkInterface.Instance.LocalPlayer.PlayerStatus == PlayerStatus.INACTIVE;
 
         internal static async void Restore(string label, Action<bool> completed)

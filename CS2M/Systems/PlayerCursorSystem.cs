@@ -20,6 +20,21 @@ using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace CS2M.Systems
 {
+    internal readonly struct CameraBookmark
+    {
+        internal readonly float3 Pivot, Rotation;
+        internal readonly float Zoom;
+        internal CameraBookmark(float3 pivot, float3 rotation, float zoom)
+        {
+            Pivot = pivot;
+            Rotation = rotation;
+            Zoom = zoom;
+        }
+
+        internal bool Valid => PlayerMarkerCommand.IsPositionValid(Pivot.x, Pivot.y, Pivot.z) &&
+            math.all(math.isfinite(Rotation)) && math.isfinite(Zoom);
+    }
+
     /// <summary>
     ///     Broadcasts the local player's world cursor on the Transient channel (up to 60 Hz) and renders
     ///     each remote cursor and its caption together in the HUD.
@@ -62,6 +77,8 @@ namespace CS2M.Systems
         private ToolSystem _toolSystem;
         private OverlayRenderSystem _overlayRenderSystem;
         private CameraUpdateSystem _camera;
+        private CameraController _edgePaused;
+        private int _viewSession = -1;
         private TerrainSystem _terrain;
 
         private double _lastFrame;
@@ -80,6 +97,7 @@ namespace CS2M.Systems
 
         protected override void OnDestroy()
         {
+            ResumeEdgeScrolling();
             NetworkInterface.Instance.PlayerDisconnectedEvent -= OnPlayerDisconnected;
             base.OnDestroy();
         }
@@ -130,6 +148,7 @@ namespace CS2M.Systems
 
         public void ClearAll()
         {
+            ResumeEdgeScrolling();
             _historyPulse.Clear();
             ClearRemoteState();
         }
@@ -191,6 +210,51 @@ namespace CS2M.Systems
             return true;
         }
 
+        // A stationary pointer on the edge can pan the new camera continuously
+        // across the map. Only suspend an enabled controller, never change the
+        // game's saved preference. Keyboard and drag movements remain available.
+        internal static bool InsideMap(float x, float y, int width, int height)
+        {
+            float margin = math.max(2f, height * .012f);
+            return x > margin && y > margin && x < width - margin && y < height - margin;
+        }
+
+        private void PauseEdgeScrolling()
+        {
+            var camera = _camera?.gamePlayController;
+            if (camera == null || !camera.edgeScrolling) return;
+            if (_edgePaused != camera) ResumeEdgeScrolling();
+            _edgePaused = camera;
+            camera.edgeScrolling = false;
+        }
+
+        private void ResumeEdgeScrolling()
+        {
+            if (_edgePaused != null) _edgePaused.edgeScrolling = true;
+            _edgePaused = null;
+        }
+
+        internal CameraBookmark? RememberView()
+        {
+            if (_camera?.activeCameraController is not (CameraController or OrbitCameraController)) return null;
+            var camera = _camera.activeCameraController;
+            var view = new CameraBookmark(camera.pivot, camera.rotation, camera.zoom);
+            return view.Valid ? view : null;
+        }
+
+        internal bool RestoreView(CameraBookmark view)
+        {
+            if (!view.Valid || _camera?.gamePlayController == null ||
+                _camera.activeCameraController is not (CameraController or OrbitCameraController)) return false;
+            var camera = _camera.gamePlayController;
+            if (!ReferenceEquals(_camera.activeCameraController, camera)) _camera.activeCameraController = camera;
+            PauseEdgeScrolling();
+            camera.pivot = view.Pivot;
+            camera.rotation = view.Rotation;
+            camera.zoom = view.Zoom;
+            return true;
+        }
+
         internal bool Focus(float3 target)
         {
             if (!PlayerMarkerCommand.IsPositionValid(target.x, target.y, target.z) ||
@@ -200,6 +264,7 @@ namespace CS2M.Systems
             if (_camera.activeCameraController is OrbitCameraController)
                 _camera.activeCameraController = _camera.gamePlayController;
             var extent = new float3(80f, 10f, 80f);
+            PauseEdgeScrolling();
             _camera.gamePlayController.GlideToBounds(new Bounds3(target - extent, target + extent), target, 0.4f);
             return true;
         }
@@ -236,6 +301,17 @@ namespace CS2M.Systems
                 return;
             }
 
+            if (_viewSession != ToolSyncState.Session && _camera?.gamePlayController != null)
+            {
+                _viewSession = ToolSyncState.Session;
+                if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT) PauseEdgeScrolling();
+            }
+            if (_edgePaused != null && Application.isFocused && InputManager.instance is { mouseOnScreen: true } input)
+            {
+                var p = input.mousePosition;
+                if (InsideMap(p.x, p.y, Screen.width, Screen.height)) ResumeEdgeScrolling();
+            }
+
             double now = Now;
             bool highlight = _historyPulse.Sample(now, out float opacity, out float wave);
             bool joined = NetworkInterface.Instance.PlayerListJoined.Count >= 2;
@@ -258,14 +334,14 @@ namespace CS2M.Systems
                     var marker = new PlayerMarkerCommand { SenderId = Command.LocalPlayerId, X = pos.x, Y = pos.y, Z = pos.z };
                     if (TryPlaceMarker(marker)) CommandInternal.Instance.SendToAll(marker);
                 }
-                string toolName = _toolSystem?.activeTool?.toolID ?? string.Empty;
-                bool toolChanged = !string.Equals(toolName, _outgoing.ToolName, StringComparison.Ordinal);
-                if (_timing.ShouldSend(now, math.distancesq(pos, _lastSentPos), toolChanged))
+                // Previews have their own stream. Cursor consumers only use position and label.
+                string label = Mod.Instance.Settings.CursorLabel;
+                bool labelChanged = !string.Equals(label, _outgoing.Username, StringComparison.Ordinal);
+                if (_timing.ShouldSend(now, math.distancesq(pos, _lastSentPos), labelChanged))
                 {
                     // This transient command is serialized synchronously and never queued as a transaction.
                     _lastSentPos = pos;
-                    _outgoing.Username = Mod.Instance.Settings.CursorLabel;
-                    _outgoing.ToolName = toolName;
+                    _outgoing.Username = label;
                     _outgoing.PosX = pos.x;
                     _outgoing.PosY = pos.y;
                     _outgoing.PosZ = pos.z;

@@ -41,7 +41,7 @@ namespace CS2M.Systems
             {
                 if (!Agreement.Confirmed) return false;
                 var stream = NetworkInterface.Instance.LocalPlayer.Construction;
-                return stream.ReceivedThrough == _revision && !stream.HasGap && stream.FailedRevision == 0;
+                return stream.CanCompare(_revision) && stream.FailedRevision == 0;
             }
         }
         internal static bool TryGetFocus(out float3 position)
@@ -144,7 +144,7 @@ namespace CS2M.Systems
         }
 
         private static bool Current(LocalPlayer local) => local.PlayerType == PlayerType.CLIENT &&
-            local.Construction.ReceivedThrough == _revision && !local.Construction.HasGap &&
+            local.Construction.CanCompare(_revision) &&
             _registry != null && _registry.Sectors.Revision == _revision &&
             _registry.Sectors.WorldHash == _localHash && CanInspect(NetworkInterface.Instance);
 
@@ -161,13 +161,17 @@ namespace CS2M.Systems
             local.SendToServer(_request);
         }
 
+        // Network callbacks can run before Poll notices an expired request.
+        internal static bool AcceptsReply(SectorCommand request, SectorCommand reply, long now, long timeout) =>
+            request != null && reply?.Reply == true && timeout != 0 && now <= timeout &&
+            reply.Survey == request.Survey && reply.WorldHash == request.WorldHash &&
+            reply.Revision == request.Revision && reply.Page == request.Page &&
+            reply.Summary == request.Summary && reply.MaxPage <= SectorPlan.LastPage;
+
         internal static void Receive(NetworkEntityRegistrySystem registry, SectorCommand cmd)
         {
             var local = NetworkInterface.Instance.LocalPlayer;
-            if (_request == null || _timeout == 0 || _registry != registry || !Current(local) || !cmd.Reply ||
-                cmd.Survey != _survey || cmd.WorldHash != _hostHash || cmd.Revision != _revision ||
-                cmd.Page != _request.Page || cmd.Summary != _request.Summary ||
-                cmd.MaxPage > SectorPlan.LastPage) return;
+            if (!AcceptsReply(_request, cmd, local.NowMs, _timeout) || _registry != registry || !Current(local)) return;
             var table = registry.Sectors;
             if (cmd.Summary && cmd.Page == 0) _hostMax = cmd.MaxPage;
             else if (_hostMax != cmd.MaxPage) { End(); return; }
@@ -227,7 +231,7 @@ namespace CS2M.Systems
                 if (Remote.Count == 0) return;
                 // Terrain readback can update already committed road furniture on
                 // later frames. Repair only a verified child, never its parent road.
-                if (!rounding && _registry.AlignSectorDecorations(Here, Remote) > 0)
+                if (complete && !rounding && _registry.AlignSectorDecorations(Here, Remote) > 0)
                 {
                     Status = 1;
                     NetworkInterface.Instance.LocalPlayer.Recovery.Clear();
@@ -296,19 +300,23 @@ namespace CS2M.Systems
             finally { End(); }
         }
 
+        internal static bool IsMaterialChange(SectorRecord a, SectorRecord b)
+        {
+            double dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
+            if (a.Fingerprint == 0 || b.Fingerprint == 0 ||
+                dx * dx + dy * dy + dz * dz > 0.02 * 0.02 ||
+                a.Curve != null && b.Curve != null && SectorPrecision.CurveDelta(a.Curve, b.Curve) > 0.02)
+                return true;
+            // Upgrades and reconnected roads can keep the same coordinates.
+            return SectorPrecision.Classify(a, b) is "kind" or "prefab" or "bindings";
+        }
+
         private static void CheckRecovery()
         {
             var local = NetworkInterface.Instance.LocalPlayer;
             bool material = local.Construction.FailedRevision != 0;
             for (int i = 0; !material && i < Here.Count; i++)
-            {
-                var a = Here[i];
-                var b = Remote[i];
-                double dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
-                material = a.Fingerprint == 0 || b.Fingerprint == 0 ||
-                    dx * dx + dy * dy + dz * dz > 0.02 * 0.02 ||
-                    a.Curve != null && b.Curve != null && SectorPrecision.CurveDelta(a.Curve, b.Curve) > 0.02;
-            }
+                material = IsMaterialChange(Here[i], Remote[i]);
             if (!local.Recovery.Observe(local.NowMs, _revision, _localHash, _hostHash, Current(local), material))
                 return;
             // Keep checking bindings and leave a full reload to the client.

@@ -33,6 +33,32 @@ namespace CS2M.Systems
         internal static string WithDetail(string key, string detail) =>
             string.IsNullOrEmpty(key) ? key : key + DetailMarker + detail;
 
+        // A temporary collision can disappear as the game settles the positions.
+        // Drop its old suffix only for an exact, unrefined key sent by the host.
+        // An ambiguous key still fails the full batch check in Match.
+        internal static void RefreshUnbound<T>(List<(T entity, string key)> items,
+            IReadOnlyList<EntityNetIdBinding> host, Func<T, string> readUnboundKey, Func<T, string> describe)
+        {
+            HashSet<string> hostKeys = null;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                string key = readUnboundKey(item.entity);
+                if (key == null) continue;
+                if (HasDetail(item.key))
+                {
+                    if (hostKeys == null)
+                    {
+                        hostKeys = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var binding in host)
+                            if (binding != null) hostKeys.Add(binding.CanonicalKey);
+                    }
+                    if (!hostKeys.Contains(key)) key = WithDetail(key, describe(item.entity));
+                }
+                items[i] = (item.entity, key);
+            }
+        }
+
         public static void RefineDuplicates<T>(List<(T entity, string key)> items, Func<T, string> describe)
         {
             if (items.Count < 2) return;
@@ -78,20 +104,20 @@ namespace CS2M.Systems
             // Check the entire batch before yielding. A later conflict invalidates both bindings.
             var remoteIndices = new Dictionary<string, int>(bindings.Count, StringComparer.Ordinal);
             var seenIds = new HashSet<ulong>();
-            var duplicateIds = new HashSet<ulong>();
+            HashSet<ulong> duplicateIds = null;
             for (int i = 0; i < bindings.Count; i++)
             {
                 EntityNetIdBinding binding = bindings[i];
                 if (binding == null) continue;
                 AddKey(remoteIndices, binding.CanonicalKey, i);
-                if (!seenIds.Add(binding.NetId)) duplicateIds.Add(binding.NetId);
+                if (!seenIds.Add(binding.NetId)) (duplicateIds ??= new HashSet<ulong>()).Add(binding.NetId);
             }
 
             foreach (EntityNetIdBinding binding in bindings)
             {
                 string key = binding?.CanonicalKey;
                 if (key == null || !remoteIndices.TryGetValue(key, out int remote) || remote < 0) continue;
-                if (binding.NetId == 0 || duplicateIds.Contains(binding.NetId))
+                if (binding.NetId == 0 || duplicateIds?.Contains(binding.NetId) == true)
                 {
                     remoteIndices[key] = -1;
                     continue;

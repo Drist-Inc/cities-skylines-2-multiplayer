@@ -77,3 +77,34 @@
     font-size: var(--fontSizeS);
     color: #cee3f3;
 }
+
+.timings {
+    border-top: 1rem solid #37546b;
+    margin-top: 8rem;
+    padding-top: 4rem;
+    font-size: var(--fontSizeS);
+    color: #cee3f3;
+}
+
+.timings .row {
+    margin-top: 2rem;
+}
+
+.timings .current {
+    color: #79ebda;
+    font-weight: bold;
+}
+
+.timings .bytes,
+.timings .elapsed {
+    justify-content: flex-end;
+    white-space: nowrap;
+}
+
+.timings .bytes {
+    flex-grow: 1;
+}
+
+.timings .elapsed {
+    min-width: 76rem;
+}

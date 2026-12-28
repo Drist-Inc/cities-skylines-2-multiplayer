@@ -3,9 +3,9 @@ using System.Collections.Generic;
 
 namespace CS2M.Systems
 {
-    // Only entities classified exactly as KindTree participate. Their existing
-    // fingerprint depends on the network ID alone. Keep a dense handle list
-    // for the liveness check when Unity's tree order version changes.
+    // Standalone trees keep their horizontal placement until removal or rebind.
+    // Their sector slots also store the hashes needed for subtraction. Keep a
+    // dense handle list for liveness checks when Unity's tree order changes.
     internal sealed class TreeChecksums<T>
     {
         private readonly SectorTable _sectors;
@@ -30,15 +30,15 @@ namespace CS2M.Systems
         internal bool NeedsCheck(int orderVersion) => _checkedVersion != orderVersion;
         internal void Checked(int orderVersion) => _checkedVersion = orderVersion;
 
-        internal void Add(T entity, ulong id)
+        internal void Add(T entity, ulong id, ulong fingerprint)
         {
             if (id == 0) throw new ArgumentOutOfRangeException(nameof(id));
+            if (fingerprint == 0) throw new ArgumentOutOfRangeException(nameof(fingerprint));
             _slots.Add(entity, (Count, id));
             _handles.Add(entity);
-            ulong hash = SectorPrecision.Mix(id);
-            Xor ^= hash;
-            Sum = unchecked(Sum + hash);
-            _sectors.StageTree(id, hash, true);
+            Xor ^= fingerprint;
+            Sum = unchecked(Sum + fingerprint);
+            _sectors.StageTree(id, fingerprint);
         }
 
         internal bool Remove(T entity)
@@ -53,10 +53,9 @@ namespace CS2M.Systems
             }
             _handles.RemoveAt(last);
             _slots.Remove(entity);
-            ulong hash = SectorPrecision.Mix(item.id);
+            ulong hash = _sectors.StageTree(item.id, 0);
             Xor ^= hash;
             Sum = unchecked(Sum - hash);
-            _sectors.StageTree(item.id, hash, false);
             return true;
         }
 

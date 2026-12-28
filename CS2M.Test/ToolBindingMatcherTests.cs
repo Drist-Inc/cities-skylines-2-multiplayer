@@ -33,6 +33,39 @@ namespace CS2M.Test
         }
 
         [Test]
+        public void RetryDropsStaleCollisionDetailsOnlyForExactHostKeys()
+        {
+            var local = new List<(int entity, string key)>
+            {
+                (0, Position(0)), (1, Position(0)), (2, Position(0)), (3, Position(300))
+            };
+            ToolBindingMatcher.RefineDuplicates(local, i => $"slot-{i}");
+            var host = new[]
+            {
+                Binding(Position(100), 11), Binding(Position(0), 12),
+                Binding(ToolBindingMatcher.WithDetail(Position(200), "slot-2"), 13), Binding(Position(300), 14)
+            };
+            var matches = ToolBindingMatcher.Match(local.Select(i => i.key).ToArray(), host);
+            Assert.That(matches, Is.EqualTo(new[] { (3, 14UL) }));
+
+            var settled = new[] { Position(0), Position(100), Position(201), null };
+            ToolBindingMatcher.RefreshUnbound(local, host, i => settled[i], i => $"slot-{i}");
+            Assert.That(local[3].key, Is.EqualTo(Position(300)));
+            Assert.That(ToolBindingMatcher.Match(local.Select(i => i.key).ToArray(), host),
+                Is.EquivalentTo(new[] { (1, 11UL), (0, 12UL), (2, 13UL), (3, 14UL) }));
+        }
+
+        [Test]
+        public void RetryDoesNotResolveAStillAmbiguousCollisionByOrder()
+        {
+            var local = new List<(int entity, string key)> { (0, Position(0)), (1, Position(0)) };
+            ToolBindingMatcher.RefineDuplicates(local, i => $"slot-{i}");
+            var host = new[] { Binding(Position(0), 11), Binding(Position(100), 12) };
+            ToolBindingMatcher.RefreshUnbound(local, host, _ => Position(0), i => $"slot-{i}");
+            Assert.That(ToolBindingMatcher.Match(local.Select(i => i.key).ToArray(), host), Is.Empty);
+        }
+
+        [Test]
         public void EqualChildrenRemainAmbiguousAndBackgroundDiscoveryRejectsApproximateMatches()
         {
             var local = new List<(int entity, string key)> { (100, Position(8)), (101, Position(8)) };

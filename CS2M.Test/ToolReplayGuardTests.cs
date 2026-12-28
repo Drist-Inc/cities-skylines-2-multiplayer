@@ -267,24 +267,57 @@ namespace CS2M.Test
         [TestCase(float.NaN)]
         [TestCase(float.PositiveInfinity)]
         [TestCase(float.NegativeInfinity)]
-        public void RejectsNonFiniteValuesInEveryCourseAndEndpointField(float invalid)
+        public void RejectsNonFiniteValuesInEveryToolGeometryField(float invalid)
         {
             var guard = new ToolReplayGuard();
             ToolActionCommand cmd = Road();
             NetCourseDto course = cmd.Definitions[0].NetCourse;
-            foreach (object part in new object[] { course, course.Start, course.End })
+            var obj = new ObjectDefinitionDto();
+            var owner = new OwnerDefinitionDto();
+            var brush = new BrushDefinitionDto { Size = 8, Strength = -1 };
+            var zone = new ZoningDto();
+            var area = new AreaNodeDto();
+            cmd.Definitions.Add(new SerializedToolDefinition { ObjectDef = obj, OwnerDef = owner });
+            cmd.Definitions.Add(new SerializedToolDefinition { BrushDef = brush });
+            cmd.Definitions.Add(new SerializedToolDefinition { Zoning = zone });
+            cmd.Definitions.Add(new SerializedToolDefinition { AreaNodes = new() { area, new(), new() } });
+            foreach (object part in new object[] { course, course.Start, course.End, obj, owner, brush, zone, area })
             {
                 foreach (PropertyInfo field in part.GetType().GetProperties())
                 {
                     if (field.PropertyType != typeof(float)) continue;
                     object original = field.GetValue(part);
                     field.SetValue(part, invalid);
-                    Assert.That(guard.GetRejection(cmd), Is.Not.Null, field.Name);
+                    Assert.That(guard.GetRejection(cmd), Is.Not.Null, $"{part.GetType().Name}.{field.Name}");
                     field.SetValue(part, original);
                 }
             }
 
             Assert.That(guard.GetRejection(cmd), Is.Null);
+        }
+
+        [Test]
+        public void BrushAllowsLoweringButRejectsAnInvalidSizeOrNegativeTime()
+        {
+            var guard = new ToolReplayGuard();
+            var brush = new BrushDefinitionDto { Size = 8, Strength = -0.5f };
+            var cmd = new ToolActionCommand { Definitions = { new SerializedToolDefinition { BrushDef = brush } } };
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+            brush.Size = 0;
+            Assert.That(guard.GetRejection(cmd), Does.Contain("brush"));
+            brush.Size = -1;
+            Assert.That(guard.GetRejection(cmd), Does.Contain("brush"));
+            brush.Size = 8;
+            brush.Time = -1;
+            Assert.That(guard.GetRejection(cmd), Does.Contain("brush"));
+        }
+
+        [Test]
+        public void PermanentDefinitionsCannotBypassThePreview()
+        {
+            var cmd = Road();
+            cmd.Definitions[0].Flags = 1; // CreationFlags.Permanent
+            Assert.That(new ToolReplayGuard().GetRejection(cmd, true), Does.Contain("Permanent"));
         }
     }
 }

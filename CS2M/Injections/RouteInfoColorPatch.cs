@@ -1,6 +1,7 @@
 using Game.Routes;
 using Game.UI.InGame;
 using HarmonyLib;
+using Unity.Entities;
 
 namespace CS2M.Injections
 {
@@ -9,13 +10,18 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(ColorSection), "OnSetColor")]
     internal static class RouteInfoColorPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
+        internal static bool CanSetColor(EntityManager em, Entity route) =>
+            em.Exists(route) && !em.HasComponent<Game.Common.Deleted>(route) &&
+            em.HasComponent<Route>(route) && em.HasBuffer<RouteWaypoint>(route) &&
+            em.HasComponent<Color>(route) && (em.HasComponent<TransportLine>(route) || em.HasComponent<WorkRoute>(route));
+
         private static void Postfix(ColorSection __instance, UnityEngine.Color __0)
         {
             if (!CityPatchGuard.ShouldSend()) return;
             var route = __instance.World.GetExistingSystemManaged<SelectedInfoUISystem>().selectedEntity;
-            var em = __instance.World.EntityManager;
-            if (em.Exists(route) && em.HasComponent<Route>(route) && em.HasBuffer<RouteWaypoint>(route) &&
-                em.HasComponent<Color>(route) && (em.HasComponent<TransportLine>(route) || em.HasComponent<WorkRoute>(route)))
+            if (CanSetColor(__instance.World.EntityManager, route))
                 RouteColorPatch.Postfix(route, __0);
         }
     }

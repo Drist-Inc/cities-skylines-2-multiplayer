@@ -5,6 +5,7 @@ using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.City;
 using CS2M.Commands.Data.Tools;
+using CS2M.Commands.Handler.City;
 using CS2M.Networking;
 using CS2M.Systems;
 using Game.Areas;
@@ -23,6 +24,11 @@ namespace CS2M.Injections
 {
     internal static class CityPatchGuard
     {
+        // The game is visible during catch-up. Allow authoritative replay, but
+        // block local panel writes before they can change the client's world.
+        internal static bool AllowPanelChange() => !Command.IsMultiplayerActive ||
+            !NetworkInterface.Instance.LocalPlayer.WaitingForEdits || IgnoreHelper.Instance.IsIgnored();
+
         public static bool ShouldSend()
         {
             return Command.IsMultiplayerActive &&
@@ -47,10 +53,10 @@ namespace CS2M.Injections
                 districts = new List<ulong>(buf.Length);
                 for (int i = 0; i < buf.Length; i++)
                 {
-                    if (registry.TryGetNetId(buf[i].m_District, out ulong dId))
-                    {
-                        districts.Add(dId);
-                    }
+                    // This is a replacement, so omitting an unresolved district
+                    // would remove it on every other peer.
+                    if (!registry.TryGetNetId(buf[i].m_District, out ulong dId)) return;
+                    districts.Add(dId);
                 }
             }
 
@@ -61,10 +67,8 @@ namespace CS2M.Injections
                 overlayDistricts = new List<ulong>(buf.Length);
                 for (int i = 0; i < buf.Length; i++)
                 {
-                    if (registry.TryGetNetId(buf[i].m_District, out ulong dId))
-                    {
-                        overlayDistricts.Add(dId);
-                    }
+                    if (!registry.TryGetNetId(buf[i].m_District, out ulong dId)) return;
+                    overlayDistricts.Add(dId);
                 }
             }
 
@@ -94,8 +98,11 @@ namespace CS2M.Injections
             var models = new List<VehicleModelEntry>(buf.Length);
             for (int i = 0; i < buf.Length; i++)
             {
-                prefabs.TryGetPrefabKey(buf[i].m_PrimaryPrefab, out NetPrefabKey pKey);
-                prefabs.TryGetPrefabKey(buf[i].m_SecondaryPrefab, out NetPrefabKey sKey);
+                var model = buf[i];
+                NetPrefabKey pKey = null, sKey = null;
+                if (model.m_PrimaryPrefab != Entity.Null && !prefabs.TryGetPrefabKey(model.m_PrimaryPrefab, out pKey)) return;
+                if (model.m_SecondaryPrefab != Entity.Null && !prefabs.TryGetPrefabKey(model.m_SecondaryPrefab, out sKey)) return;
+                if (pKey == null && sKey == null) return;
                 models.Add(new VehicleModelEntry { Primary = pKey, Secondary = sKey });
             }
 
@@ -107,9 +114,23 @@ namespace CS2M.Injections
         }
     }
 
+    [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.TaxRate), MethodType.Setter)]
+    internal static class TaxSetTotalPatch
+    {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
+        private static void Postfix(int __0)
+        {
+            if (!CityPatchGuard.ShouldSend()) return;
+            CommandInternal.Instance.SendToAll(new TaxRateCommand { Kind = TaxChangeKind.Total, Rate = __0 });
+        }
+    }
+
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetTaxRate))]
     internal static class TaxSetAreaPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(TaxAreaType areaType, int rate)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -125,6 +146,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetResidentialTaxRate))]
     internal static class TaxSetResidentialPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(int jobLevel, int rate)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -140,6 +163,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetCommercialTaxRate))]
     internal static class TaxSetCommercialPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Resource resource, int rate)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -155,6 +180,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetIndustrialTaxRate))]
     internal static class TaxSetIndustrialPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Resource resource, int rate)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -170,6 +197,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetOfficeTaxRate))]
     internal static class TaxSetOfficePatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Resource resource, int rate)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -185,6 +214,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(CityServiceBudgetSystem), nameof(CityServiceBudgetSystem.SetServiceBudget))]
     internal static class ServiceBudgetPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Entity servicePrefab, int percentage)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -203,6 +234,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(ServiceFeeSystem), nameof(ServiceFeeSystem.SetFee))]
     internal static class ServiceFeePatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(PlayerResource resource, float value)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -217,6 +250,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(LoanSystem), nameof(LoanSystem.ChangeLoan))]
     internal static class LoanChangePatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(int amount)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -227,6 +262,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(DevTreeSystem), nameof(DevTreeSystem.Purchase), new[] { typeof(Entity) })]
     internal static class DevTreePurchasePatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Entity node)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -241,20 +278,87 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(MapTilePurchaseSystem), nameof(MapTilePurchaseSystem.UnlockTile))]
     internal static class MapTileUnlockPatch
     {
-        public static void Postfix(Entity area)
+        private static void Prefix(EntityManager __0, Entity __1, out bool __state)
         {
-            if (!CityPatchGuard.ShouldSend()) return;
+            __state = Command.CurrentRole == MultiplayerRole.Server && CityPatchGuard.ShouldSend() &&
+                MapTilePurchaseHandler.IsLockedTile(__0, __1);
+        }
+
+        private static void Postfix(EntityManager __0, Entity __1, bool __state)
+        {
+            if (!__state || __0.HasComponent<Game.Common.Native>(__1)) return;
             var registry = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
-            if (registry != null && registry.TryGetNetId(area, out ulong netId))
+            if (registry != null && registry.TryGetNetId(__1, out ulong netId))
             {
                 CommandInternal.Instance.SendToAll(new MapTileUnlockCommand { TileNetId = netId });
             }
         }
     }
 
+    [HarmonyPatch(typeof(MapTilePurchaseSystem), nameof(MapTilePurchaseSystem.PurchaseSelection))]
+    internal static class MapTilePurchasePatch
+    {
+        private static readonly System.Action<MapTilePurchaseSystem> UpdateStatus =
+            AccessTools.MethodDelegate<System.Action<MapTilePurchaseSystem>>(
+                AccessTools.DeclaredMethod(typeof(MapTilePurchaseSystem), "UpdateStatus"));
+
+        private static bool Prefix(MapTilePurchaseSystem __instance)
+        {
+            if (!CityPatchGuard.AllowPanelChange()) return false;
+            if (Command.CurrentRole != MultiplayerRole.Client || !CityPatchGuard.ShouldSend()) return true;
+
+            // Only the host spends city funds. Leave the selection intact until
+            // the host confirms, so a stale quote can be reviewed and retried.
+            UpdateStatus(__instance);
+            if (__instance.status != TilePurchaseErrorFlags.None || __instance.cost < 0 ||
+                !MapTilePurchaseHandler.GetSelections(__instance, true, out var selection)) return false;
+            var registry = __instance.World.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+            if (registry == null) return false;
+            var ids = new List<ulong>(selection.Length);
+            for (int i = 0; i < selection.Length; i++)
+            {
+                var tile = selection[i].m_Entity;
+                if (!MapTilePurchaseHandler.IsLockedTile(__instance.EntityManager, tile)) continue;
+                if (!registry.TryGetNetId(tile, out ulong id)) return false;
+                ids.Add(id);
+            }
+            if (ids.Count != 0)
+                CommandInternal.Instance.SendToServer(new MapTilePurchaseCommand
+                {
+                    TileNetIds = ids,
+                    QuotedCost = __instance.cost
+                });
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(VisualCustomizeSection), "OnToggleHistorical")]
+    internal static class BuildingHistoricalPatch
+    {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
+        private static void Postfix(VisualCustomizeSection __instance)
+        {
+            if (!CityPatchGuard.ShouldSend()) return;
+            var world = __instance.World;
+            var info = world.GetExistingSystemManaged<SelectedInfoUISystem>();
+            var registry = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+            if (info == null || registry == null || !registry.TryGetNetId(info.selectedEntity, out ulong id) ||
+                !BuildingHistoricalHandler.CanSet(world.EntityManager, info.selectedEntity)) return;
+            var flags = world.EntityManager.GetComponentData<Game.Buildings.Building>(info.selectedEntity).m_Flags;
+            CommandInternal.Instance.SendToAll(new BuildingHistoricalCommand
+            {
+                BuildingNetId = id,
+                Historical = (flags & Game.Buildings.BuildingFlags.Historical) != 0
+            });
+        }
+    }
+
     [HarmonyPatch(typeof(PoliciesUISystem), "ModifyPolicy")]
     internal static class PolicyModifyPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Entity target, Entity policy, bool active, float adjustment)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -287,9 +391,25 @@ namespace CS2M.Injections
         }
     }
 
+    // The toolbar writes CityConfigurationSystem.cityName directly. Patching the
+    // property itself would also broadcast the name during save initialization.
+    [HarmonyPatch(typeof(ToolbarBottomUISystem), "SetCityName")]
+    internal static class CityNamePatch
+    {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
+        private static void Postfix(string __0)
+        {
+            if (!CityPatchGuard.ShouldSend()) return;
+            CommandInternal.Instance.SendToAll(new CustomNameCommand { IsCityTarget = true, Name = __0 ?? string.Empty });
+        }
+    }
+
     [HarmonyPatch(typeof(NameSystem), nameof(NameSystem.SetCustomName))]
     internal static class CustomNamePatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Entity entity, string name)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -317,6 +437,8 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TransportationOverviewUISystem), "SetLineColor")]
     internal static class RouteColorPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(Entity entity, Color32 color)
         {
             if (!CityPatchGuard.ShouldSend()) return;
@@ -349,10 +471,12 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(DistrictsSection), nameof(DistrictsSection.RemoveServiceDistrict))]
     internal static class ServiceDistrictRemovePatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(DistrictsSection __instance)
         {
             if (!CityPatchGuard.ShouldSend()) return;
-            Entity selected = Traverse.Create(__instance).Property<Entity>("selectedEntity").Value;
+            Entity selected = __instance.World.GetExistingSystemManaged<SelectedInfoUISystem>().selectedEntity;
             CityPatchGuard.BroadcastServiceDistricts(selected);
         }
     }
@@ -360,10 +484,12 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(SelectVehiclesSection), "SelectVehicleModel")]
     internal static class SelectVehicleModelPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(SelectVehiclesSection __instance)
         {
             if (!CityPatchGuard.ShouldSend()) return;
-            Entity selected = Traverse.Create(__instance).Property<Entity>("selectedEntity").Value;
+            Entity selected = __instance.World.GetExistingSystemManaged<SelectedInfoUISystem>().selectedEntity;
             CityPatchGuard.BroadcastVehicleModels(selected);
         }
     }
@@ -371,10 +497,12 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(SelectVehiclesSection), "DeselectVehicleModel")]
     internal static class DeselectVehicleModelPatch
     {
+        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+
         public static void Postfix(SelectVehiclesSection __instance)
         {
             if (!CityPatchGuard.ShouldSend()) return;
-            Entity selected = Traverse.Create(__instance).Property<Entity>("selectedEntity").Value;
+            Entity selected = __instance.World.GetExistingSystemManaged<SelectedInfoUISystem>().selectedEntity;
             CityPatchGuard.BroadcastVehicleModels(selected);
         }
     }

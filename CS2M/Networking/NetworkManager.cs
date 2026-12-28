@@ -8,6 +8,7 @@ using CS2M.API.Commands;
 using CS2M.API.Helpers;
 using CS2M.API.Networking;
 using CS2M.Commands;
+using CS2M.Commands.Data.City;
 using CS2M.Commands.Data.Internal;
 using CS2M.Commands.Data.Tools;
 using CS2M.Commands.Handler.Internal;
@@ -32,6 +33,7 @@ namespace CS2M.Networking
         private readonly NetManager _netManager;
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly List<(NetPeer Peer, long Deadline)> _pendingHandshakes = new();
+        private readonly PanelInbox _panelCommands = new();
         private ConnectionConfig _connectionConfig;
         private IPEndPoint _connectEndpoint;
         private NetPeer _serverPeer;
@@ -123,8 +125,7 @@ namespace CS2M.Networking
 
             try
             {
-                byte[] payload = reader.GetRemainingBytes();
-                CommandBase command = CommandInternal.Instance.Deserialize(payload);
+                CommandBase command = CommandInternal.Instance.Deserialize(reader.GetRemainingBytesSegment());
                 if (command == null)
                 {
                     Log.Warn($"Received null command from peer {peer.Id}");
@@ -140,9 +141,10 @@ namespace CS2M.Networking
 
                 if (command is WorldTransferCommand { Kind: WorldTransferKind.Block })
                 {
-                    Log.Trace($"NetworkManager: OnNetworkReceiveEvent [PeerId: {peer.Id}] {command.GetType().Name}");
+                    if (Log.Logger.isTraceEnabled)
+                        Log.Trace($"NetworkManager: OnNetworkReceiveEvent [PeerId: {peer.Id}] {command.GetType().Name}");
                 }
-                else
+                else if (Log.Logger.isDebugEnabled)
                 {
                     Log.Debug($"NetworkManager: OnNetworkReceiveEvent [PeerId: {peer.Id}] {command.GetType().Name}");
                 }
@@ -189,24 +191,48 @@ namespace CS2M.Networking
                     command.SenderId = senderPlayer.PlayerId;
                 }
 
-                bool queuedInTransaction = TransactionHandler.CheckReceived(handler, command);
-                if (!queuedInTransaction)
+#if CS2M_TEST_FAULTS
+                if (!_isServer && command is ToolActionCommand edit &&
+                    Helpers.TestPipeServer.Instance?.DropOnce(edit.Revision) == true) return;
+#endif
+                // PreTool can receive packets while EndFrameBarrier is closed.
+                // UI actions that enqueue ECS events must run in PreSimulation.
+                if (RequiresPanelPhase(command))
                 {
-                    using (IgnoreHelper.Instance.Scope())
+                    var local = NetworkInterface.Instance.LocalPlayer;
+                    if (!_panelCommands.Enqueue(handler, command, peer, ToolSyncState.Session,
+                        _isServer ? null : local.Construction))
                     {
-                        handler.Parse(command);
+                        Log.Warn($"Panel command backlog exceeded for peer {peer.Id}, a fresh snapshot is required.");
+                        if (_isServer) NetworkInterface.Instance.GetPlayerByPeer(peer)?.Disconnect();
+                        else local.Disconnected(DisconnectReason.ConnectionFailed);
                     }
+                    return;
                 }
 
-                if (!_stopped && _isServer && handler.RelayOnServer)
-                {
-                    RelayToOtherJoinedClients(command, peer, handler.Channel);
-                }
+                Dispatch(handler, command, peer);
             }
             catch (Exception ex)
             {
                 Log.Error($"Error processing packet from peer {peer.Id}", ex);
             }
+        }
+
+        internal static bool RequiresPanelPhase(CommandBase command) =>
+            command is PolicyModifyCommand or RouteColorCommand or ServiceBudgetCommand or ServiceFeeCommand
+                or DevTreePurchaseCommand or MapTileUnlockCommand or CustomNameCommand or TaxRateCommand
+                or LoanChangeCommand or ServiceDistrictSyncCommand or VehicleModelSyncCommand
+                or MapTilePurchaseCommand or BuildingHistoricalCommand;
+
+        private void Dispatch(CommandHandler handler, CommandBase command, NetPeer peer)
+        {
+            if (!TransactionHandler.CheckReceived(handler, command))
+            {
+                using (IgnoreHelper.Instance.Scope()) handler.Parse(command);
+            }
+
+            if (!_stopped && _isServer && handler.RelayOnServer)
+                RelayToOtherJoinedClients(command, peer, handler.Channel);
         }
 
         public void RelayToOtherJoinedClients(CommandBase command, NetPeer excludePeer, DeliveryChannel channel)
@@ -217,46 +243,36 @@ namespace CS2M.Networking
                 return;
             }
 
-            List<Player> joined = NetworkInterface.Instance.PlayerListJoined;
-            bool hasRecipient = false;
-            for (int i = 0; i < joined.Count; i++)
+            SendToPeers(command, excludePeer, channel, false);
+        }
+
+        // Panel edits committed after a save must follow the same ordered backlog
+        // as construction. Serialize at most once, even when some peers are loading.
+        private static void SendToPeers(CommandBase command, NetPeer origin, DeliveryChannel channel, bool beforeJoin)
+        {
+            bool panel = RequiresPanelPhase(command);
+            var network = NetworkInterface.Instance;
+            var targets = beforeJoin || panel ? network.PlayerListConnected : network.PlayerListJoined;
+            byte[] data = null;
+            var mode = GetDeliveryMethod(channel);
+            int sent = 0;
+            for (int i = 0; i < targets.Count; ++i)
             {
-                if (joined[i] is RemotePlayer rp &&
-                    rp.NetPeer != null &&
-                    rp.NetPeer.ConnectionState == ConnectionState.Connected &&
-                    (excludePeer == null || rp.NetPeer.Id != excludePeer.Id))
+                if (targets[i] is not RemotePlayer player ||
+                    player.NetPeer?.ConnectionState != ConnectionState.Connected) continue;
+                if (panel && player.Upload != null)
                 {
-                    hasRecipient = true;
-                    break;
-                }
-            }
-
-            if (!hasRecipient)
-            {
-                return;
-            }
-
-            byte[] serialized = CommandInternal.Instance.Serialize(command);
-            DeliveryMethod method = GetDeliveryMethod(channel);
-            byte channelByte = (byte)channel;
-
-            for (int i = 0; i < joined.Count; i++)
-            {
-                if (joined[i] is not RemotePlayer remotePlayer || remotePlayer.NetPeer == null)
-                {
+                    data ??= CommandInternal.Instance.Serialize(command);
+                    player.DeliverConstruction(data, origin);
                     continue;
                 }
-
-                if (excludePeer != null && remotePlayer.NetPeer.Id == excludePeer.Id)
-                {
-                    continue;
-                }
-
-                if (remotePlayer.NetPeer.ConnectionState == ConnectionState.Connected)
-                {
-                    remotePlayer.NetPeer.Send(serialized, channelByte, method);
-                }
+                if (ReferenceEquals(player.NetPeer, origin) ||
+                    (panel && player.PlayerStatus != PlayerStatus.PLAYING)) continue;
+                data ??= CommandInternal.Instance.Serialize(command);
+                player.NetPeer.Send(data, (byte)channel, mode);
+                ++sent;
             }
+            if (sent > 0 && Log.Logger.isDebugEnabled) Log.Debug($"Sending {command.GetType().Name} to {sent} clients");
         }
 
         private void ListenerOnPeerConnectedEvent(NetPeer peer)
@@ -330,6 +346,8 @@ namespace CS2M.Networking
         public delegate bool OnClientConnectFailed();
         public delegate bool OnClientDisconnect(DisconnectReason reason);
 
+        internal int PendingPanels => _panelCommands.Count;
+
         internal void PollGameplay()
         {
             if (!_stopped) _netManager.PollEvents();
@@ -340,6 +358,24 @@ namespace CS2M.Networking
             // Dispatch queued results before checking the clock, including after a long loading frame.
             PollGameplay();
             if (_stopped) return;
+
+            for (int i = 0; i < PanelInbox.PerUpdate && _panelCommands.Count != 0; ++i)
+            {
+                var local = NetworkInterface.Instance.LocalPlayer;
+                if (!_panelCommands.TryTake(ToolSyncState.Session, local.Construction, out var item)) break;
+                if (item.session != ToolSyncState.Session || local.PlayerStatus != PlayerStatus.PLAYING ||
+                    item.sender.ConnectionState != ConnectionState.Connected ||
+                    (_isServer && !NetworkInterface.Instance.IsPeerJoined(item.sender))) continue;
+                try
+                {
+                    Dispatch(item.handler, item.command, item.sender);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"Could not apply {item.command.GetType().Name} from peer {item.sender.Id}", ex);
+                }
+                if (_stopped) return;
+            }
 
             long now = _clock.ElapsedMilliseconds;
             if (_connectDeadline != 0 && now >= _connectDeadline)
@@ -375,11 +411,7 @@ namespace CS2M.Networking
                     continue;
 
                 var data = player.Upload != null ? entry.Action : entry.ForPlayer(player.PlayerId, player.JoinedThrough);
-                if (!player.DeliverConstruction(data, null))
-                {
-                    Log.Warn($"[WorldTransfer] #{player.Upload.Id} too many pending construction edits. Reconnect for a fresh map.");
-                    player.Disconnect();
-                }
+                player.DeliverConstruction(data, null);
             }
         }
 
@@ -392,46 +424,7 @@ namespace CS2M.Networking
             }
 
             CommandHandler handler = CommandInternal.Instance.GetCommandHandler(message.GetType());
-            bool allowBeforeJoined = handler != null && handler.AllowBeforeJoined;
-            List<Player> targets = allowBeforeJoined
-                ? NetworkInterface.Instance.PlayerListConnected
-                : NetworkInterface.Instance.PlayerListJoined;
-
-            bool hasRecipient = false;
-            for (int i = 0; i < targets.Count; i++)
-            {
-                if (targets[i] is RemotePlayer rp &&
-                    rp.NetPeer != null &&
-                    rp.NetPeer.ConnectionState == ConnectionState.Connected)
-                {
-                    hasRecipient = true;
-                    break;
-                }
-            }
-
-            if (!hasRecipient)
-            {
-                return;
-            }
-
-            DeliveryChannel channel = handler?.Channel ?? DeliveryChannel.Gameplay;
-            byte[] data = CommandInternal.Instance.Serialize(message);
-            DeliveryMethod method = GetDeliveryMethod(channel);
-            byte channelByte = (byte)channel;
-
-            int sentCount = 0;
-            for (int i = 0; i < targets.Count; i++)
-            {
-                if (targets[i] is RemotePlayer rp &&
-                    rp.NetPeer != null &&
-                    rp.NetPeer.ConnectionState == ConnectionState.Connected)
-                {
-                    rp.NetPeer.Send(data, channelByte, method);
-                    sentCount++;
-                }
-            }
-
-            Log.Debug($"Sending {message.GetType().Name} to {sentCount} clients");
+            SendToPeers(message, null, handler?.Channel ?? DeliveryChannel.Gameplay, handler?.AllowBeforeJoined == true);
         }
 
         public void SendToClient(NetPeer peer, CommandBase message)
@@ -445,11 +438,16 @@ namespace CS2M.Networking
             byte[] data = CommandInternal.Instance.Serialize(message);
             peer.Send(data, (byte)channel, GetDeliveryMethod(channel));
 
-            Log.Debug($"Sending {message.GetType().Name} to client at {peer.Address}:{peer.Port}");
+            if (Log.Logger.isDebugEnabled) Log.Debug($"Sending {message.GetType().Name} to client at {peer.Address}:{peer.Port}");
         }
 
         public void SendToServer(CommandBase message)
         {
+#if CS2M_TEST_FAULTS
+            if (message is ToolActionCommand && Helpers.TestPipeServer.Instance?.DropRequest() == true) return;
+#endif
+            // Harmony postfixes run even after a prefix suppressed the local write.
+            if (RequiresPanelPhase(message) && NetworkInterface.Instance.LocalPlayer.WaitingForEdits) return;
             NetPeer server = _serverPeer;
             if (_stopped || server?.ConnectionState != ConnectionState.Connected)
             {
@@ -461,7 +459,7 @@ namespace CS2M.Networking
             byte[] data = CommandInternal.Instance.Serialize(message);
             server.Send(data, (byte)channel, GetDeliveryMethod(channel));
 
-            Log.Debug($"Sending {message.GetType().Name} to server");
+            if (Log.Logger.isDebugEnabled) Log.Debug($"Sending {message.GetType().Name} to server");
         }
 
         public bool StartServer(ConnectionConfig connectionConfig)
@@ -497,6 +495,7 @@ namespace CS2M.Networking
             _connectDeadline = 0;
             _serverPeer = null;
             _pendingHandshakes.Clear();
+            _panelCommands.Clear();
             _netManager.Stop();
             Log.Info("NetworkManager stopped.");
         }

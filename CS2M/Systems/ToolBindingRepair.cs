@@ -27,6 +27,7 @@ namespace CS2M.Systems
 
         private int TryBind(List<(Entity entity, string key)> local, List<EntityNetIdBinding> host, bool exactOnly = false)
         {
+            if (local.Count == 0 || host == null || host.Count == 0) return 0;
             int matched = 0;
             foreach (var (index, id) in ToolBindingMatcher.Match(local.ConvertAll(item => item.key), host, exactOnly))
             {
@@ -85,18 +86,10 @@ namespace CS2M.Systems
         // original batch. Never guess based on other nearby objects in the city.
         private bool Retry(Repair repair)
         {
-            for (int i = 0; i < repair.Local.Count; ++i)
-            {
-                Entity entity = repair.Local[i].entity;
-                if (!IsLive(entity)) return true;
-                if (!_registry.TryGetNetId(entity, out _))
-                {
-                    var key = _registry.GetCanonicalKey(entity);
-                    if (ToolBindingMatcher.HasDetail(repair.Local[i].key))
-                        key = ToolBindingMatcher.WithDetail(key, _registry.Describe(entity));
-                    repair.Local[i] = (entity, key);
-                }
-            }
+            foreach (var item in repair.Local)
+                if (!IsLive(item.entity)) return true;
+            ToolBindingMatcher.RefreshUnbound(repair.Local, repair.Host,
+                entity => _registry.TryGetNetId(entity, out _) ? null : _registry.GetCanonicalKey(entity), _registry.Describe);
             int matched = TryBind(repair.Local, repair.Host);
             if (matched != repair.Host.Count) return false;
             if (matched == repair.Local.Count)
