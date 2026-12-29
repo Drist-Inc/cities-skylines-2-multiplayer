@@ -7,7 +7,8 @@ namespace CS2M.Commands.Data.Internal
         Manifest = 1,
         Have = 2,
         Block = 3,
-        DeltaOffer = 4
+        DeltaOffer = 4,
+        CityKey = 5
     }
 
     // Sent once. Keep the per-block header independent of cache metadata.

@@ -1,11 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 
 namespace CS2M.Networking
 {
-    // One immutable base per host session. Never send its contents to the next peer.
+    // An immutable delta base. Never send its contents to the next peer.
     internal sealed class WorldSnapshot
     {
         internal const int Limit = 96 * 1024 * 1024;
@@ -29,6 +30,28 @@ namespace CS2M.Networking
             if (!WorldFrameCodec.TryParse(bytes, out var frames)) return null;
             using var sha = SHA256.Create();
             return new WorldSnapshot(bytes, sha.ComputeHash(manifest), frames);
+        }
+
+        // Host files store contiguous bytes. Recreate the same block manifest as the
+        // client before accepting the stored ID, without allocating a second save.
+        internal static WorldSnapshot ReadHostBase(BinaryReader reader)
+        {
+            const int size = WorldDownload.BlockSize;
+            const int hash = WorldDownload.HashSize;
+            long length = reader.BaseStream.Length - reader.BaseStream.Position - hash;
+            if (length < 4 * size || length > Limit) return null;
+            byte[] id = reader.ReadBytes(hash);
+            byte[] bytes = reader.ReadBytes((int)length);
+            if (bytes.Length != length || !WorldFrameCodec.TryParse(bytes, out var frames)) return null;
+
+            using var sha = SHA256.Create();
+            var manifest = new byte[((bytes.Length - 1) / size + 1) * hash];
+            for (int offset = 0; offset < bytes.Length; offset += size)
+            {
+                byte[] digest = sha.ComputeHash(bytes, offset, Math.Min(size, bytes.Length - offset));
+                Buffer.BlockCopy(digest, 0, manifest, offset / size * hash, hash);
+            }
+            return sha.ComputeHash(manifest).SequenceEqual(id) ? new WorldSnapshot(bytes, id, frames) : null;
         }
 
         // Slot headers alone are not trusted. Check the entire base before passing

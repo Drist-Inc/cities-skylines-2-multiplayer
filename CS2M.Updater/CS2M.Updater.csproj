@@ -5,7 +5,7 @@
         <PlatformTarget>x64</PlatformTarget>
         <Prefer32Bit>false</Prefer32Bit>
         <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
-        <Version>1.3.6</Version>
+        <Version>1.3.7</Version>
     </PropertyGroup>
     <ItemGroup>
         <Reference Include="System.IO.Compression" />

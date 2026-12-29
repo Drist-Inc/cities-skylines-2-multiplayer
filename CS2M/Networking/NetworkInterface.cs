@@ -24,6 +24,7 @@ namespace CS2M.Networking
 
         private int _nextTransferId;
         private WorldSnapshot _lastSnapshot;
+        private byte[] _lastSnapshotKey;
         internal ConstructionJournal Journal { get; } = new();
 
         private static NetworkInterface _instance;
@@ -62,6 +63,7 @@ namespace CS2M.Networking
         public void ResetPlayerLists()
         {
             _lastSnapshot = null;
+            _lastSnapshotKey = null;
             Journal.Clear();
             foreach (var remote in PlayerListConnected.OfType<RemotePlayer>()) remote.CancelTransfer();
             PlayerListConnected.Clear();
@@ -211,22 +213,44 @@ namespace CS2M.Networking
                     HostRecovery.Snapshot(stream, upload.SnapshotRevision);
                     var blocks = stream.GetSlices();
                     bool patches = WorldUpload.UseFramePatches(player.NetPeer.Address);
-                    var previous = _lastSnapshot;
-                    var manifest = await Task.Run(() => upload.Prepare(blocks, checked((int)stream.Length),
-                        previous, patches));
+                    var city = WorldCacheFiles.CityKey(Game.PSI.Telemetry.GetCurrentSession());
+                    var key = WorldCacheFiles.HostKey(city, player.Username);
+                    var store = new WorldSnapshotStore(System.IO.Path.Combine(
+                        UnityEngine.Application.persistentDataPath, "ModsData", "CS2M"));
+                    var previous = patches && (key == null ? _lastSnapshotKey == null :
+                        _lastSnapshotKey != null && key.SequenceEqual(_lastSnapshotKey)) ? _lastSnapshot : null;
+                    string source = previous == null ? "none" : "memory";
+                    var manifest = await Task.Run(() =>
+                    {
+                        if (patches && key != null && previous == null && stream.Length <= WorldSnapshot.Limit)
+                        {
+                            previous = store.Load(key);
+                            if (previous != null) source = "disk";
+                        }
+                        return upload.Prepare(blocks, checked((int)stream.Length), previous, patches);
+                    });
                     if (!Active()) return;
                     bool offered = upload.OfferTcp(manifest, player.NetPeer.Address, LocalPlayer.LocalPort, blocks);
-                    Log.Info($"[WorldTransfer] #{upload.Id} manifest {manifest.Manifest.TotalBytes} bytes, TCP offered={offered}.");
+                    Log.Info($"[WorldTransfer] #{upload.Id} manifest {manifest.Manifest.TotalBytes} bytes, TCP offered={offered}, city cache={city != null}, patch base={source}, delta offered={upload.DeltaOffer != null}.");
                     // Older 1.3.2 clients ignore unknown transfer kinds. Keep the manifest
                     // byte-compatible and send optional metadata first on the same ordered lane.
+                    if (city != null) LocalPlayer.SendToClient(player.NetPeer, new WorldTransferCommand
+                    {
+                        Kind = WorldTransferKind.CityKey, TransferId = upload.Id, Payload = city
+                    });
                     if (upload.DeltaOffer != null) LocalPlayer.SendToClient(player.NetPeer, upload.DeltaOffer);
                     LocalPlayer.SendToClient(player.NetPeer, manifest);
                     string summary = await Task.Run(() => upload.SendAsync(player.NetPeer, blocks, CommandInternal.Instance.Serialize));
                     Log.Info(summary);
                     if (Active())
                     {
-                        if (patches) _lastSnapshot = upload.Snapshot;
                         player.SetStatus(PlayerStatus.LOADING_MAP);
+                        if (upload.Snapshot != null)
+                        {
+                            _lastSnapshotKey = key;
+                            _lastSnapshot = upload.Snapshot;
+                            if (key != null) await Task.Run(() => store.Save(key, upload.Snapshot));
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (!Active())

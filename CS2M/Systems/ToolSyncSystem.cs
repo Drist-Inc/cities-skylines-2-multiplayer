@@ -44,7 +44,8 @@ namespace CS2M.Systems
         public static ServiceDistrictSelection PendingServiceDistricts;
         public static readonly LocalConstructionBatches<(Entity entity, string key)> PendingClientCreated = new();
 
-        public static bool CanCompareWorld => Incoming.Count == 0 && PendingRemoteAction == null && RemotePreview == null;
+        public static bool CanCompareWorld => Incoming.Count == 0 && PendingRemoteAction == null &&
+            RemotePreview == null && !TransformSync.Previewing;
 
         internal const string HostQueueFull = "Host construction queue full";
 
@@ -107,6 +108,7 @@ namespace CS2M.Systems
 
         public static void Reset(bool preserveHistory = false)
         {
+            TransformSync.Reset();
             // Keep RemotePreview until PostTool clears the Temp objects or the map unloads.
             Session++;
             Outbox.Reset();
@@ -775,7 +777,8 @@ namespace CS2M.Systems
             if (ToolSyncState.Incoming.Count == 0 && ToolSyncState.RemotePreview == null) return true;
             var tool = __instance.activeTool;
             var local = NetworkInterface.Instance.LocalPlayer;
-            bool drawing = local.CanEdit && (tool is ZoneToolSystem or TerrainToolSystem) && (Active(Primary(tool)) || Active(Secondary(tool)));
+            bool drawing = TransformSync.Previewing || local.CanEdit &&
+                (tool is ZoneToolSystem or TerrainToolSystem) && (Active(Primary(tool)) || Active(Secondary(tool)));
             return !ToolSyncState.ReserveRemoteFrame(
                 local.PlayerStatus == PlayerStatus.PLAYING,
                 local.CanEdit && tool != null && tool is not DefaultToolSystem, drawing);
@@ -874,6 +877,7 @@ namespace CS2M.Systems
 
         protected override void OnUpdate()
         {
+            TransformSync.Flush();
             PollBindingRepairs();
             var queue = ToolSyncState.Incoming;
             bool reserved = ToolSyncState.RemoteFrame;
@@ -966,6 +970,13 @@ namespace CS2M.Systems
                     {
                         if (ToolSyncState.RemotePreview == null) RememberSkipped(cmd);
                         Reject(cmd, reason);
+                    }
+                    else if (DirectEdits.Handles(cmd))
+                    {
+                        string error = DirectEdits.Apply(cmd, _registry);
+                        if (error == null) CompleteReplay(cmd);
+                        else Reject(cmd, error);
+                        ToolSyncState.OfferInputAfterCommit();
                     }
                     else if (cmd.Removal != AreaRemoval.None)
                     {
@@ -1193,9 +1204,10 @@ namespace CS2M.Systems
 
         internal void CompleteReplay(ToolActionCommand cmd)
         {
-            if (cmd.Removal == AreaRemoval.None) _commitWait.Report("ModificationEnd", cmd, 65);
+            bool creates = cmd.Removal == AreaRemoval.None && !DirectEdits.Handles(cmd);
+            if (creates) _commitWait.Report("ModificationEnd", cmd, 65);
             var collect = SyncWatch.Start();
-            var created = cmd.Removal == AreaRemoval.None ? _registry.CollectCreated() :
+            var created = creates ? _registry.CollectCreated() :
                 new List<(Entity entity, string key)>();
             collect.Report("collect", cmd);
             var commit = SyncWatch.Start();
@@ -1224,7 +1236,7 @@ namespace CS2M.Systems
                 // The journal assigns one revision to both the receipt and the replay.
                 RemotePlayer sender = NetworkInterface.Instance.GetPlayerById(cmd.SenderId);
                 cmd.AssignedBindings = bindings;
-                cmd.Decorations = _registry.CaptureDecorations(cmd);
+                cmd.Decorations = creates ? _registry.CaptureDecorations(cmd) : null;
                 CommandInternal.Instance.SendToOtherClients(cmd, sender);
                 NetworkInterface.Instance.Journal.ConfirmRemovals(cmd, CanResolve);
                 ToolSyncState.History.Record(cmd, "applied");
@@ -1326,6 +1338,9 @@ namespace CS2M.Systems
                         return $"Changed target detail #{reference.NetId}";
                 }
             }
+            // Direct edits never spawn a vanilla CreationDefinition. The adapter
+            // checks component types and topology against all live targets first.
+            if (DirectEdits.Handles(cmd)) return null;
             foreach (var dto in cmd.Definitions)
             {
                 if ((dto.Flags & (uint)CreationFlags.Delete) != 0 &&

@@ -81,6 +81,9 @@ namespace CS2M.Systems
                 {
                     return "Null tool definition";
                 }
+                if (definition.Move != null && cmd.EditKind != DirectEditKind.Transform ||
+                    definition.OptionChange != null && cmd.EditKind != DirectEditKind.ObjectOption)
+                    return "Unexpected direct edit data";
 
                 if ((definition.Flags & (uint)Game.Tools.CreationFlags.Permanent) != 0)
                     return "Permanent definition cannot be replayed as a preview";
@@ -163,7 +166,7 @@ namespace CS2M.Systems
                 }
             }
 
-            return null;
+            return DirectEdits.Handles(cmd) ? DirectEdits.Validate(cmd) : null;
         }
 
         private static bool IsFinite(ObjectDefinitionDto o) =>

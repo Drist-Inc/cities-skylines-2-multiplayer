@@ -125,7 +125,7 @@ namespace CS2M.Networking
             var request = new ToolActionCommand
             {
                 SenderId = playerId, AwaitHost = true, ToolName = old.ToolName,
-                References = old.References, Definitions = old.Definitions, Removal = old.Removal,
+                References = old.References, Definitions = old.Definitions, Removal = old.Removal, EditKind = old.EditKind,
                 BaseRevision = old.BaseRevision, ActionSeq = ToolSyncState.NextActionSeq++
             };
             if (!valid(request))

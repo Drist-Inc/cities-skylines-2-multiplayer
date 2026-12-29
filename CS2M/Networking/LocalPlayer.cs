@@ -26,11 +26,12 @@ namespace CS2M.Networking
         private WorldDownload _download;
         private byte[] _tcpToken;
         private WorldTransferCommand _deltaOffer;
+        private WorldTransferCommand _cityOffer;
+        private byte[] _downloadCity;
         private TcpWorldReceiver _tcp;
         internal int LocalPort => _networkManager?.LocalPort ?? 0;
         private WorldDownload _partial;
         private string _downloadHost;
-        private DateTime _resumeUntil;
         private int _transferId;
         internal readonly WorldJoinEdits JoinEdits = new();
         internal bool CanEdit => PlayerType != PlayerType.CLIENT || (PlayerStatus == PlayerStatus.PLAYING && JoinEdits.Ready);
@@ -86,7 +87,7 @@ namespace CS2M.Networking
                 _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.InvalidIP");
                 return false;
             }
-            if (_downloadHost != endpoint.ToString() || DateTime.UtcNow >= _resumeUntil) _partial = null;
+            if (_downloadHost != endpoint.ToString()) _partial = null;
             _downloadHost = endpoint.ToString();
             _transferId = 0;
             _clientConfig = config;
@@ -242,6 +243,13 @@ namespace CS2M.Networking
         {
             try
             {
+                if (cmd.Kind == WorldTransferKind.CityKey)
+                {
+                    if (cmd.TransferId > _transferId && _download == null && _opening == null &&
+                        cmd.Payload?.Length == WorldDownload.HashSize)
+                        _cityOffer = new WorldTransferCommand { TransferId = cmd.TransferId, Payload = cmd.Payload };
+                    return;
+                }
                 if (cmd.Kind == WorldTransferKind.DeltaOffer)
                 {
                     if (cmd.TransferId > _transferId && _download == null && _opening == null &&
@@ -274,9 +282,14 @@ namespace CS2M.Networking
                     _tcpToken = cmd.TcpToken?.Length == WorldTcp.TokenSize ? cmd.TcpToken : null;
                     var offer = _tcpToken != null && _deltaOffer?.TransferId == _transferId ? _deltaOffer.Payload : null;
                     _deltaOffer = null;
+                    var city = _cityOffer?.TransferId == _transferId ? _cityOffer.Payload : null;
+                    _cityOffer = null;
+                    if (city == null ? _downloadCity != null : _downloadCity == null || !city.SequenceEqual(_downloadCity))
+                        _partial = null;
+                    _downloadCity = city;
                     // Keep the previous verified blocks until the new cache has
                     // opened. A second disconnect may arrive while it is scanning.
-                    _opening = _cache.OpenAsync(manifest.TotalBytes, cmd.Payload, _partial, manifest.Prefixes, offer);
+                    _opening = _cache.OpenAsync(manifest.TotalBytes, cmd.Payload, _partial, manifest.Prefixes, offer, city);
                     _wireBytes = 0;
                     _lastProgressMs = 0;
                     _lastProgressLogMs = 0;
@@ -528,6 +541,7 @@ namespace CS2M.Networking
             _tcp = null;
             _tcpToken = null;
             _deltaOffer = null;
+            _cityOffer = null;
             _opening = null;
             Construction.Reset(0);
             JoinEdits.Begin(0, 0);
@@ -537,13 +551,10 @@ namespace CS2M.Networking
             IgnoreHelper.Instance.ResetIgnore();
             ToolSyncState.Reset(preserveHistory: Review.HasSession);
 
-            // Retain a single interrupted download in memory, scoped to this server.
-            if (_download != null)
-            {
-                _partial = _download;
-                _resumeUntil = DateTime.UtcNow.AddMinutes(5);
-                _download = null;
-            }
+            // Hold RAM only for automatic retries. Manual rejoins use the persistent cache.
+            if (_retry.Attempt == 0) _partial = null;
+            else if (_download != null) _partial = _download;
+            _download = null;
 
             _networkManager?.Stop();
             _networkManager = null;
@@ -569,7 +580,6 @@ namespace CS2M.Networking
                 _lastNetworkFrame = now;
             }
             if (_retry.TakeDue(NowMs, LoadingSave)) StartClient(_clientConfig);
-            if (_partial != null && DateTime.UtcNow >= _resumeUntil) _partial = null;
             if (_uiSystem == null && World.DefaultGameObjectInjectionWorld != null)
             {
                 _uiSystem = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<UISystem>();

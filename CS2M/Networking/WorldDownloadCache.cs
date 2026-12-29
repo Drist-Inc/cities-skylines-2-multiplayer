@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 namespace CS2M.Networking
 {
     /// <summary>
-    ///     One client-owned cache. Each slot contains a length, a SHA-256 digest and up to
+    ///     One cache per city. Each slot contains a length, a SHA-256 digest and up to
     ///     one block of uncompressed data. Its offset is the block index. No connection
     ///     details are persisted. A torn write can invalidate only the affected slot.
     /// </summary>
@@ -17,7 +17,6 @@ namespace CS2M.Networking
         internal const string FileName = "world-download-v1.bin";
         internal const int SlotSize = sizeof(int) + WorldDownload.HashSize + WorldDownload.BlockSize;
         internal const int MaxBlocks = 256 * 1024 * 1024 / SlotSize;
-        private static readonly TimeSpan Lifetime = TimeSpan.FromHours(24);
 
         private readonly string _directory;
         private readonly object _gate = new();
@@ -31,13 +30,15 @@ namespace CS2M.Networking
         // Validate the network manifest synchronously. All file access and hashing of
         // restored data run off the game thread, in sequence with any prior writes.
         public Task<WorldDownload> OpenAsync(int totalBytes, byte[] manifest, WorldDownload previous = null,
-            byte[] prefixes = null, byte[] deltaOffer = null)
+            byte[] prefixes = null, byte[] deltaOffer = null, byte[] cityKey = null)
         {
             var download = new WorldDownload(totalBytes, manifest);
+            byte[] key = (byte[])cityKey?.Clone();
             lock (_gate)
             {
                 int generation = ++_generation;
-                _tail = _tail.ContinueWith(_ => Restore(download, generation, previous, prefixes, deltaOffer), TaskScheduler.Default);
+                _tail = _tail.ContinueWith(_ => Restore(download, generation, previous, prefixes, deltaOffer, key),
+                    TaskScheduler.Default);
                 return WhenReady(_tail, download);
             }
         }
@@ -55,7 +56,7 @@ namespace CS2M.Networking
         }
 
         private void Restore(WorldDownload download, int generation, WorldDownload previous, byte[] prefixes,
-            byte[] deltaOffer)
+            byte[] deltaOffer, byte[] cityKey)
         {
             var index = new WorldDownload.ReuseIndex(download);
             if (previous != null) index.ReuseMemory(previous);
@@ -66,22 +67,68 @@ namespace CS2M.Networking
             }
             try
             {
-                Directory.CreateDirectory(_directory);
-                string path = Path.Combine(_directory, FileName);
-                var info = new FileInfo(path);
-                TimeSpan age = info.Exists ? DateTime.UtcNow - info.LastWriteTimeUtc : TimeSpan.Zero;
-                using var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                download.CacheStatus = file.Length == 0 ? "empty" : "ready";
-                if (age > Lifetime || age < TimeSpan.FromMinutes(-5) || file.Length > MaxBlocks * SlotSize)
+                bool keyed = cityKey != null;
+                string path = keyed
+                    ? WorldCacheFiles.PathFor(_directory, cityKey, false)
+                    : Path.Combine(_directory, FileName);
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                RestoreSlots(path, keyed, download, index, previous, prefixes, deltaOffer);
+                byte[] manifest = download.Manifest;
+                download.BlockAccepted = (i, block) => Enqueue(generation, path, keyed, manifest, i, block);
+                if (keyed)
                 {
-                    download.CacheStatus = file.Length > MaxBlocks * SlotSize ? "oversized" : "expired";
+                    // Modification time orders eviction only. The manifest determines validity.
+                    File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+                    WorldCacheFiles.Trim(path);
+                }
+            }
+            catch (Exception ex) when (IsCacheError(ex))
+            {
+                // Unavailable storage must not interrupt a valid network transfer.
+                download.CacheStatus = "unavailable:" + ex.GetType().Name;
+            }
+            if (_lastWriteError != null)
+            {
+                download.CacheStatus += ", previous write failed=" + _lastWriteError;
+                _lastWriteError = null;
+            }
+        }
+
+        private FileStream OpenLegacy()
+        {
+            // A pre-upgrade file has no city identity. Import only verified matches
+            // and keep it available for older hosts and other cities.
+            try
+            {
+                string path = Path.Combine(_directory, FileName);
+                return File.Exists(path) ? File.OpenRead(path) : null;
+            }
+            catch (Exception ex) when (IsCacheError(ex))
+            {
+                return null;
+            }
+        }
+
+        private void RestoreSlots(string path, bool keyed, WorldDownload download, WorldDownload.ReuseIndex index,
+            WorldDownload previous, byte[] prefixes, byte[] deltaOffer)
+        {
+            using (var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                download.CacheStatus = file.Length == 0 ? "empty" : "ready";
+                if (file.Length > MaxBlocks * SlotSize)
+                {
+                    download.CacheStatus = "oversized";
                     file.SetLength(0);
                 }
 
+                using var legacy = keyed && file.Length == 0 ? OpenLegacy() : null;
+                bool importing = legacy != null && legacy.Length <= MaxBlocks * SlotSize;
+                if (importing) download.CacheStatus = "legacy";
+                var source = importing ? legacy : file;
                 int count = Math.Min(download.Count, MaxBlocks);
-                long originalLength = file.Length;
+                long originalLength = source.Length;
                 var inPlace = new bool[count];
-                using var reader = new BinaryReader(file, System.Text.Encoding.UTF8, true);
+                using var reader = new BinaryReader(source, System.Text.Encoding.UTF8, true);
                 using var writer = new BinaryWriter(file, System.Text.Encoding.UTF8, true);
                 using SHA256 sha = SHA256.Create();
                 var digest = new byte[WorldDownload.HashSize];
@@ -96,17 +143,17 @@ namespace CS2M.Networking
                         download.DamagedSlots++;
                         break;
                     }
-                    if (file.Position != offset) file.Position = offset;
+                    if (source.Position != offset) source.Position = offset;
                     int length = reader.ReadInt32();
                     if (length == 0) continue;
                     if (length < 0 || length > WorldDownload.BlockSize ||
-                        originalLength - file.Position < digest.Length + length ||
+                        originalLength - source.Position < digest.Length + length ||
                         reader.Read(digest, 0, digest.Length) != digest.Length)
                     {
                         download.DamagedSlots++;
                         continue;
                     }
-                    if (index.ReadSlot(i, length, digest, reader, sha)) inPlace[i] = true;
+                    if (index.ReadSlot(i, length, digest, reader, sha) && !importing) inPlace[i] = true;
                 }
 
                 WorldShiftMatcher.Restore(download, index, prefixes, previous, reader, originalLength);
@@ -126,7 +173,7 @@ namespace CS2M.Networking
                     {
                         if (!inPlace[i]) WriteSlot(file, writer, download.Manifest, i, verified);
                     }
-                    else if (offset < originalLength)
+                    else if (!importing && offset < originalLength)
                     {
                         // Retire stale records even when later slots are reusable.
                         file.Position = offset;
@@ -135,22 +182,10 @@ namespace CS2M.Networking
                 }
 
                 if (file.Length > lastValidEnd) file.SetLength(lastValidEnd);
-                byte[] manifest = download.Manifest;
-                download.BlockAccepted = (index, block) => Enqueue(generation, manifest, index, block);
-            }
-            catch (Exception ex) when (IsCacheError(ex))
-            {
-                // Unavailable storage must not interrupt a valid network transfer.
-                download.CacheStatus = "unavailable:" + ex.GetType().Name;
-            }
-            if (_lastWriteError != null)
-            {
-                download.CacheStatus += ", previous write failed=" + _lastWriteError;
-                _lastWriteError = null;
             }
         }
 
-        private void Enqueue(int generation, byte[] manifest, int index, byte[] block)
+        private void Enqueue(int generation, string path, bool keyed, byte[] manifest, int index, byte[] block)
         {
             if (index >= MaxBlocks) return;
             lock (_gate)
@@ -159,14 +194,14 @@ namespace CS2M.Networking
                 if (_pending == null)
                 {
                     _pending = new List<(int, byte[])>();
-                    _tail = _tail.ContinueWith(_ => WriteBatchAsync(generation, manifest),
+                    _tail = _tail.ContinueWith(_ => WriteBatchAsync(generation, path, keyed, manifest),
                         TaskScheduler.Default).Unwrap();
                 }
                 _pending.Add((index, block));
             }
         }
 
-        private async Task WriteBatchAsync(int generation, byte[] manifest)
+        private async Task WriteBatchAsync(int generation, string path, bool keyed, byte[] manifest)
         {
             await Task.Delay(100).ConfigureAwait(false);
             List<(int index, byte[] block)> batch;
@@ -178,11 +213,16 @@ namespace CS2M.Networking
 
             try
             {
-                using var file = new FileStream(Path.Combine(_directory, FileName), FileMode.OpenOrCreate,
-                    FileAccess.Write, FileShare.None, 128 * 1024);
-                using var writer = new BinaryWriter(file);
                 batch.Sort((a, b) => a.index.CompareTo(b.index));
-                foreach (var (index, block) in batch) WriteSlot(file, writer, manifest, index, block);
+                bool grew;
+                using (var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 128 * 1024))
+                using (var writer = new BinaryWriter(file))
+                {
+                    long length = file.Length;
+                    foreach (var (index, block) in batch) WriteSlot(file, writer, manifest, index, block);
+                    grew = file.Length > length;
+                }
+                if (keyed && grew) WorldCacheFiles.Trim(path);
             }
             catch (Exception ex) when (IsCacheError(ex))
             {

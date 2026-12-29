@@ -33,10 +33,13 @@ namespace CS2M.Test
             return data;
         }
 
-        private static Task<WorldDownload> Open(WorldDownloadCache cache, params byte[][] blocks)
+        private static Task<WorldDownload> Open(WorldDownloadCache cache, params byte[][] blocks) =>
+            OpenCity(cache, null, blocks);
+
+        private static Task<WorldDownload> OpenCity(WorldDownloadCache cache, byte[] key, params byte[][] blocks)
         {
             int totalBytes = Size * (blocks.Length - 1) + blocks[blocks.Length - 1].Length;
-            return cache.OpenAsync(totalBytes, WorldDownload.BuildManifest(blocks, totalBytes));
+            return cache.OpenAsync(totalBytes, WorldDownload.BuildManifest(blocks, totalBytes), cityKey: key);
         }
 
         [Test]
@@ -188,18 +191,94 @@ namespace CS2M.Test
             Assert.That((await Open(new WorldDownloadCache(_directory), blocks)).Complete, Is.True);
         }
 
-        [Test]
-        public async Task ExpiredDataIsDiscardedOnNextOpen()
+        [TestCase(-365, false)]
+        [TestCase(2, false)]
+        [TestCase(-365, true)]
+        [TestCase(2, true)]
+        public async Task VerifiedDataSurvivesLongAbsenceAndClockSkew(int days, bool keyed)
         {
             var cache = new WorldDownloadCache(_directory);
+            byte[] key = keyed ? Block(1, WorldDownload.HashSize) : null;
             byte[] block = Block(1, 23);
-            (await Open(cache, block)).Add(0, block);
+            (await OpenCity(cache, key, block)).Add(0, block);
             await cache.FlushAsync();
-            File.SetLastWriteTimeUtc(CacheFile, DateTime.UtcNow.AddDays(-2));
-            WorldDownload next = await Open(new WorldDownloadCache(_directory), block);
-            Assert.That(next.ReceivedBytes, Is.Zero);
-            Assert.That(next.CacheStatus, Is.EqualTo("expired"));
-            Assert.That(new FileInfo(CacheFile).Length, Is.Zero);
+            string path = keyed ? WorldCacheFiles.PathFor(_directory, key, false) : CacheFile;
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(days));
+            WorldDownload next = await OpenCity(new WorldDownloadCache(_directory), key, block);
+            Assert.That(next.Complete, Is.True);
+            Assert.That(next.CacheStatus, Is.EqualTo("ready"));
+            Assert.That(next.DiskHits, Is.EqualTo(1));
+            if (keyed) Assert.That(File.GetLastWriteTimeUtc(path), Is.EqualTo(DateTime.UtcNow).Within(TimeSpan.FromMinutes(1)));
+        }
+
+        [Test]
+        public async Task ChangingCitiesDrainsPendingWritesAndPreservesEachPartialDownload()
+        {
+            byte[] firstKey = Block(1, WorldDownload.HashSize);
+            byte[] secondKey = Block(2, WorldDownload.HashSize);
+            byte[][] first = { Block(1), Block(2), Block(3, 5) };
+            byte[][] second = { Block(4), Block(5), Block(6, 5) };
+            var cache = new WorldDownloadCache(_directory);
+            var a = await OpenCity(cache, firstKey, first);
+            a.Add(2, first[2]);
+            // Switch while a batch is pending, then deliver a stale block.
+            var b = await OpenCity(cache, secondKey, second);
+            a.Add(0, first[0]);
+            b.Add(0, second[0]);
+            await cache.FlushAsync();
+
+            var restart = new WorldDownloadCache(_directory);
+            var resumed = await OpenCity(restart, firstKey, first);
+            Assert.That(resumed.GetHaveBitmap(), Is.EqualTo(new byte[] { 4 }));
+            resumed.Add(0, first[0]);
+            resumed.Add(1, first[1]);
+            Assert.That((await OpenCity(restart, secondKey, second)).GetHaveBitmap(), Is.EqualTo(new byte[] { 1 }));
+            Assert.That((await OpenCity(restart, firstKey, first)).Complete, Is.True);
+            Assert.That(File.Exists(CacheFile), Is.False);
+        }
+
+        [Test]
+        public async Task NewCityImportsOnlyVerifiedLegacySlotsAndKeepsThemWhenLegacyChanges()
+        {
+            var cache = new WorldDownloadCache(_directory);
+            byte[] key = Block(1, WorldDownload.HashSize);
+            byte[][] blocks = { Block(1), Block(2), Block(3, 11) };
+            var legacy = await Open(cache, blocks);
+            for (int i = 0; i < blocks.Length; i++) legacy.Add(i, blocks[i]);
+            await cache.FlushAsync();
+            using (var file = File.OpenWrite(CacheFile))
+            {
+                file.Position = sizeof(int) + WorldDownload.HashSize;
+                file.WriteByte(77);
+            }
+            File.SetLastWriteTimeUtc(CacheFile, DateTime.UtcNow.AddDays(-7));
+            var before = File.ReadAllBytes(CacheFile);
+
+            byte[][] target = { blocks[0], Block(8), blocks[2] };
+            var migrated = await OpenCity(cache, key, target);
+            Assert.That(migrated.GetHaveBitmap(), Is.EqualTo(new byte[] { 4 }));
+            Assert.That(migrated.DamagedSlots, Is.EqualTo(1));
+            Assert.That(migrated.UnmatchedSlots, Is.EqualTo(1));
+            Assert.That(File.ReadAllBytes(CacheFile), Is.EqualTo(before));
+
+            await Open(cache, Block(9));
+            var restored = await OpenCity(new WorldDownloadCache(_directory), key, target);
+            Assert.That(restored.GetHaveBitmap(), Is.EqualTo(new byte[] { 4 }));
+            Assert.That(restored.DamagedSlots, Is.Zero);
+            Assert.That(restored.UnmatchedSlots, Is.Zero);
+        }
+
+        [Test]
+        public async Task InaccessibleLegacyFileDoesNotBlockNewCityWrites()
+        {
+            var cache = new WorldDownloadCache(_directory);
+            byte[] key = Block(1, WorldDownload.HashSize);
+            byte[] block = Block(1, 31);
+            using var busy = File.Create(CacheFile);
+            var first = await OpenCity(cache, key, block);
+            first.Add(0, block);
+            await cache.FlushAsync();
+            Assert.That((await OpenCity(new WorldDownloadCache(_directory), key, block)).Complete, Is.True);
         }
 
         [Test]

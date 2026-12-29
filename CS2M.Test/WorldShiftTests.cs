@@ -28,9 +28,7 @@ namespace CS2M.Test
         public async Task TearDown()
         {
             await _cache.FlushAsync();
-            File.Delete(FilePath);
-            File.Delete(SeedPath);
-            Directory.Delete(_directory);
+            Directory.Delete(_directory, true);
         }
 
         private static byte[][] Split(byte[] data)
@@ -60,15 +58,16 @@ namespace CS2M.Test
             return bytes;
         }
 
-        private async Task<WorldDownload> Seed(byte[] source, int missing = -1)
+        private async Task<WorldDownload> Seed(byte[] source, int missing = -1, byte[] cityKey = null)
         {
             var blocks = Split(source);
             var manifest = WorldDownload.BuildManifest(blocks, source.Length);
-            var previous = await _cache.OpenAsync(source.Length, manifest);
+            var previous = await _cache.OpenAsync(source.Length, manifest, cityKey: cityKey);
             for (int i = 0; i < blocks.Length; i++)
                 if (i != missing) previous.Add(i, blocks[i]);
             await _cache.FlushAsync();
-            Assert.That(File.Exists(FilePath), Is.True);
+            string path = cityKey == null ? FilePath : WorldCacheFiles.PathFor(_directory, cityKey, false);
+            Assert.That(File.Exists(path), Is.True);
             return previous;
         }
 
@@ -182,16 +181,25 @@ namespace CS2M.Test
         public async Task CompareDeltaTransfers()
         {
             var original = File.ReadAllBytes(Environment.GetEnvironmentVariable("CS2M_SPEED_OLD"));
-            var target = File.ReadAllBytes(Environment.GetEnvironmentVariable("CS2M_SPEED_NEW"));
-            var blocks = Split(target);
-            var prior = await Seed(original);
-            var snapshot = WorldSnapshot.Capture(Split(original), original.Length, prior.Manifest);
-            Assert.That(snapshot, Is.Not.Null);
-            File.Move(FilePath, SeedPath);
+            var updated = File.ReadAllBytes(Environment.GetEnvironmentVariable("CS2M_SPEED_NEW"));
+            var cityKey = WorldCacheFiles.CityKey(Guid.NewGuid());
+            var hostKey = WorldCacheFiles.HostKey(cityKey, "benchmark");
+            string clientPath = WorldCacheFiles.PathFor(_directory, cityKey, false);
+            string hostPath = WorldCacheFiles.PathFor(_directory, hostKey, true);
+            var prior = await Seed(original, cityKey: cityKey);
+            new WorldSnapshotStore(_directory).Save(hostKey,
+                WorldSnapshot.Capture(Split(original), original.Length, prior.Manifest));
+            File.Move(clientPath, SeedPath);
             int.TryParse(Environment.GetEnvironmentVariable("CS2M_SPEED_CAP_KIB"), out int cap);
-            foreach (bool delta in new[] { false, true })
+            foreach (var (unchanged, delta) in new[] { (true, true), (false, false), (false, true) })
             {
-                File.Copy(SeedPath, FilePath, true);
+                var target = unchanged ? original : updated;
+                var blocks = Split(target);
+                File.Copy(SeedPath, clientPath, true);
+                var lastSession = DateTime.UtcNow.AddDays(-7);
+                File.SetLastWriteTimeUtc(clientPath, lastSession);
+                File.SetLastWriteTimeUtc(hostPath, lastSession);
+                _cache = new WorldDownloadCache(_directory);
                 var upload = new WorldUpload(1);
                 var server = WorldTcpBenchmarkTests.FreePort();
                 WorldTcpBenchmarkTests.Proxy proxy = null;
@@ -199,24 +207,35 @@ namespace CS2M.Test
                 try
                 {
                     var clock = Stopwatch.StartNew();
+                    var snapshot = delta ? new WorldSnapshotStore(_directory).Load(hostKey) : null;
+                    double hostRead = clock.Elapsed.TotalMilliseconds;
+                    if (delta) Assert.That(snapshot, Is.Not.Null);
                     var manifest = upload.Prepare(blocks, target.Length, snapshot, enablePatches: delta);
                     Assert.That(upload.OfferTcp(manifest, server.Address, server.Port, blocks), Is.True);
                     var download = await _cache.OpenAsync(target.Length, manifest.Payload, null,
-                        manifest.Manifest.Prefixes, upload.DeltaOffer?.Payload);
+                        manifest.Manifest.Prefixes, upload.DeltaOffer?.Payload, cityKey);
                     double setup = clock.Elapsed.TotalMilliseconds;
                     int missing = target.Length - download.ReceivedBytes;
+                    Assert.That(download.CacheStatus, Is.EqualTo("ready"));
+                    Assert.That(download.MemoryHits, Is.Zero);
                     if (cap > 0) proxy = new WorldTcpBenchmarkTests.Proxy(server, 120, 128 * 1024, cap * 1024, 0);
                     receiver = new TcpWorldReceiver(proxy?.Endpoint ?? server, manifest.TcpToken, download);
                     while (!receiver.Done && clock.Elapsed.TotalMinutes < 3) await Task.Delay(5);
                     clock.Stop();
                     TestContext.Out.WriteLine(FormattableString.Invariant(
-                        $"delta={delta} limit_KiB={cap} missing={missing} patched={receiver.PatchedBytes} payload={receiver.PatchPayload} wire={receiver.Transferred} error={receiver.PatchError} setup_ms={setup:F1} total_ms={clock.Elapsed.TotalMilliseconds:F1}"));
+                        $"unchanged={unchanged} delta={delta} limit_KiB={cap} old={original.Length} total={target.Length} reused={target.Length - missing} missing={missing} patched={receiver.PatchedBytes} payload={receiver.PatchPayload} wire={receiver.Transferred} error={receiver.PatchError} host_read_ms={hostRead:F1} setup_ms={setup:F1} total_ms={clock.Elapsed.TotalMilliseconds:F1} {download.CacheSummary}"));
                     Assert.That(receiver.Done, Is.True);
                     Assert.That(receiver.Error, Is.Null);
                     Assert.That(receiver.PatchError, Is.Null);
                     Assert.That(download.Complete, Is.True);
                     if (proxy != null) Assert.That(proxy.Forwarded, Is.EqualTo(receiver.Transferred));
-                    if (delta) Assert.That(receiver.PatchedBytes, Is.GreaterThan(receiver.PatchPayload));
+                    if (unchanged)
+                    {
+                        Assert.That(download.DiskHits, Is.EqualTo(blocks.Length));
+                        Assert.That(receiver.Connections, Is.Zero);
+                        Assert.That(receiver.Transferred, Is.Zero);
+                    }
+                    else if (delta) Assert.That(receiver.PatchedBytes, Is.GreaterThan(receiver.PatchPayload));
                     VerifyAndComplete(download, blocks);
                     await _cache.FlushAsync();
                 }

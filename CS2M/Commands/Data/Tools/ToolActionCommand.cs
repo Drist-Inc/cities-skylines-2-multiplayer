@@ -164,6 +164,18 @@ namespace CS2M.Commands.Data.Tools
         public byte A { get; set; }
     }
 
+    public enum DirectEditKind : byte { None, Transform, Tree, ObjectOption }
+    public enum MovedKind : byte { Object = 1, Node, Edge, Surface }
+
+    public class MoveProperties
+    {
+        public MovedKind Kind { get; set; }
+        public bool Elevated { get; set; }
+        public float ElevationX { get; set; }
+        public float ElevationY { get; set; }
+        public int ElevationFlags { get; set; }
+    }
+
     public class SerializedToolDefinition
     {
         public NetPrefabKey Prefab { get; set; }
@@ -192,6 +204,8 @@ namespace CS2M.Commands.Data.Tools
         public bool MissingDependency { get; set; }
         public ToolExtras Extras { get; set; }
         public RouteColorDto RouteColor { get; set; }
+        public MoveProperties Move { get; set; }
+        public ObjectOptionEdit OptionChange { get; set; }
     }
 
     public enum AreaRemoval : byte { None, District, Park, ParkAndBuildings, Upgrade, TransportLine }
@@ -207,6 +221,7 @@ namespace CS2M.Commands.Data.Tools
         public long BaseRevision { get; set; }
         // A deferred tool is applied even on the sender only after the host commits.
         public bool AwaitHost { get; set; }
+        public DirectEditKind EditKind { get; set; }
         public AreaRemoval Removal { get; set; }
         public List<EntityNetIdBinding> References { get; set; } = new();
         public uint ActionSeq { get; set; }

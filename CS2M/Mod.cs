@@ -24,6 +24,15 @@ namespace CS2M
     {
         private const string HarmonyPatchID = "com.citiesskylinesmultiplayer";
 
+        internal static void InstallToolAdapters()
+        {
+            // Resolve optional tools after the playset has finished loading.
+            var harmony = new Harmony(HarmonyPatchID);
+            Injections.MoveItPatches.Install(harmony);
+            Injections.TreeControllerPatches.Install(harmony);
+            Injections.AnarchyPatches.Install(harmony);
+        }
+
         /// <summary>
         ///     The mod's default name.
         /// </summary>

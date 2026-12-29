@@ -1,4 +1,4 @@
-# CS2M / Cities: Skylines II Multiplayer 1.3.6
+# CS2M / Cities: Skylines II Multiplayer 1.3.7
 
 CS2M lets players build and manage one city together. The host shares a city snapshot, then coordinates construction, zoning, budgets, policies, simulation speed and pause.
 
@@ -6,12 +6,12 @@ CS2M lets players build and manage one city together. The host shares a city sna
 
 ## Install on Windows
 
-**Use the same CS2M 1.3.6 build on the host and every client.** Game versions, required DLCs and required mods must also match.
+**Use the same CS2M 1.3.7 build on the host and every client.** Game versions, required DLCs and required mods must also match.
 
 Before sharing the city, the host checks the client's list of active code mods. Missing requirements block the join and appear in the join menu. All active host `IMod` entries are required except CS2M itself and recognized client-only mods (currently I18NEverywhere). Extra code mods on the client can pass this check. A tool that changes placement rules may let a client attempt a build that the host rejects. CS2M API integrations must match in both directions. The check compares identifiers. It skips file versions, settings and asset-only packs. Use the same gameplay mods and content on all PCs.
 
 1. Save the host's city to a separate slot and close the game. If upgrading manually, move the old `CS2M` folder outside `Mods`.
-2. Extract the entire `CS2M` folder from `CS2M-1.3.6-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
+2. Extract the entire `CS2M` folder from `CS2M-1.3.7-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
 3. The host loads a city, opens **Multiplayer** from the pause menu, sets a name, port (default `4230`) and optional password, then clicks **Start server**.
 4. Clients open **Multiplayer** from the main menu, choose distinct names and enter the host's IP and port in separate fields.
 
@@ -33,14 +33,28 @@ In the join menu, enter the IP, port, player name and optional password. Click *
 
 The list holds up to 32 entries. Windows DPAPI encrypts the full list for the current Windows user in `ModsData\CS2M\servers.dat`. If Windows data protection is unavailable, enter the connection details manually.
 
+### Edits made with other mods
+
+The host orders edits from supported tools in the construction journal. A command describes the operation, the selected network IDs and their previous state. The display name does not select a handler. The author also receives the host's decision. A changed target can cause the host to reject the whole gesture.
+
+| Tool interface | Operations implemented in 1.3.7 |
+| --- | --- |
+| Move It 0.5.16 | Final poses of registered objects, nodes, road curves and surfaces, including undo and redo. Up to 512 targets including connected segments. |
+| Tree Controller 1.7.6 | Species, age and decoration of up to 128 existing trees per edit. No whole-map edits or conversions between trees and bushes. |
+| Anarchy 1.8.1 | Prevent override and transform lock on one selected object. Brush operations are outside this handler. |
+
+These are optional integrations. Test the listed actions on both peers before using them on an important city. Other tools can reuse the same operations through an adapter. Custom lane rules, generated road configurations and mod-specific save files need separate support.
+
 ### Map transfer
 
-1. The client looks for matching 32 KiB blocks in memory and on disk. A bounded search can recover data shifted by a few bytes or spread across two old blocks. The client verifies the length and SHA-256 before reusing a block. The city cache in `ModsData\CS2M\world-download-v1.bin` holds up to 256 MiB and expires after 24 hours.
-2. The client splits the missing blocks across up to eight TCP connections. If a transfer stops after some blocks arrive, the client can make two more attempts. Each retry requests only unverified blocks. If TCP is unavailable, stalls without progress or fails a checksum, the host sends the remaining blocks over UDP. The mod adjusts the number of reliable channels to the connection, up to 24 on high-latency routes.
-3. For non-loopback connections, the host keeps the last snapshot of up to 96 MiB in memory until the server stops or the next transfer replaces it. If both peers support frame patches and the client has that exact snapshot in its disk cache, an additional TCP connection can transfer changes to compressed frames. The client rebuilds those frames locally and verifies each complete block against the new manifest. Any remaining blocks follow the normal transfer path.
+1. The host can send an optional city key before the block manifest. Normal saves and city renames preserve this key. The client looks for matching 32 KiB blocks in memory and on disk, including data shifted across old block boundaries. It checks each block's length and SHA-256 against the current manifest.
+2. For non-loopback connections, the host stores the last eligible snapshot of up to 96 MiB on disk for each city and player name. If both peers have the same base snapshot and support frame patches, the host can send changes to compressed frames over TCP, even after a restart. The client rebuilds and verifies the blocks locally.
+3. The client splits the missing blocks across up to eight TCP connections. If a transfer stops after some blocks arrive, the client can make two more attempts. Each retry requests only unverified blocks. If TCP is unavailable, stalls without progress or fails a checksum, the host sends the remaining blocks over UDP. The mod adjusts the number of reliable channels to the connection, up to 24 on high-latency routes.
 4. The host allows 180 seconds for snapshot preparation, 120 seconds without transfer progress and 180 seconds for the client to open the city once the outgoing queue drains.
 
-The progress panel tracks time spent waiting for the host, reading the cache, receiving data, opening the map and starting the simulation. It shows the transfer method, reused bytes, network payload and remaining map data. Speed measures payload received per second. The time estimate uses the rate at which the client verifies map data. A first join or a heavily changed save may require a full download.
+Disk caches under `ModsData\CS2M\world-cache-v2` do not expire. The `client` and `host` folders each have a 512 MiB budget and a 64-file limit. CS2M evicts the least recently used files first. The client stores up to 256 MiB per city. When a city cache is empty, the client imports verified matches from `ModsData\CS2M\world-download-v1.bin`. It keeps that file for hosts that omit the city key.
+
+The progress panel tracks time spent waiting for the host, reading the cache, receiving data, opening the map and starting the simulation. It shows the transfer method, reused bytes, network payload and remaining map data. Speed measures payload received per second. The time estimate uses the rate at which the client verifies map data. If no cached data matches, the client downloads the full snapshot.
 
 ## Playing together
 
@@ -91,13 +105,13 @@ The packaging scripts build the mod, updater and UI, run the tests and write the
 ### Windows PowerShell
 
 ```powershell
-.\scripts\package-release.ps1 -Configuration Release -Version 1.3.6
+.\scripts\package-release.ps1 -Configuration Release -Version 1.3.7
 ```
 
 ### Linux or macOS
 
 ```bash
-./scripts/package-release.sh 1.3.6
+./scripts/package-release.sh 1.3.7
 ```
 
 ## License

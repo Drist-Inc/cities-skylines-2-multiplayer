@@ -269,6 +269,13 @@ namespace CS2M.Systems
             if (!_entityKind.Remove(e)) _trees.Remove(e);
         }
 
+        internal void MarkMoved(Entity entity)
+        {
+            if (!_trees.Contains(entity)) return;
+            ForgetKind(entity);
+            _pendingKinds.Add(entity);
+        }
+
         private void RemoveBinding(Entity e)
         {
             if (!_entityToNetId.TryGetValue(e, out ulong id)) return;

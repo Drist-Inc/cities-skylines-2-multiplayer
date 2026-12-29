@@ -88,6 +88,7 @@ namespace CS2M.Mods
         {
             if (mode == GameMode.Game)
             {
+                Mod.InstallToolAdapters();
                 // TODO: Decide by mode if the function should be called
                 foreach (ModConnection mod in ConnectedMods)
                 {
