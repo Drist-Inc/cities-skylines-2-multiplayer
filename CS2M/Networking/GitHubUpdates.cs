@@ -219,7 +219,9 @@ namespace CS2M.Networking
         {
             bool metadata = assetId == 0;
             var url = new Uri($"https://api.github.com/repos/{repository}/releases/" + (metadata ? "latest" : "assets/" + assetId.ToString(CultureInfo.InvariantCulture)));
-            for (int redirects = 0; ; ++redirects)
+            bool retried = false;
+            int redirects = 0;
+            while (true)
             {
                 token.ThrowIfCancellationRequested();
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
@@ -227,6 +229,17 @@ namespace CS2M.Networking
                 request.Headers.Accept.ParseAdd(metadata ? "application/vnd.github+json" : "application/octet-stream");
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
+                // Retry /latest once, before reading any body and within the original check deadline.
+                if (metadata && !retried && (int)response.StatusCode is 502 or 503 or 504 &&
+                    !response.Headers.Contains("Retry-After"))
+                {
+                    retried = true;
+                    response.Dispose();
+                    await Task.Delay(1000, token).ConfigureAwait(false);
+                    continue;
+                }
+                if (response.StatusCode == HttpStatusCode.GatewayTimeout)
+                    throw new TimeoutException("GitHub returned HTTP 504.");
                 if (metadata && response.StatusCode == HttpStatusCode.NotFound) return false;
                 if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308)
                 {
@@ -237,6 +250,7 @@ namespace CS2M.Networking
                          next.Host != "github-releases.githubusercontent.com"))
                         throw new InvalidDataException("Unexpected release redirect.");
                     url = next;
+                    ++redirects;
                     continue;
                 }
                 if (response.StatusCode != HttpStatusCode.OK)

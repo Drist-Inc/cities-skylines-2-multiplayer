@@ -167,6 +167,10 @@ for (const menu of ["host", "join"]) {
         ui.state.UpdateState = "checking";
         assert.match(ui.settings("INACTIVE"), /input.*logs.*Update\.checking.*Update\.check.*markers:Alex/);
         assert.equal(ui.buttons.at(-1), null);
+        ui.state.UpdateState = "timeout";
+        assert.match(ui.settings("INACTIVE"), /Update\.timeout.*Update\.check/);
+        ui.buttons.at(-1)();
+        assert.equal(ui.trigger, "CheckUpdate");
         ui.state.UpdaterMissing = true;
         ui.state.UpdateState = "current";
         assert.match(ui.settings("INACTIVE"), /Update\.current.*Update\.missingHelper.*Update\.check/);

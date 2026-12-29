@@ -113,6 +113,47 @@ namespace CS2M.Test
         }
 
         [Test]
+        public async Task GatewayTimeoutThenSuccessChecksTheSameReleaseAgain()
+        {
+            _http.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.GatewayTimeout));
+            Metadata(Asset(31, Name, 101, "sha256:" + Hash));
+            var result = await Check();
+            Assert.That(result.Version, Is.EqualTo("1.3.1"));
+            Assert.That(_http.Requests, Is.EqualTo(new[] { Root + "latest", Root + "latest" }));
+        }
+
+        [Test]
+        public void RepeatedGatewayTimeoutStopsAfterOneRetry()
+        {
+            _http.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.GatewayTimeout));
+            _http.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.GatewayTimeout));
+            var error = Assert.ThrowsAsync<TimeoutException>(() => Check());
+            Assert.That(error.Message, Does.Contain("504"));
+            Assert.That(_http.Requests, Has.Count.EqualTo(2));
+        }
+
+        [Test]
+        public void RetryAfterDoesNotTriggerAnEarlyRetry()
+        {
+            var busy = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            busy.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMinutes(1));
+            _http.Responses.Enqueue(busy);
+            Assert.ThrowsAsync<HttpRequestException>(() => Check());
+            Assert.That(_http.Requests, Has.Count.EqualTo(1));
+        }
+
+        [Test]
+        public void CancellingTheCheckDuringBackoffSkipsTheRetry()
+        {
+            _http.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.BadGateway));
+            using var cancel = new CancellationTokenSource();
+            var check = GitHubUpdates.CheckAsync(Current, cancel.Token, _client, Repository);
+            cancel.Cancel();
+            Assert.CatchAsync<OperationCanceledException>(() => check);
+            Assert.That(_http.Requests, Has.Count.EqualTo(1));
+        }
+
+        [Test]
         public async Task OnlyTheLatestReleaseEndpointMayReturnNotFoundAsNoUpdate()
         {
             _http.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.NotFound));

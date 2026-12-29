@@ -12,6 +12,7 @@
   "CS2M.UI.Update.current": "Brak nowszej stabilnej wersji.",
   "CS2M.UI.Update.available": "Dostępna aktualizacja. Wszyscy gracze muszą mieć tę samą wersję.",
   "CS2M.UI.Update.unavailable": "Nie udało się sprawdzić wydań. Możesz grać dalej.",
+  "CS2M.UI.Update.timeout": "GitHub nie odpowiedział na czas. Spróbuj ponownie później.",
   "CS2M.UI.Update.preparing": "Pobieranie i sprawdzanie archiwum ZIP…",
   "CS2M.UI.Update.failed": "Nie udało się przygotować aktualizacji. Szczegóły w CS2M.log.",
   "CS2M.UI.Update.queued": "Gotowe. Zamknij grę normalnie i poczekaj na instalację przed ponownym uruchomieniem.",

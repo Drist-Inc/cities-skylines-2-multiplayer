@@ -12,6 +12,7 @@
   "CS2M.UI.Update.current": "Keine neuere stabile Version gefunden.",
   "CS2M.UI.Update.available": "Update verfügbar. Alle Spieler benötigen dieselbe Version.",
   "CS2M.UI.Update.unavailable": "Prüfung fehlgeschlagen. Du kannst weiterspielen.",
+  "CS2M.UI.Update.timeout": "GitHub hat nicht rechtzeitig geantwortet. Versuche es später erneut.",
   "CS2M.UI.Update.preparing": "ZIP wird heruntergeladen und geprüft…",
   "CS2M.UI.Update.failed": "Vorbereitung fehlgeschlagen. Details in CS2M.log.",
   "CS2M.UI.Update.queued": "Bereit. Beende das Spiel normal und warte vor dem Neustart auf die Installation.",

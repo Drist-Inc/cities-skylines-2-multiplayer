@@ -12,6 +12,7 @@
   "CS2M.UI.Update.current": "No newer stable build found.",
   "CS2M.UI.Update.available": "Update available. All players must use the same version.",
   "CS2M.UI.Update.unavailable": "Could not check releases. You can keep playing.",
+  "CS2M.UI.Update.timeout": "GitHub did not respond in time. Try again later.",
   "CS2M.UI.Update.preparing": "Downloading and verifying the ZIP…",
   "CS2M.UI.Update.failed": "Could not prepare the update. See CS2M.log.",
   "CS2M.UI.Update.queued": "Ready. Close the game normally and wait for installation before restarting.",

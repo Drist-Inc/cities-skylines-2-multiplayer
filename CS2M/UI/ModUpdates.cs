@@ -19,7 +19,7 @@ namespace CS2M.UI
         private Task<UpdateRelease> _checking;
         private Task _staging;
         private UpdateRelease _release;
-        private long _nextCheck;
+        private bool _hasChecked;
         private bool _queued;
         private readonly CancellationTokenSource _updateLifetime = new();
 
@@ -38,9 +38,8 @@ namespace CS2M.UI
         private void CheckUpdates(bool manual)
         {
             if (!GitHubUpdates.Configured || _queued || _checking != null || _staging != null) return;
-            long now = Stopwatch.GetTimestamp();
-            if (now < _nextCheck || (!manual && _nextCheck != 0)) return;
-            _nextCheck = now + 15 * Stopwatch.Frequency;
+            if (!manual && _hasChecked) return;
+            _hasChecked = true;
             _release = null;
             _availableVersion.Update("");
             _updateState.Update("checking");
@@ -134,8 +133,9 @@ namespace CS2M.UI
                 }
                 else
                 {
-                    Log.Warn($"[Updates] Check failed: {job.Exception?.GetBaseException().Message}");
-                    _updateState.Update("unavailable");
+                    var error = job.Exception?.GetBaseException();
+                    Log.Warn($"[Updates] Check failed: {error?.Message}");
+                    _updateState.Update(error is TimeoutException ? "timeout" : "unavailable");
                 }
             }
             if (_staging?.IsCompleted == true)
