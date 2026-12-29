@@ -1,6 +1,12 @@
+extern alias UnityCore;
 using CS2M.Commands.Data.Tools;
 using CS2M.Systems;
 using NUnit.Framework;
+using Unity.Entities;
+using Unity.Mathematics;
+using Brush = CS2M.Injections.TreeControllerPatches.Brush;
+using NativeArrayUnsafeUtility = UnityCore::Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility;
+using Allocator = UnityCore::Unity.Collections.Allocator;
 
 namespace CS2M.Test
 {
@@ -26,6 +32,40 @@ namespace CS2M.Test
         }
 
         private static string Rejection(ToolActionCommand cmd) => new ToolReplayGuard().GetRejection(cmd, true);
+
+        [Test]
+        public unsafe void RadiusBrushAcceptsAnExactFitAndRejectsTheNextHit()
+        {
+            // The test runner has no Unity allocator. Borrow a pinned buffer with a guard slot.
+            var buffer = new Entity[Brush.Limit + 1];
+            fixed (Entity* ptr = buffer)
+            {
+                var brush = new Brush
+                {
+                    Radius = 1,
+                    Candidates = NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<Entity>(
+                        ptr, Brush.Limit, Allocator.None)
+                };
+                for (int i = 1; i <= Brush.Limit; i++)
+                    brush.Iterate(default, new Entity { Index = i });
+
+                Assert.That(brush.Count, Is.EqualTo(Brush.Limit));
+                Assert.That(brush.Overflowed, Is.False);
+                Assert.That(buffer[0].Index, Is.EqualTo(1));
+                Assert.That(buffer[Brush.Limit - 1].Index, Is.EqualTo(Brush.Limit));
+
+                brush.Center = new float2(3, 0);
+                brush.Iterate(default, new Entity { Index = 42 });
+                Assert.That(brush.Overflowed, Is.False);
+
+                brush.Center = default;
+                brush.Iterate(default, new Entity { Index = 42 });
+                Assert.That(brush.Overflowed, Is.True);
+                Assert.That(brush.Intersect(default), Is.False);
+                Assert.That(brush.Count, Is.EqualTo(Brush.Limit));
+                Assert.That(buffer[Brush.Limit].Index, Is.Zero);
+            }
+        }
 
         [TestCase(0f, true)]
         [TestCase(1f, true)]

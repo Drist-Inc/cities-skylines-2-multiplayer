@@ -173,19 +173,29 @@ namespace CS2M.Injections
 
         // Restrict work to static objects intersecting the brush. Never fall back
         // to the mod's city-wide vegetation query or submit a partial selection.
-        private struct Brush : INativeQuadTreeIterator<Entity, QuadTreeBoundsXZ>
+        internal struct Brush : INativeQuadTreeIterator<Entity, QuadTreeBoundsXZ>
         {
             internal const int Limit = 2048;
             internal float2 Center;
             internal float Radius;
-            internal NativeList<Entity> Candidates;
+            // A NativeList field pulls Unity's IAllocator into the struct layout.
+            // Desktop .NET Framework cannot load its default interface methods.
+            internal NativeArray<Entity> Candidates;
+            internal int Count { get; private set; }
+            internal bool Overflowed { get; private set; }
 
-            public bool Intersect(QuadTreeBoundsXZ bounds) => Candidates.Length <= Limit &&
+            public bool Intersect(QuadTreeBoundsXZ bounds) => !Overflowed &&
                 math.all(bounds.m_Bounds.min.xz <= Center + Radius) && math.all(bounds.m_Bounds.max.xz >= Center - Radius);
 
             public void Iterate(QuadTreeBoundsXZ bounds, Entity item)
             {
-                if (Intersect(bounds)) Candidates.Add(item);
+                if (!Intersect(bounds)) return;
+                if (Count == Candidates.Length)
+                {
+                    Overflowed = true;
+                    return;
+                }
+                Candidates[Count++] = item;
             }
         }
 
@@ -195,12 +205,12 @@ namespace CS2M.Injections
             var search = world.GetExistingSystemManaged<Game.Objects.SearchSystem>();
             var index = search.GetStaticSearchTree(true, out var deps);
             deps.Complete();
-            using var candidates = new NativeList<Entity>(128, Allocator.Temp);
+            using var candidates = new NativeArray<Entity>(Brush.Limit, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
             var brush = new Brush { Center = center.xz, Radius = radius, Candidates = candidates };
             index.Iterate(ref brush);
-            if (candidates.Length > Brush.Limit) return false;
+            if (brush.Overflowed) return false;
             var em = world.EntityManager;
-            for (int i = 0; i < candidates.Length; i++)
+            for (int i = 0; i < brush.Count; i++)
             {
                 var e = candidates[i];
                 if (Painted.Contains(e) || !TreeEditSync.IsTree(em, e) ||

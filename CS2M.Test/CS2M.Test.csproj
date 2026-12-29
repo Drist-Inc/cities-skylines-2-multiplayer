@@ -6,6 +6,8 @@
         <IsPackable>false</IsPackable>
         <IsTestProject>true</IsTestProject>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <AppConfig Condition="'$(TargetFramework)' == 'net472'">net472.config</AppConfig>
+        <VSTestCLIRunSettings Condition="'$(VSTestCLIRunSettings)' == ''">RunConfiguration.TreatNoTestsAsError=true</VSTestCLIRunSettings>
     </PropertyGroup>
 
     <Import Project="$(CSII_TOOLPATH)\Mod.props" Condition="'$(HasModdingToolchain)' == 'true'"/>
