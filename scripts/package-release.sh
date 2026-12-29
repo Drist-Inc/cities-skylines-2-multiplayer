@@ -2,7 +2,7 @@
 # Cross-platform build, test, and Windows release archive packager for CS2M.
 set -euo pipefail
 
-VERSION="${1:-1.3.7}"
+VERSION="${1:-1.4.0}"
 CONFIG="${2:-Release}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGE_ROOT="$REPO_ROOT/artifacts/release-stage"

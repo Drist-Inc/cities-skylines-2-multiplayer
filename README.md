@@ -1,4 +1,4 @@
-# CS2M / Cities: Skylines II Multiplayer 1.3.7
+# CS2M / Cities: Skylines II Multiplayer 1.4.0
 
 CS2M lets players build and manage one city together. The host shares a city snapshot, then coordinates construction, zoning, budgets, policies, simulation speed and pause.
 
@@ -6,12 +6,12 @@ CS2M lets players build and manage one city together. The host shares a city sna
 
 ## Install on Windows
 
-**Use the same CS2M 1.3.7 build on the host and every client.** Game versions, required DLCs and required mods must also match.
+**Use the same CS2M 1.4.0 build on the host and every client.** Game versions, required DLCs and required mods must also match.
 
 Before sharing the city, the host checks the client's list of active code mods. Missing requirements block the join and appear in the join menu. All active host `IMod` entries are required except CS2M itself and recognized client-only mods (currently I18NEverywhere). Extra code mods on the client can pass this check. A tool that changes placement rules may let a client attempt a build that the host rejects. CS2M API integrations must match in both directions. The check compares identifiers. It skips file versions, settings and asset-only packs. Use the same gameplay mods and content on all PCs.
 
 1. Save the host's city to a separate slot and close the game. If upgrading manually, move the old `CS2M` folder outside `Mods`.
-2. Extract the entire `CS2M` folder from `CS2M-1.3.7-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
+2. Extract the entire `CS2M` folder from `CS2M-1.4.0-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
 3. The host loads a city, opens **Multiplayer** from the pause menu, sets a name, port (default `4230`) and optional password, then clicks **Start server**.
 4. Clients open **Multiplayer** from the main menu, choose distinct names and enter the host's IP and port in separate fields.
 
@@ -37,7 +37,7 @@ The list holds up to 32 entries. Windows DPAPI encrypts the full list for the cu
 
 The host orders edits from supported tools in the construction journal. A command describes the operation, the selected network IDs and their previous state. The display name does not select a handler. The author also receives the host's decision. A changed target can cause the host to reject the whole gesture.
 
-| Tool interface | Operations implemented in 1.3.7 |
+| Tool interface | Operations implemented in 1.4.0 |
 | --- | --- |
 | Move It 0.5.16 | Final poses of registered objects, nodes, road curves and surfaces, including undo and redo. Up to 512 targets including connected segments. |
 | Tree Controller 1.7.6 | Species, age and decoration of up to 128 existing trees per edit. No whole-map edits or conversions between trees and bushes. |
@@ -105,13 +105,13 @@ The packaging scripts build the mod, updater and UI, run the tests and write the
 ### Windows PowerShell
 
 ```powershell
-.\scripts\package-release.ps1 -Configuration Release -Version 1.3.7
+.\scripts\package-release.ps1 -Configuration Release -Version 1.4.0
 ```
 
 ### Linux or macOS
 
 ```bash
-./scripts/package-release.sh 1.3.7
+./scripts/package-release.sh 1.4.0
 ```
 
 ## License

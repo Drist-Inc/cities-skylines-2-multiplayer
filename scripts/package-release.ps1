@@ -1,7 +1,7 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [string]$Version = "1.3.7",
+    [string]$Version = "1.4.0",
     [string]$ManagedPath = "",
     [string]$OutputDir = "dist",
     [switch]$SkipTests
