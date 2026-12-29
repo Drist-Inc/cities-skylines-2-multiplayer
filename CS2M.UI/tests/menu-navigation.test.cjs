@@ -76,7 +76,17 @@ function fixture(menu) {
         const screen = modules["../screens/" + menu + "-game-menu"];
         return renderToStaticMarkup(el(menu === "join" ? screen.JoinGameSettings : screen.HostGameSettings));
     };
-    const {menuRoot, MenuUIExtensions} = load("extends/main-menu.tsx");
+    modules["extends/main-menu"] = load("extends/main-menu.tsx");
+    const {menuRoot, MenuUIExtensions} = modules["extends/main-menu"];
+    ui.loadRegistrar = () => {
+        modules["./screens/join-game-menu"] = modules["../screens/join-game-menu"];
+        modules["./screens/host-game-menu"] = modules["../screens/host-game-menu"];
+        modules["./screens/chat"] = {ChatIcon: passthrough, ResyncIcon: passthrough, ChatPanel: passthrough};
+        modules["./screens/coop"] = {CoopIcon: passthrough};
+        modules["./screens/map-indicators"] = {MapIndicators: passthrough};
+        modules["./screens/map-progress"] = {MapProgressOverlay: passthrough};
+        return load("index.tsx").default;
+    };
     const Root = menuRoot(menu)(passthrough);
     const Group = MenuUIExtensions(passthrough);
     const Native = () => "native";
@@ -93,6 +103,27 @@ function fixture(menu) {
     };
     return ui;
 }
+
+test("late playset loading can run the CS2M registrar again before other mods", () => {
+    const register = fixture("join").loadRegistrar();
+    // The game clears extensions and panels on reload, but retains added module paths.
+    const paths = new Set();
+    for (let pass = 0; pass < 2; pass++) {
+        const extensions = [];
+        const panels = [];
+        register({
+            add(path) {
+                assert.ok(!paths.has(path), "Module already registered: " + path);
+                paths.add(path);
+            },
+            extend: (_, name) => extensions.push(name),
+            append: target => panels.push(target)
+        });
+        assert.ok(extensions.includes("MenuUI"));
+        assert.ok(extensions.includes("PauseMenu"));
+        assert.deepEqual(panels, ["Game", "GameBottomRight", "GameBottomRight", "GameBottomRight"]);
+    }
+});
 
 test("reopening Join after leaving a city re-enables the footer and saved servers", () => {
     const ui = fixture("join");
