@@ -237,6 +237,13 @@ namespace CS2M.Systems
 
         public void Expire(int author, uint seq) => Finish(author, seq, 0, "expired", "No host confirmation");
 
+        internal void ConfirmOutcome(long revision)
+        {
+            foreach (var row in _entries)
+                if (row.Revision == revision && row.Result == "failed" && row.Reason == ConstructionReceiver.OutcomeMismatch)
+                    Update(row, revision, "applied", null);
+        }
+
         public void Recovered(long revision, bool through = true)
         {
             foreach (var row in _entries)

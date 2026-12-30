@@ -98,6 +98,29 @@ namespace CS2M.Test
         }
 
         [Test]
+        public void PendingResetDoesNotEraseAnotherPlayersColor()
+        {
+            var batch = new Patch.ColorBatch();
+            batch.Store(1, 0, District, new byte[8], false, Blue);
+            batch.Flush(1, 100, _ => new byte[8], _ => true);
+            batch.Reset(1, 125, false);
+            batch.Flush(1, 225, _ => Patch.Encode(Black, default), _ => throw new Exception("Conflicting reset"));
+            Assert.That(batch.Empty, Is.True);
+        }
+
+        [Test]
+        public void InvalidAndExpiredValuesCannotReachTheHost()
+        {
+            var batch = new Patch.ColorBatch();
+            Assert.That(batch.Store(1, 0, District, new byte[7], true, Blue), Is.False);
+            Assert.That(batch.Store(1, 0, District, new byte[8], false, new Color32(1, 2, 3, 0)), Is.False);
+            Assert.That(batch.Empty, Is.True);
+            batch.Store(1, 0, District, new byte[8], false, Blue);
+            batch.Flush(1, 15101, _ => throw new Exception("Expired target"), _ => false);
+            Assert.That(batch.Empty, Is.True);
+        }
+
+        [Test]
         public void NoRetryAfterRejectionAndNoReplayAcrossSessions()
         {
             var batch = new Patch.ColorBatch();

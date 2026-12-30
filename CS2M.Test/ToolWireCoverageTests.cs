@@ -1,6 +1,5 @@
 extern alias ModAssembly;
 using System;
-using System.Reflection;
 using CS2M.API.Commands;
 using CS2M.Commands;
 using CS2M.Commands.Data.City;
@@ -9,7 +8,6 @@ using CS2M.Commands.Data.Tools;
 using CS2M.Commands.Handler.City;
 using CS2M.Networking;
 using CS2M.Systems;
-using ModAssembly::MessagePack.Attributeless;
 using NUnit.Framework;
 using Pack = ModAssembly::MessagePack;
 using Entity = Unity.Entities.Entity;
@@ -25,19 +23,7 @@ namespace CS2M.Test
         {
             // Use the packaged serializer and the mod's graph, without registering
             // global network delegates or starting the game and its mod loader.
-            var resolver = Pack.Resolvers.CompositeResolver.Create(
-                CS2M.Util.ColossalResolver.Instance, Pack.Unity.Extension.UnityBlitResolver.Instance,
-                Pack.Unity.UnityResolver.Instance, Pack.Resolvers.StandardResolver.Instance);
-            var builder = Pack.MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure();
-            var model = CS2M.Util.MessagePackExtensions.BetterGraphOf(builder, typeof(CommandBase),
-                typeof(CommandBase).Assembly, typeof(ToolActionCommand).Assembly).Build();
-#if NET8_0_OR_GREATER
-            _wire = (CommandInternal)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(CommandInternal));
-#else
-            _wire = (CommandInternal)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(CommandInternal));
-#endif
-            typeof(CommandInternal).GetField("_model", BindingFlags.NonPublic | BindingFlags.Instance)
-                .SetValue(_wire, model);
+            _wire = new CommandInternal(CommandModel.Build(Array.Empty<System.Reflection.Assembly>()));
         }
 
         private T RoundTrip<T>(T original) where T : CommandBase
@@ -143,11 +129,11 @@ namespace CS2M.Test
             ToolActionCommand host = Replay(edit);
             host.AssignedBindings.Add(Link(100));
             host.AssignedBindings.Add(Link(101));
-            host.Decorations = new()
+            host.Outcome = new() { Roots = new ulong[] { 100 }, Count = 2, Digest = 41, Children = new()
             {
                 new() { Id = 101, OwnerId = 100, Prefab = "Sign", X = 15, Y = -2, Z = 23,
                     Qx = 0.3f, Qy = 0.1f, Qz = 0.2f, Qw = 0.92736f }
-            };
+            } };
             var entry = new ConstructionJournal().Append(host, _wire.Serialize);
             Assert.That(_wire.Deserialize(entry.Receipt), Is.EqualTo(host).UsingPropertiesComparer());
             Assert.That(_wire.Deserialize(entry.Action), Is.EqualTo(host).UsingPropertiesComparer());

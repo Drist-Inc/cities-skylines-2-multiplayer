@@ -32,10 +32,69 @@ namespace CS2M.Helpers
             string verb = parts[0].ToLowerInvariant();
             if (world == null || !world.IsCreated || local.PlayerStatus != PlayerStatus.PLAYING)
                 return "{\"ok\":false,\"error\":\"no city\"}";
-            if (verb == "test_ground") return ProbeGround(world);
+            if (verb == "test_ground") return ProbeGround(world, parts);
             if (verb == "test_zones") return ProbeZones(world.EntityManager);
             if (ToolBusy(net)) return "{\"ok\":false,\"error\":\"busy\"}";
             var em = world.EntityManager;
+            if (verb == "test_child_drift")
+            {
+                bool find = parts.Length == 2 && parts[1] == "find";
+                if (parts.Length != 1 && !find || local.PlayerType != PlayerType.CLIENT ||
+                    !SectorRepair.CanInspect(net) || net.PlayerListJoined.Count != 2 ||
+                    !net.PlayerListJoined.Exists(p => p.Username == "TestServer"))
+                    return "{\"ok\":false,\"error\":\"requires the idle test pair\"}";
+                var registry = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+                var table = world.GetExistingSystemManaged<PrefabTableSystem>();
+                // Plains assigns different IDs on each start. Pick the nearest
+                // eligible pair at each incident site, independent of ECS order.
+                var poles = new List<(float distance, ulong id)>();
+                var bushes = new List<(float distance, ulong id)>();
+                using var children = em.CreateEntityQuery(ComponentType.ReadOnly<Owner>(),
+                    ComponentType.ReadOnly<Game.Objects.Static>(), ComponentType.ReadOnly<Transform>(),
+                    ComponentType.ReadOnly<PrefabRef>(), ComponentType.Exclude<Deleted>(), ComponentType.Exclude<Temp>());
+                using var candidates = children.ToEntityArray(Allocator.Temp);
+                foreach (var item in candidates)
+                {
+                    var parent = em.GetComponentData<Owner>(item).m_Owner;
+                    if (!em.Exists(parent)) continue;
+                    bool pole = em.HasComponent<Game.Net.Node>(parent) || em.HasComponent<Game.Net.Edge>(parent);
+                    if (!pole && !em.HasComponent<Game.Buildings.Building>(parent)) continue;
+                    var target = pole ? new float2(-680.56f, 871.32f) : new float2(-126.16f, -3693.28f);
+                    float distance = math.distancesq(em.GetComponentData<Transform>(item).m_Position.xz, target);
+                    if (!(distance <= 64 * 64)) continue;
+                    var prefab = table.GetPrefabDebugName(em.GetComponentData<PrefabRef>(item).m_Prefab);
+                    if (pole ? prefab != "StaticObjectPrefab:TrainPowerPole01" :
+                        prefab?.StartsWith("StaticObjectPrefab:GreenBush", StringComparison.Ordinal) != true) continue;
+                    if (!registry.TryGetNetId(item, out var id) || !registry.TryGetEntity(id, out var bound) ||
+                        bound != item) continue;
+                    // Rotation is only returned for verified, restorable leaves.
+                    var row = registry.ReadSectorRecord(id, 1);
+                    if (row == null || !row.CanBind || !ChildPose.ValidRotation(row.Rotation)) continue;
+                    (pole ? poles : bushes).Add((distance, id));
+                }
+                if (poles.Count < 2 || bushes.Count < 2)
+                    return "{\"ok\":false,\"error\":\"expected two Plains train poles and two building bushes\"}";
+                poles.Sort();
+                bushes.Sort();
+                var ids = new[] { poles[0].id, poles[1].id, bushes[0].id, bushes[1].id };
+                var targets = $"\"ids\":[{string.Join(",", ids)}]";
+                if (find) return $"{{\"ok\":true,{targets}}}";
+
+                var deltas = new[] { new float3(.1428223f, .000061f, .1414185f), new float3(-.1116333f, 0, -.1671143f),
+                    new float3(0, -.125f, 0), new float3(0, -.1123657f, 0) };
+                var moves = new List<(Entity, Transform)>();
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    if (!registry.TryGetEntity(ids[i], out var item))
+                        return "{\"ok\":false,\"error\":\"unexpected Plains objects\"}";
+                    var t = em.GetComponentData<Transform>(item);
+                    t.m_Position += deltas[i];
+                    t.m_Rotation = math.mul(quaternion.RotateY(.04f), t.m_Rotation);
+                    moves.Add((item, t));
+                }
+                foreach (var (child, t) in moves) em.SetComponentData(child, t);
+                return $"{{\"ok\":true,{targets},\"shifted\":{moves.Count}}}";
+            }
             var prefabs = world.GetExistingSystemManaged<PrefabSystem>();
             var center = new float2();
             if (verb != "test_buildings")
@@ -130,7 +189,7 @@ namespace CS2M.Helpers
         private const ulong ProbeSeed = 14695981039346656037UL;
         private static ulong ProbeMix(ulong hash, int value) => unchecked((hash ^ (uint)value) * 1099511628211UL);
 
-        private static string ProbeGround(World world)
+        private static string ProbeGround(World world, string[] parts)
         {
             const int step = 4;
             using var query = world.EntityManager.CreateEntityQuery(ComponentType.ReadOnly<Game.Areas.MapTile>(),
@@ -147,7 +206,39 @@ namespace CS2M.Helpers
                 ranges.Add((min.x, min.y, max.x, max.y));
             }
             ranges.Sort();
+            // The extreme Plains repro leaves the purchased tiles. Also
+            // sample the full corridor to the furthest control point.
+            if (parts.Length is 2 or 3 && parts[1] == "extended")
+            {
+                for (int z = -4096; z < 0; z += 1024)
+                    for (int x = -1024; x < 1024; x += 1024)
+                        ranges.Add((x / step, z / step, (x + 1024) / step, (z + 1024) / step));
+                parts = parts.Length == 2 ? new[] { parts[0] } : new[] { parts[0], parts[2] };
+            }
             var terrain = world.GetExistingSystemManaged<TerrainSystem>().GetHeightData();
+            if (parts.Length == 4 && parts[1] == "raw" && int.TryParse(parts[2], out var px) &&
+                int.TryParse(parts[3], out var pz) && px >= 0 && px < terrain.resolution.x &&
+                pz >= 0 && pz < terrain.heights.Length / terrain.resolution.x)
+            {
+                int value = terrain.heights[pz * terrain.resolution.x + px];
+                return $"{{\"ok\":true,\"x\":{px},\"z\":{pz},\"value\":{value}}}";
+            }
+            // An optional tile index gives the test runner a bounded coordinate grid.
+            // Compare before/after deltas even when the initial save already differed.
+            var sample = -1;
+            if (parts.Length != 1 && (parts.Length != 2 || !int.TryParse(parts[1], out sample) ||
+                sample < 0 || sample >= ranges.Count))
+                return "{\"ok\":false,\"error\":\"invalid tile\"}";
+            List<int> values = null;
+            if (sample >= 0)
+            {
+                var range = ranges[sample];
+                long size = (long)(range.x1 - range.x0) * (range.z1 - range.z0);
+                if (size <= 0 || size > 65536) return "{\"ok\":false,\"error\":\"invalid tile size\"}";
+                values = new List<int>((int)size);
+                ranges.Clear();
+                ranges.Add(range);
+            }
             ulong hash = ProbeSeed;
             int count = 0;
             foreach (var tile in ranges)
@@ -156,10 +247,18 @@ namespace CS2M.Helpers
             {
                 float height = TerrainUtils.SampleHeight(ref terrain, new float3(x * step, 0, z * step));
                 if (!math.isfinite(height)) return "{\"ok\":false,\"error\":\"invalid terrain\"}";
-                hash = ProbeMix(ProbeMix(ProbeMix(hash, x), z), (int)math.round(height * 1000f));
+                int mm = (int)math.round(height * 1000f);
+                values?.Add(mm);
+                hash = ProbeMix(ProbeMix(ProbeMix(hash, x), z), mm);
                 count++;
             }
-            return $"{{\"ok\":true,\"tiles\":{tiles.Length},\"step\":{step},\"count\":{count},\"hash\":\"{hash:X16}\"}}";
+            if (values != null)
+            {
+                var r = ranges[0];
+                return $"{{\"ok\":true,\"x\":{r.x0 * step},\"z\":{r.z0 * step},\"width\":{r.x1 - r.x0}," +
+                    $"\"step\":{step},\"hash\":\"{hash:X16}\",\"mm\":[{string.Join(",", values)}]}}";
+            }
+            return $"{{\"ok\":true,\"tiles\":{ranges.Count},\"step\":{step},\"count\":{count},\"hash\":\"{hash:X16}\"}}";
         }
 
         private static string ProbeZones(EntityManager em)

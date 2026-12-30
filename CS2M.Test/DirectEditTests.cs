@@ -21,6 +21,23 @@ namespace CS2M.Test
     {
         private MessagePackSerializerOptions _model;
 
+        [Test]
+        public void TerrainSweepCoversBothHalfCurvesWithoutRefreshingDistantHandles()
+        {
+            var sweep = new TransformSync.TerrainSweep();
+            sweep.Include(new Unity.Mathematics.float2(float.NaN, 0));
+            Assert.That(sweep.HasBounds, Is.False);
+            sweep.Include(new Colossal.Mathematics.Bezier4x3(
+                new Unity.Mathematics.float3(-284, 442, -1309),
+                new Unity.Mathematics.float3(-34, 442, -957),
+                new Unity.Mathematics.float3(-34, 443, -906),
+                new Unity.Mathematics.float3(-285, 446, -1157)));
+            sweep.Include(new Unity.Mathematics.float2(-284, -1230));
+            Assert.That(sweep.HasBounds, Is.True);
+            Assert.That(sweep.Bounds.min, Is.EqualTo(new Unity.Mathematics.float2(-301, -1325)));
+            Assert.That(sweep.Bounds.max, Is.EqualTo(new Unity.Mathematics.float2(-80.5f, -965.5f)));
+        }
+
         [OneTimeSetUp]
         public void BuildModel() => _model = MessagePackSerializerOptions.Standard.Configure()
             .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(ToolActionCommand).Assembly)
@@ -239,6 +256,157 @@ namespace CS2M.Test
             result.Definitions[2].NetCourse.End.EntityNetId = 7;
             Assert.That(TransformSync.TryCollect(before, Read, out _, out _), Is.False);
             Assert.That(TransformSync.TryCollect(before, _ => null, out _, out _), Is.False);
+        }
+
+        private static ChildPose Lamp(ulong id, float x, ulong owner = 3) =>
+            new() { Id = id, OwnerId = owner, Prefab = "StreetlightSingle03", Qw = 1, X = x };
+
+        [Test]
+        public void OnlyHostCommitsCanCarryAnOutcomeToTheAuthor()
+        {
+            var cmd = Move();
+            cmd.ToolName = "Third-party editor";
+            cmd.Outcome = new EcsOutcome { Roots = new ulong[] { 3 }, Count = 3, Digest = 41,
+                Children = new() { Lamp(205127, -279.32f), Lamp(1202, -325.65f) } };
+            cmd.AssignedBindings = new() { Link(205127) };
+            Assert.That(DirectEdits.Validate(cmd), Is.Not.Null);
+            var replay = (ToolActionCommand)Decode(new ConstructionJournal().Append(cmd, Encode).Receipt);
+            Assert.That(new ToolReplayGuard().GetRejection(replay, true), Is.Null);
+            Assert.That(replay.Outcome.Children, Is.EqualTo(cmd.Outcome.Children).UsingPropertiesComparer());
+            Assert.That(replay.AssignedBindings, Has.Count.EqualTo(1));
+            replay.Revision = 0;
+            replay.AssignedBindings.Clear();
+            Assert.That(DirectEdits.Validate(replay), Is.Not.Null);
+            replay.Revision = 1;
+            replay.Definitions.RemoveAll(d => d.Move.Kind != MovedKind.Object);
+            replay.References.RemoveAll(r => r.NetId != 1 && r.NetId != 6);
+            Assert.That(DirectEdits.Validate(replay), Is.Null);
+        }
+
+        [Test]
+        public void ResultCheckAlsoReachesTheAuthorOfAnAlreadyAppliedEdit()
+        {
+            var cmd = new ToolActionCommand { SenderId = 4, ActionSeq = 3,
+                Outcome = new EcsOutcome { Roots = new ulong[] { 3 }, Count = 3, Digest = 123,
+                    Children = new() { Lamp(17, 0), Lamp(18, 3) } } };
+            var packet = new ConstructionJournal().Append(cmd, Encode);
+            var receipt = (EntityNetIdBindCommand)Decode(packet.Receipt);
+            Assert.That(receipt.Outcome, Is.EqualTo(cmd.Outcome).UsingPropertiesComparer());
+            Assert.That(EcsOutcome.Valid(receipt.Outcome, receipt.Revision), Is.True);
+            receipt.Outcome.Roots = new ulong[] { 3, 3 };
+            Assert.That(EcsOutcome.Valid(receipt.Outcome, receipt.Revision), Is.False);
+        }
+
+        [Test]
+        public void StrictChildrenRequireTheSameSlotPoseAndOwner()
+        {
+            var a = Lamp(11, 0);
+            a.Proof = "building/slot-a";
+            var b = Lamp(0, 0);
+            b.Proof = "building/slot-b";
+            int Match() => ChildPose.PlanBindings(new() { a }, new() { b })[0];
+            Assert.That(Match(), Is.EqualTo(-1));
+            b.Proof = null;
+            Assert.That(Match(), Is.EqualTo(-1));
+            b.Proof = a.Proof;
+            Assert.That(Match(), Is.Zero);
+            b.X = .02f;
+            Assert.That(Match(), Is.EqualTo(-1));
+            b.X = 0;
+            b.OwnerId = 7;
+            Assert.That(Match(), Is.EqualTo(-1));
+        }
+
+        [Test]
+        public void InvalidMovementSnapshotsAreRejectedBeforeReplay()
+        {
+            var cmd = Move();
+            cmd.Revision = 74;
+            cmd.Outcome = new EcsOutcome { Roots = new ulong[] { 3 }, Count = 3000 };
+            foreach (var bad in new[] { null, Lamp(0, 0), Lamp(3, 0), Lamp(17, 0), Lamp(18, 0, 17),
+                Lamp(ulong.MaxValue, 0), Lamp(18, float.NaN), Lamp(18, 0, 0), Lamp(18, 0, ulong.MaxValue),
+                new ChildPose { Id = 18, OwnerId = 3, Prefab = "lamp", Qw = float.PositiveInfinity } })
+            {
+                cmd.Outcome.Children = new() { Lamp(17, 1), bad };
+                Assert.That(DirectEdits.Validate(cmd), Is.Not.Null);
+            }
+            cmd.Outcome.Children = new();
+            for (int i = 0; i <= ChildPose.Limit; i++) cmd.Outcome.Children.Add(Lamp(100UL + (ulong)i, i));
+            Assert.That(DirectEdits.Validate(cmd), Is.Not.Null);
+        }
+
+        [Test]
+        public void Revision74RoadArrowsUseFinalPlacementEvenWhenBothIdsSurvive()
+        {
+            ChildPose Arrow(ulong id, float x, float y, float z) => new()
+            {
+                Id = id, OwnerId = 201656, Prefab = "NA RoadArrow Left180",
+                X = x, Y = y, Z = z, Qw = 1
+            };
+            var host = new List<ChildPose>
+            {
+                Arrow(1170, -319.573914f, 445.568665f, -1109.75854f),
+                Arrow(1176, -322.501801f, 445.551483f, -1110.82129f)
+            };
+            var client = new List<ChildPose>
+            {
+                Arrow(1170, -322.50177f, 445.551453f, -1110.82129f),
+                Arrow(1176, -319.573914f, 445.568665f, -1109.75842f)
+            };
+            Assert.That(ChildPose.PlanBindings(host, client), Is.EqualTo(new[] { 1, 0 }));
+            Assert.That(ChildPose.PlanBindings(host, host), Is.EqualTo(new[] { 0, 1 }));
+            client[1].Id = client[0].Id;
+            Assert.That(ChildPose.PlanBindings(host, client), Is.Null);
+        }
+
+        [Test]
+        public void RoadMovementMatchesReusedAndRegeneratedChildrenTogether()
+        {
+            var host = new List<ChildPose> { Lamp(1170, -319.573914f), Lamp(1176, -322.501801f),
+                Lamp(205127, -279.32f), Lamp(1202, -325.65f) };
+            var local = new List<ChildPose> { Lamp(1170, -322.50177f), Lamp(1176, -319.573914f),
+                Lamp(0, -325.64f), Lamp(1203, -279.32f) };
+            Assert.That(ChildPose.PlanBindings(host, local), Is.EqualTo(new[] { 1, 0, 3, 2 }));
+            local[3].OwnerId++;
+            Assert.That(ChildPose.PlanBindings(host, local), Does.Contain(-1));
+            local[3] = Lamp(1203, -279.32f);
+            local[3].Prefab = "ParkingSign";
+            Assert.That(ChildPose.PlanBindings(host, local), Does.Contain(-1));
+            local[3] = Lamp(1203, -260);
+            Assert.That(ChildPose.PlanBindings(host, local), Does.Contain(-1));
+            local.RemoveAt(3);
+            Assert.That(ChildPose.PlanBindings(host, local), Does.Contain(-1));
+            Assert.That(ChildPose.PlanBindings(local, host), Does.Contain(-1));
+            Assert.That(ChildPose.PlanBindings(null, local), Is.Null);
+        }
+
+        [Test]
+        public void AnUnrelatedMissingLampCannotBlockArrowRepairOrStealAnId()
+        {
+            var host = new List<ChildPose> { Lamp(1170, 3), Lamp(1176, 6), Lamp(205127, 10, 4) };
+            var local = new List<ChildPose> { Lamp(1176, 3), Lamp(1170, 6) };
+            Assert.That(ChildPose.PlanBindings(host, local), Is.EqualTo(new[] { 0, 1, -1 }));
+            local.Add(Lamp(0, 10, 4));
+            Assert.That(ChildPose.PlanBindings(host, local, id => id == 205127), Is.EqualTo(new[] { 0, 1, -1 }));
+            Assert.That(ChildPose.PlanBindings(host, local, id => false), Is.EqualTo(new[] { 0, 1, 2 }));
+            local[0].Id = 205127;
+            Assert.That(ChildPose.PlanBindings(host, local), Is.EqualTo(new[] { 0, 1, -1 }));
+            local[2].Id = 1176;
+            Assert.That(ChildPose.PlanBindings(host, local), Is.EqualTo(new[] { -1, -1, -1 }));
+        }
+
+        [Test]
+        public void DenseSignsRequireAnUnambiguousMatchRegardlessOfBufferOrder()
+        {
+            var host = new List<ChildPose> { Lamp(100, 1), Lamp(101, 2), Lamp(102, 3) };
+            var local = new List<ChildPose> { Lamp(0, 3), Lamp(0, 1), Lamp(0, 2) };
+            Assert.That(ChildPose.PlanBindings(host, local), Is.EqualTo(new[] { 1, 2, 0 }));
+            local[2].X = 1;
+            Assert.That(ChildPose.PlanBindings(host, local), Does.Contain(-1));
+            local.Reverse();
+            Assert.That(ChildPose.PlanBindings(host, local), Does.Contain(-1));
+            local[0].X = 1.6f;
+            Assert.That(ChildPose.PlanBindings(host, local), Does.Contain(-1));
         }
 
         [TestCase("Move It")]

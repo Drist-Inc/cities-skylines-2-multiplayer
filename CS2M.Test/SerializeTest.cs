@@ -34,7 +34,7 @@ namespace CS2M.Test
 
             void Add(Type type)
             {
-                if (result.Contains(type)) return;
+                if (type.IsEnum || result.Contains(type)) return;
 
                 if (type.IsConstructedGenericType)
                 {

@@ -108,9 +108,13 @@ namespace CS2M.Systems
             _prefabTable = World.GetOrCreateSystemManaged<PrefabTableSystem>();
             _simulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
             _citySystem = World.GetOrCreateSystemManaged<CitySystem>();
-            _changedDecorations = GetEntityQuery(ComponentType.ReadOnly<Updated>(),
-                ComponentType.ReadOnly<Secondary>(), ComponentType.ReadOnly<Owner>(),
-                ComponentType.ReadOnly<Static>(), ComponentType.Exclude<Deleted>(), ComponentType.Exclude<Temp>());
+            _secondaryObjects = GetEntityQuery(ComponentType.ReadOnly<Owner>(),
+                ComponentType.ReadOnly<Secondary>(), ComponentType.ReadOnly<Static>(),
+                ComponentType.ReadOnly<Transform>(), ComponentType.ReadOnly<PrefabRef>(),
+                ComponentType.Exclude<Deleted>(), ComponentType.Exclude<Temp>());
+            _changedZones = GetEntityQuery(ComponentType.ReadOnly<Updated>(),
+                ComponentType.ReadOnly<Block>(), ComponentType.ReadOnly<Cell>(),
+                ComponentType.Exclude<Deleted>(), ComponentType.Exclude<Temp>());
 
             _persistentQuery = GetEntityQuery(new EntityQueryDesc
             {

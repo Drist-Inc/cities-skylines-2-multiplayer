@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using CS2M.API;
+using CS2M.API.Helpers;
 using CS2M.Commands.Data.Tools;
 using CS2M.Injections;
 using CS2M.Systems;
@@ -16,12 +18,7 @@ namespace CS2M.Mods
     /// peers before connecting. Encode only stable data, never local entities.
     /// Read returns null for an unsupported target. Write must be reversible.
     /// </summary>
-    public interface IObjectProperty
-    {
-        bool IsValid(byte[] value);
-        byte[] Read(EntityManager em, Entity target);
-        void Write(EntityManager em, Entity target, byte[] value);
-    }
+    public interface IObjectProperty : IEcsProperty { }
 
     public sealed class PropertyChange
     {
@@ -37,13 +34,13 @@ namespace CS2M.Mods
 
     // Only locally registered handlers can apply values. No runtime type names
     // or memory layouts are supplied by a network peer.
-    public static class ModChanges
+    public static partial class ModChanges
     {
         internal const int MaxBytes = 4096;
         internal const int MaxItems = 64;
         private const int MaxBatchBytes = 64 * 1024;
         public static bool Applying { get; private set; }
-        private static readonly Dictionary<string, (IObjectProperty Codec, ModPropertyTarget Kind)> Handlers =
+        private static readonly Dictionary<string, (IEcsProperty Codec, ModPropertyTarget Kind)> Handlers =
             new(StringComparer.Ordinal);
 
         internal static IEnumerable<string> RequiredSchemas => Handlers
@@ -68,14 +65,20 @@ namespace CS2M.Mods
 
         /// <summary>Register on the game thread before joining or hosting.</summary>
         public static bool Register(string schema, IObjectProperty adapter,
-            ModPropertyTarget target = ModPropertyTarget.StaticObject)
+            ModPropertyTarget target = ModPropertyTarget.StaticObject) => RegisterExternal(schema, adapter, target);
+
+        internal static bool RegisterExternal(string schema, IEcsProperty adapter, ModPropertyTarget target)
         {
-            if (!ValidKey(schema) || adapter == null || Handlers.ContainsKey(schema) ||
+            if (Applying || !ValidKey(schema) || adapter == null || Handlers.ContainsKey(schema) ||
                 target is not (ModPropertyTarget.StaticObject or ModPropertyTarget.District or ModPropertyTarget.Edge))
                 return false;
             Handlers.Add(schema, (adapter, target));
             return true;
         }
+
+        internal static bool UnregisterExternal(string schema, IEcsProperty adapter) =>
+            !Applying && ValidKey(schema) && Handlers.TryGetValue(schema, out var handler) &&
+            ReferenceEquals(handler.Codec, adapter) && Handlers.Remove(schema);
 
         private static bool Supported(EntityManager em, Entity target, ModPropertyTarget kind)
         {
@@ -98,6 +101,21 @@ namespace CS2M.Mods
         public static bool TrySubmit(string schema, Entity target, byte[] desired) =>
             TrySubmitBatch(schema, new[] { (target, desired) });
 
+        private static EntityNetIdBinding Binding(NetworkEntityRegistrySystem registry, Entity target,
+            ModPropertyTarget kind)
+        {
+            if (!Supported(registry.EntityManager, target, kind) ||
+                !registry.TryGetNetId(target, out ulong id) || id == 0 || id == ulong.MaxValue ||
+                !registry.TryGetEntity(id, out var back) || target != back) return null;
+            bool edge = kind == ModPropertyTarget.Edge;
+            return new EntityNetIdBinding
+            {
+                NetId = id, CanonicalKey = registry.GetCanonicalKey(target),
+                Detail = edge ? null : registry.SelectionDetail(target),
+                Witness = edge ? RoadWitness.Capture(registry, target) : null
+            };
+        }
+
         /// <summary>Submit one gesture. Never apply the local preview as a fallback on failure.</summary>
         public static bool TrySubmitBatch(string schema, IReadOnlyList<(Entity Target, byte[] Value)> changes)
         {
@@ -112,29 +130,22 @@ namespace CS2M.Mods
                 var proofs = new List<EntityNetIdBinding>(changes.Count);
                 foreach (var (target, desired) in changes)
                 {
-                    if (!Bounded(desired) || !Supported(registry.EntityManager, target, handler.Kind) ||
-                        !registry.TryGetNetId(target, out ulong id) || id == 0 || !targets.Add(id) ||
-                        !registry.TryGetEntity(id, out var back) || target != back) return false;
+                    if (!Bounded(desired) || Binding(registry, target, handler.Kind) is not { } proof ||
+                        !targets.Add(proof.NetId)) return false;
 
                     var previous = handler.Codec.Read(registry.EntityManager, target);
                     if (!Bounded(previous) || !handler.Codec.IsValid(previous) || !handler.Codec.IsValid(desired))
                         return false;
                     if (previous.SequenceEqual(desired)) continue;
-                    bool edge = handler.Kind == ModPropertyTarget.Edge;
                     definitions.Add(new SerializedToolDefinition
                     {
-                        OriginalNetId = id,
+                        OriginalNetId = proof.NetId,
                         Property = new PropertyChange
                         {
                             Schema = schema, Before = previous.ToArray(), After = desired.ToArray()
                         }
                     });
-                    proofs.Add(new EntityNetIdBinding
-                    {
-                        NetId = id, CanonicalKey = registry.GetCanonicalKey(target),
-                        Detail = edge ? null : registry.SelectionDetail(target),
-                        Witness = edge ? RoadWitness.Capture(registry, target) : null
-                    });
+                    proofs.Add(proof);
                 }
                 if (definitions.Count == 0) return true;
                 var cmd = ToolSyncState.LocalAction(schema, definitions, awaitHost: true);
@@ -215,6 +226,9 @@ namespace CS2M.Mods
             Func<int, byte[]> read, Action<int, byte[]> write, Action<int> markUpdated = null)
         {
             if (Applying) return "Recursive mod edit";
+            // Keep the scope through the catch block. Rollback invokes the same
+            // codecs and hooks as forward replay and must not echo them either.
+            using var scope = IgnoreHelper.Instance.Scope();
             Applying = true;
             int last = -1;
             try

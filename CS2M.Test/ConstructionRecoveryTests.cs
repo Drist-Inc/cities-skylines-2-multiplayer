@@ -12,6 +12,50 @@ namespace CS2M.Test
 {
     public sealed class ConstructionRecoveryTests
     {
+        [TestCase(0)]
+        [TestCase(78)]
+        [TestCase(81)]
+        public void PendingEcsCheckIsExclusiveToAnUnchangedWorld(int newer)
+        {
+            var stream = new ConstructionReceiver();
+            stream.Reset(76);
+            Assert.That(stream.Accept(77), Is.True);
+            stream.PendingOutcome = 77;
+            stream.Complete(77, ConstructionReceiver.OutcomeMismatch);
+            Assert.That(stream.CheckingOutcome, Is.True);
+            Assert.That(stream.ConfirmCompleteBindings(77), Is.False);
+            Assert.That(stream.AppliedThrough, Is.EqualTo(76));
+            if (newer == 0) stream.PendingOutcome = 0;
+            else stream.Accept(newer);
+            Assert.That(stream.CheckingOutcome, Is.False);
+            Assert.That(stream.FailedRevision, Is.EqualTo(77));
+            if (newer > 0) Assert.That(stream.ConfirmRepair(77), Is.False);
+            stream.Reset(76);
+            Assert.That(stream.PendingOutcome, Is.Zero);
+        }
+
+        [Test]
+        public void ScopedVerificationCannotClearAnEarlierFailureOrOtherHistory()
+        {
+            var stream = new ConstructionReceiver();
+            var history = new ConstructionHistory();
+            foreach (uint revision in new uint[] { 1, 2, 3 })
+            {
+                var reason = revision == 1 ? ConstructionReceiver.IncompleteBindings : ConstructionReceiver.OutcomeMismatch;
+                var cmd = new CS2M.Commands.Data.Tools.ToolActionCommand { SenderId = 1, ActionSeq = revision, Revision = revision };
+                stream.Accept(revision);
+                stream.Complete(revision, reason);
+                history.Record(cmd, "failed", reason);
+            }
+            stream.PendingOutcome = 3;
+            Assert.That(stream.CheckingOutcome, Is.False);
+            history.ConfirmOutcome(2);
+            Assert.That(history.Entries[0].Result, Is.EqualTo("failed"));
+            Assert.That(history.Entries[1].Result, Is.EqualTo("applied"));
+            Assert.That(history.Entries[1].Reason, Is.Null);
+            Assert.That(history.Entries[2].Result, Is.EqualTo("failed"));
+        }
+
         [Test]
         public void SamePositionUpgradeOrChangedRoadEndpointStillTriggersRecovery()
         {
@@ -79,25 +123,25 @@ namespace CS2M.Test
         {
             var host = new[]
             {
-                new RoadDecoration { OwnerId = 204509, Id = 204543, Prefab = "box", Qw = 1, X = 874, Z = 212 },
-                new RoadDecoration { OwnerId = 204509, Id = 204544, Prefab = "box", Qw = 1, X = 879, Z = 196 }
+                new ChildPose { OwnerId = 204509, Id = 204543, Prefab = "box", Qw = 1, X = 874, Z = 212 },
+                new ChildPose { OwnerId = 204509, Id = 204544, Prefab = "box", Qw = 1, X = 879, Z = 196 }
             };
             var positions = new[] { new float3(879, .03f, 196), new float3(874, -.15f, 212) };
-            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.EqualTo(new[] { 1, 0 }));
+            Assert.That(ChildPose.MatchDecorations(host, positions), Is.EqualTo(new[] { 1, 0 }));
             host[1].OwnerId++;
-            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.Null);
+            Assert.That(ChildPose.MatchDecorations(host, positions), Is.Null);
             host[1].OwnerId--;
             host[1].Id--;
-            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.Null);
+            Assert.That(ChildPose.MatchDecorations(host, positions), Is.Null);
             host[1].Id++;
             positions[0] = positions[1];
-            Assert.That(RoadDecoration.MatchDecorations(host, positions), Is.Null);
+            Assert.That(ChildPose.MatchDecorations(host, positions), Is.Null);
         }
 
         [Test]
         public void RoadObjectPoseRequiresSameOwnerPrefabAndFiniteLocalChange()
         {
-            var row = new RoadDecoration { OwnerId = 3, Id = 14, Prefab = "lamp", Qw = 1, Y = 0.3f };
+            var row = new ChildPose { OwnerId = 3, Id = 14, Prefab = "lamp", Qw = 1, Y = 0.3f };
             Assert.That(row.CanAlign(3, "lamp", default), Is.True);
             Assert.That(row.CanAlign(4, "lamp", default), Is.False);
             Assert.That(row.CanAlign(3, "sign", default), Is.False);

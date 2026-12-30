@@ -15,6 +15,141 @@ namespace CS2M.Systems
 {
     internal static partial class TransformSync
     {
+        // Move It writes directly into the live road, even before release.
+        // Keep its working copy only for the synchronous Transform call. No
+        // intermediate curve should rebuild zones, terrain or other networks.
+        internal sealed class NetworkPreview
+        {
+            private readonly EntityManager _em;
+            private readonly List<Entity> _edges = new(), _nodes = new(), _geometry = new(), _heights = new();
+            private readonly Dictionary<Entity, NodeGeometry> _junctions = new();
+            private readonly Dictionary<Entity, NetHeight> _elevations = new();
+            internal readonly Dictionary<Entity, Curve> Curves = new();
+            internal readonly Dictionary<Entity, Node> Nodes = new();
+            internal bool Open { get; private set; }
+
+            internal static bool Eligible(IEnumerable<SerializedToolDefinition> items)
+            {
+                bool edge = false;
+                foreach (var item in items)
+                {
+                    if (item?.Move?.Kind == MovedKind.Edge) edge = true;
+                    else if (item?.Move?.Kind != MovedKind.Node) return false;
+                }
+                return edge;
+            }
+
+            internal NetworkPreview(EntityManager em, IEnumerable<Entity> items)
+            {
+                _em = em;
+                foreach (var item in items)
+                {
+                    if (em.HasComponent<Edge>(item)) _edges.Add(item);
+                    else
+                    {
+                        _nodes.Add(item);
+                        if (em.HasComponent<NodeGeometry>(item)) _geometry.Add(item);
+                    }
+                    if (em.HasComponent<NetHeight>(item)) _heights.Add(item);
+                }
+            }
+
+            internal void Enter()
+            {
+                if (Open) return;
+                Exchange();
+                Open = true;
+            }
+
+            internal void Leave()
+            {
+                if (!Open) return;
+                Exchange();
+                Open = false;
+            }
+
+            private void Exchange()
+            {
+                Swap(_edges, Curves);
+                Swap(_nodes, Nodes);
+                Swap(_geometry, _junctions);
+                Swap(_heights, _elevations);
+            }
+
+            private void Swap<T>(List<Entity> items, Dictionary<Entity, T> other) where T : unmanaged, IComponentData
+            {
+                foreach (var item in items)
+                {
+                    if (!_em.HasComponent<T>(item)) continue;
+                    var current = _em.GetComponentData<T>(item);
+                    if (other.TryGetValue(item, out var saved)) _em.SetComponentData(item, saved);
+                    other[item] = current;
+                }
+            }
+        }
+
+        // A live drag can deform the terrain far outside the original and final
+        // road footprints. Keep the area the pointer has already left.
+        internal struct TerrainSweep
+        {
+            private float2 _min, _max;
+            internal bool HasBounds { get; private set; }
+
+            internal void Include(float2 point)
+            {
+                if (!math.all(math.isfinite(point)) || math.any(math.abs(point) > 100000f)) return;
+                _min = HasBounds ? math.min(_min, point) : point;
+                _max = HasBounds ? math.max(_max, point) : point;
+                HasBounds = true;
+            }
+
+            internal void Include(Bezier4x3 curve)
+            {
+                // Bound the two halves by their control hulls. A control
+                // point can be kilometres beyond any point on the road.
+                // Refreshing that empty area can re-seat unrelated buildings.
+                float2 ab = (curve.a.xz + curve.b.xz) * .5f;
+                float2 bc = (curve.b.xz + curve.c.xz) * .5f;
+                float2 cd = (curve.c.xz + curve.d.xz) * .5f;
+                Include(curve.a.xz);
+                Include(ab);
+                Include((ab + bc) * .5f);
+                Include((bc + cd) * .5f);
+                Include(cd);
+                Include(curve.d.xz);
+            }
+
+            private void Include(Bounds3 bounds)
+            {
+                // Empty junction geometry has default or inverted bounds.
+                if (!math.all(bounds.min.xz < bounds.max.xz)) return;
+                Include(bounds.min.xz);
+                Include(bounds.max.xz);
+            }
+
+            // TerrainSystem draws the edge and its two junctions separately.
+            // A corner can extend beyond the bounds of the centre curve.
+            internal void IncludeGeometry(EntityManager em, Entity entity)
+            {
+                if (!em.Exists(entity) || em.HasComponent<Deleted>(entity)) return;
+                if (em.HasComponent<EdgeGeometry>(entity))
+                    Include(em.GetComponentData<EdgeGeometry>(entity).m_Bounds);
+                if (em.HasComponent<StartNodeGeometry>(entity))
+                    Include(em.GetComponentData<StartNodeGeometry>(entity).m_Geometry.m_Bounds);
+                if (em.HasComponent<EndNodeGeometry>(entity))
+                    Include(em.GetComponentData<EndNodeGeometry>(entity).m_Geometry.m_Bounds);
+                if (em.HasComponent<NodeGeometry>(entity))
+                    Include(em.GetComponentData<NodeGeometry>(entity).m_Bounds);
+            }
+
+            internal Bounds2 Bounds => new(_min - 16f, _max + 16f);
+
+            internal void Refresh(World world)
+            {
+                if (HasBounds) world.GetExistingSystemManaged<Game.Simulation.TerrainSystem>()?.OnAreaChanged(Bounds);
+            }
+        }
+
         internal static Func<World, Entity, bool> CanMove;
         internal static Action<Entity, Transform> Moved;
 
@@ -29,6 +164,53 @@ namespace CS2M.Systems
         private static Bezier4x3 Bezier(NetCourseDto c) => new(
             new float3(c.Ax, c.Ay, c.Az), new float3(c.Bx, c.By, c.Bz),
             new float3(c.Cx, c.Cy, c.Cz), new float3(c.Dx, c.Dy, c.Dz));
+
+        // Some tools interpolate neighbouring handles independently on each
+        // axis. On an almost axis-aligned chord that can turn a short drag
+        // into kilometres of extrapolation. Keep the bend offset from the
+        // chord instead, but only where the tool actually used that formula.
+        internal static bool StabilizeHandles(Bezier4x3 original, ref Bezier4x3 moved)
+        {
+            if (math.all(original.a == moved.a) && math.all(original.d == moved.d)) return false;
+            bool changed = false;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                float span = original.d[axis] - original.a[axis];
+                float next = moved.d[axis] - moved.a[axis];
+                if (!math.isfinite(span) || !math.isfinite(next) || span == next && span != 0) continue;
+                float b = original.b[axis] - original.a[axis];
+                float c = original.c[axis] - original.a[axis];
+                float bend = math.max(math.abs(b - span / 3), math.abs(c - span * (2f / 3)));
+                if (bend <= math.max(.01f, 4f * math.min(math.abs(span), math.abs(next)))) continue;
+                float expectedB = moved.a[axis] + next * (span == 0 ? .333f : b / span);
+                float expectedC = moved.a[axis] + next * (span == 0 ? .667f : c / span);
+                if (!Projected(moved.b[axis], expectedB) || !Projected(moved.c[axis], expectedC)) continue;
+                float start = moved.a[axis] - original.a[axis];
+                float end = moved.d[axis] - original.d[axis];
+                moved.b[axis] = original.b[axis] + math.lerp(start, end, 1f / 3);
+                moved.c[axis] = original.c[axis] + math.lerp(start, end, 2f / 3);
+                changed = true;
+            }
+            return changed;
+
+            static bool Projected(float actual, float expected) =>
+                math.isfinite(expected) && math.abs(actual - expected) <= .002f + math.abs(expected) * .000002f;
+        }
+
+        internal static void StabilizeNeighbours(object action, IEnumerable<Entity> neighbours)
+        {
+            if (_active == null || !_active.Action.TryGetTarget(out var source) || !ReferenceEquals(source, action)) return;
+            var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+            foreach (var entity in neighbours)
+            {
+                if (!_active.Before.TryGetValue(entity, out var before) || before.NetCourse == null ||
+                    !Live(em, entity) || !em.HasComponent<Curve>(entity)) continue;
+                var curve = em.GetComponentData<Curve>(entity);
+                if (!StabilizeHandles(Bezier(before.NetCourse), ref curve.m_Bezier)) continue;
+                curve.m_Length = MathUtils.Length(curve.m_Bezier);
+                em.SetComponentData(entity, curve);
+            }
+        }
 
         private static SerializedToolDefinition Read(NetworkEntityRegistrySystem registry, Entity e)
         {
@@ -172,10 +354,12 @@ namespace CS2M.Systems
             return null;
         }
 
-        private static void Write(NetworkEntityRegistrySystem registry, List<SerializedToolDefinition> changes)
+        private static void Write(NetworkEntityRegistrySystem registry, List<SerializedToolDefinition> changes,
+            TerrainSweep terrain = default)
         {
             var em = registry.EntityManager;
             var updated = new HashSet<Entity>();
+            var junctions = new HashSet<Entity>();
             var objects = new List<Entity>();
             foreach (var d in changes)
             {
@@ -186,14 +370,22 @@ namespace CS2M.Systems
                 {
                     case MovedKind.Edge:
                         var curve = em.GetComponentData<Curve>(e);
+                        terrain.Include(curve.m_Bezier);
                         curve.m_Bezier = Bezier(d.NetCourse);
+                        terrain.Include(curve.m_Bezier);
+                        curve.m_Length = MathUtils.Length(curve.m_Bezier);
                         em.SetComponentData(e, curve);
+                        var segment = em.GetComponentData<Edge>(e);
+                        junctions.Add(segment.m_Start);
+                        junctions.Add(segment.m_End);
                         MarkEdge(em, e, updated);
                         break;
                     case MovedKind.Node:
                         var node = em.GetComponentData<Node>(e);
+                        terrain.Include(node.m_Position.xz);
                         var delta = Position(d.ObjectDef) - node.m_Position;
                         node.m_Position = Position(d.ObjectDef);
+                        terrain.Include(node.m_Position.xz);
                         node.m_Rotation = Rotation(d.ObjectDef);
                         em.SetComponentData(e, node);
                         if (em.HasComponent<NodeGeometry>(e))
@@ -203,11 +395,7 @@ namespace CS2M.Systems
                             geometry.m_Offset += delta.y;
                             em.SetComponentData(e, geometry);
                         }
-                        if (em.HasBuffer<ConnectedEdge>(e))
-                        {
-                            var edges = em.GetBuffer<ConnectedEdge>(e, true);
-                            for (int i = 0; i < edges.Length; i++) MarkEdge(em, edges[i].m_Edge, updated);
-                        }
+                        junctions.Add(e);
                         break;
                     case MovedKind.Object:
                         var t = em.GetComponentData<Transform>(e);
@@ -248,13 +436,46 @@ namespace CS2M.Systems
                     Height(em, e, m.Elevated, new NetHeight { m_Elevation = new float2(m.ElevationX, m.ElevationY) });
                 registry.MarkMoved(e);
             }
+            // A bend changes the junction cut on *both* sides of each endpoint.
+            // Recompute the incident geometry in the same pass on all peers,
+            // including rollback. Do not cascade into the rest of the network.
+            foreach (var node in junctions) MarkIncidentEdges(em, node, updated);
+            // Recompute the far cut of each incident edge as well. If a
+            // connection there lacks Updated, the game can reuse the cut
+            // from a transient local drag. Stop at this second ring.
+            if (junctions.Count != 0)
+            {
+                var outer = new List<Entity>();
+                foreach (var item in updated)
+                    if (!junctions.Contains(item) && em.HasComponent<Node>(item)) outer.Add(item);
+                foreach (var node in outer) MarkIncidentEdges(em, node, updated);
+            }
             // Owner-relative transform locks require the entire group in its final pose.
             foreach (var e in objects) Moved?.Invoke(e, em.GetComponentData<Transform>(e));
             foreach (var e in updated)
             {
                 if (e == Entity.Null || !em.Exists(e) || em.HasComponent<Deleted>(e)) continue;
+                if (junctions.Count != 0) terrain.IncludeGeometry(em, e);
                 em.AddComponent<Updated>(e);
                 em.AddComponent<BatchesUpdated>(e);
+            }
+            if (terrain.HasBounds)
+            {
+                terrain.Refresh(registry.World);
+                TerrainUpdates.Enqueue((ToolSyncState.Session, terrain, updated));
+            }
+        }
+
+        private static void MarkIncidentEdges(EntityManager em, Entity node, HashSet<Entity> updated)
+        {
+            if (node == Entity.Null || !em.HasBuffer<ConnectedEdge>(node)) return;
+            var edges = em.GetBuffer<ConnectedEdge>(node, true);
+            for (int i = 0; i < edges.Length; i++)
+            {
+                var edge = edges[i].m_Edge;
+                if (!em.HasComponent<Edge>(edge)) continue;
+                var data = em.GetComponentData<Edge>(edge);
+                if (data.m_Start == node || data.m_End == node) MarkEdge(em, edge, updated);
             }
         }
 

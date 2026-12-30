@@ -7,6 +7,8 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
+using CS2M.API;
+using CS2M.API.Helpers;
 using CS2M.API.Networking;
 using CS2M.Commands.Data.Internal;
 using CS2M.Injections;
@@ -53,11 +55,12 @@ namespace CS2M.Helpers
             internal readonly uint Seq = ToolSyncState.NextActionSeq;
             internal readonly int Started = Environment.TickCount;
             internal ulong Id;
-            internal Entity Tree;
+            internal Entity Target;
             internal ToolBaseSystem Tool;
             internal object Selection, Normal, Press, Previous, Action;
             internal float3 Click;
-            internal float Delta;
+            internal float Delta, DeltaZ;
+            internal bool Network, Junction;
             internal int Frames, Held, Since;
             internal string Stage = "enable";
             internal bool Activated;
@@ -69,7 +72,7 @@ namespace CS2M.Helpers
             internal int Phase => Convert.ToInt32(AccessTools.Property(Tool.GetType().Assembly.GetType("MoveIt.Actions.Action"),
                 "Phase").GetValue(null));
             internal object Current => Read(Field(Tool, "Queue"), "Current");
-            internal bool Selected => ((HashSet<Entity>)Read(Tool, "SelectedEntities")).SetEquals(new[] { Tree });
+            internal bool Selected => ((HashSet<Entity>)Read(Tool, "SelectedEntities")).SetEquals(new[] { Target });
             internal bool Active => World.GetExistingSystemManaged<ToolSystem>().activeTool == Tool;
             internal bool SameCity => Session == ToolSyncState.Session && World.IsCreated &&
                 ReferenceEquals(World, Unity.Entities.World.DefaultGameObjectInjectionWorld);
@@ -79,7 +82,24 @@ namespace CS2M.Helpers
                     !net.PlayerListJoined.Exists(p => p.Username == "TestClient") ||
                     !net.PlayerListJoined.Exists(p => p.Username == "TestServer")) return false;
                 var registry = World.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
-                return registry.TryGetEntity(Id, out var bound) && bound == Tree && IsTestTree(World.EntityManager, Tree, registry, Id);
+                if (!registry.TryGetEntity(Id, out var bound) || bound != Target) return false;
+                if (!Network) return IsTestTree(World.EntityManager, Target, registry, Id);
+                // Only the two original adjoining Plains segments in the repro.
+                var em = World.EntityManager;
+                if (Junction)
+                {
+                    if (!em.HasComponent<Game.Net.Node>(Target) || em.HasComponent<Deleted>(Target) ||
+                        em.HasComponent<Temp>(Target)) return false;
+                    var position = em.GetComponentData<Game.Net.Node>(Target).m_Position;
+                    return position.x >= -510 && position.x <= -120 && position.z >= -1400 && position.z <= -1060 &&
+                        registry.GetCanonicalKey(Target).EndsWith("|RoadPrefab:Medium Road", StringComparison.Ordinal);
+                }
+                return em.HasComponent<Game.Net.Edge>(Target) && em.HasComponent<Game.Net.Curve>(Target) &&
+                    !em.HasComponent<Deleted>(Target) && !em.HasComponent<Temp>(Target) &&
+                    registry.GetCanonicalKey(Target) is
+                        "cm1|-28401|44244|-136491|2|e0,112|RoadPrefab:Medium Road" or
+                        "cm1|-28453|44431|-123291|2|e-1,152|RoadPrefab:Medium Road" or
+                        "cm1|-38212|44431|-120018|2|e-196,217|RoadPrefab:Medium Road";
             }
 
             internal void Start()
@@ -96,15 +116,16 @@ namespace CS2M.Helpers
                 if (!(bool)Read(Previous, "IsNull") || !(bool)Read(Read(Read(hover, "Child"), "OnPress"), "IsNull"))
                     throw new InvalidOperationException("another press is active");
                 var identity = AccessTools.Method(asm.GetType("MoveIt.QTypes"), "GetEntityIdentity",
-                    new[] { typeof(EntityManager), typeof(Entity) }).Invoke(null, new object[] { World.EntityManager, Tree });
-                if (Convert.ToInt32(identity) != 5) throw new InvalidOperationException("not Plant");
+                    new[] { typeof(EntityManager), typeof(Entity) }).Invoke(null, new object[] { World.EntityManager, Target });
+                if (Network ? identity.ToString() != (Junction ? "Node" : "Segment") : Convert.ToInt32(identity) != 5)
+                    throw new InvalidOperationException("unexpected Move It identity " + identity);
                 var type = asm.GetType("MoveIt.Moveables.MVDefinition", true);
-                var definition = Activator.CreateInstance(type, identity, Tree, false);
+                var definition = Activator.CreateInstance(type, identity, Target, false);
                 AccessTools.Method(Selection.GetType(), "ProcessAdd", new[] { type, typeof(bool) })
                     .Invoke(Selection, new[] { definition, false });
                 Call(Selection, "CalculateCenter");
                 Press = ((System.Collections.IEnumerable)Read(Selection, "Definitions")).Cast<object>().Single();
-                if (!Selected || (Entity)Field(Press, "m_Entity") != Tree)
+                if (!Selected || (Entity)Field(Press, "m_Entity") != Target)
                     throw new InvalidOperationException("unexpected Move It selection");
                 Click = (float3)Read(Selection, "Center");
                 if (!math.all(math.isfinite(Click))) throw new InvalidOperationException("invalid center");
@@ -139,18 +160,23 @@ namespace CS2M.Helpers
         {
             if (CheckDisposableEditor(net) is { } denied) return denied;
             if (parts.Length == 1) return _gesture?.Status() ?? _gestureResult ?? "{\"ok\":true,\"state\":\"idle\"}";
-            if (parts.Length != 3 || !ulong.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) ||
+            bool junction = parts.Length == 5 && parts[4] == "node";
+            bool network = parts.Length == 4 || junction;
+            float limit = junction ? 320f : network ? 3200f : 2f;
+            float dz = 0;
+            if (parts.Length != 3 && !network || !ulong.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) ||
                 !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float delta) ||
-                !(Math.Abs(delta) >= .1f && Math.Abs(delta) <= 2f))
-                return "{\"ok\":false,\"error\":\"test_gesture <treeId> <signed metres, 0.1 to 2>\"}";
+                !(Math.Abs(delta) >= .1f && Math.Abs(delta) <= limit) ||
+                network && (!float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out dz) || !(Math.Abs(dz) <= limit)))
+                return "{\"ok\":false,\"error\":\"test_gesture <new tree> <dx> or <Plains target> <dx> <dz> [node]\"}";
             if (!_gestureArmed || _propertyWindow.Session != ToolSyncState.Session || _propertyWindow.FirstId == 0 ||
-                id < _propertyWindow.FirstId || _gesture != null || _testDrag != null || ToolBusy(net) || ToolSyncState.Outbox.Count != 0)
+                !network && id < _propertyWindow.FirstId || _gesture != null || _testDrag != null || ToolBusy(net) || ToolSyncState.Outbox.Count != 0)
                 return "{\"ok\":false,\"error\":\"busy or arm before placing the tree\"}";
-            var g = new MoveGesture { Id = id, Delta = delta };
+            var g = new MoveGesture { Id = id, Delta = delta, DeltaZ = dz, Network = network, Junction = junction };
             var registry = g.World.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
-            if (registry == null || id >= registry.NextNetId || !registry.TryGetEntity(id, out g.Tree) || !g.Valid(net) ||
+            if (registry == null || id >= registry.NextNetId || !registry.TryGetEntity(id, out g.Target) || !g.Valid(net) ||
                 !ModSupport.Instance.ToolAdapters.Contains("Move It/transform.v2"))
-                return "{\"ok\":false,\"error\":\"expected new test tree at -813 90 and Move It\"}";
+                return "{\"ok\":false,\"error\":\"expected new test tree or Plains segment and Move It\"}";
             var asm = AppDomain.CurrentDomain.GetAssemblies().SingleOrDefault(a => a.GetName().Name == "MoveIt" &&
                 a.ManifestModule.ModuleVersionId == new Guid("fd61d311-8135-44ba-ab79-97e7f56f07d5"));
             var type = asm?.GetType("MoveIt.Tool.MIT");
@@ -171,7 +197,9 @@ namespace CS2M.Helpers
             var g = _gesture;
             if (g == null || g.Stage != "held" || !ReferenceEquals(g.Action, action)) return;
             if (g.Held++ == 0) g.Since = Environment.TickCount;
-            AccessTools.Field(g.Tool.GetType(), "m_PointerPos").SetValue(g.Tool, g.Click + new float3(g.Delta, 0, 0));
+            // Exercise the sequence of intermediate geometry rebuilds as well as release.
+            float t = g.Network ? math.min(1f, g.Held / 24f) : 1f;
+            AccessTools.Field(g.Tool.GetType(), "m_PointerPos").SetValue(g.Tool, g.Click + t * new float3(g.Delta, 0, g.DeltaZ));
         }
 
         private static void TickGesture()
@@ -181,7 +209,7 @@ namespace CS2M.Helpers
             var net = NetworkInterface.Instance;
             try
             {
-                if (!g.Valid(net)) throw new InvalidOperationException("test tree or session changed");
+                if (!g.Valid(net)) throw new InvalidOperationException("test target or session changed");
                 if (unchecked((uint)(Environment.TickCount - g.Started)) > 8000) throw new TimeoutException("gesture timeout");
                 if (g.Stage == "enable")
                 {
@@ -195,7 +223,7 @@ namespace CS2M.Helpers
                 if (g.Stage == "held")
                 {
                     if (g.State != 1) throw new InvalidOperationException("drag interrupted");
-                    if (g.Held >= 4 && unchecked((uint)(Environment.TickCount - g.Since)) >= 1000) g.Release();
+                    if (g.Held >= (g.Network ? 26 : 4) && unchecked((uint)(Environment.TickCount - g.Since)) >= 1000) g.Release();
                     return;
                 }
                 var row = ToolSyncState.History.Entries.LastOrDefault(r => r.Author == net.LocalPlayer.PlayerId && r.ActionSeq == g.Seq);
@@ -344,8 +372,16 @@ namespace CS2M.Helpers
 
             if (value.SequenceEqual(desired)) return "{\"ok\":false,\"error\":\"already equal\"}";
             uint seq = ToolSyncState.NextActionSeq;
-            if (!ModChanges.TrySubmit(schema, e, desired)) return "{\"ok\":false,\"error\":\"queue rejected\"}";
-            if (!restore) _propertyUndo = (id, e, schema, value, desired);
+            var em = registry.EntityManager;
+            bool queued = restore
+                ? EcsEdits.TrySubmit(schema, e, desired)
+                : EcsEdits.TryCapture(schema, new[] { e }, () => ModChanges.WriteForProbe(em, schema, e, desired));
+            if (ModChanges.ReadForProbe(em, schema, e) is not { } current || !current.SequenceEqual(value))
+                return "{\"ok\":false,\"error\":\"property changed before host replay\"}";
+            if (!queued) return "{\"ok\":false,\"error\":\"queue rejected\"}";
+            if (ToolSyncState.NextActionSeq != unchecked(seq + 1))
+                return "{\"ok\":false,\"error\":\"expected exactly one queued property edit\"}";
+            _propertyUndo = restore ? default : (id, e, schema, value, desired);
             return $"{{\"ok\":true,\"queued\":true,\"seq\":{seq},\"before\":\"{BitConverter.ToString(value)}\"," +
                    $"\"after\":\"{BitConverter.ToString(desired)}\"}}";
         }
@@ -517,6 +553,24 @@ namespace CS2M.Helpers
                 $"\"packages\":[{string.Join(",", packages.Select(p => $"\"{Escape(p)}\""))}]," +
                 $"\"hash\":\"{Digest(scan.Rows.Select(r => r.Key))}\",\"sources\":[{Groups(r => r.Source)}]," +
                 $"\"types\":[{Groups(r => r.Type)}],\"code\":[{string.Join(",", code)}]}}";
+        }
+    }
+}
+
+namespace CS2M.Mods
+{
+    public static partial class ModChanges
+    {
+        // Exercise the installed codec inside the public capture callback.
+        // The script checks the committed result independently on both peers.
+        internal static void WriteForProbe(EntityManager em, string schema, Entity target, byte[] desired)
+        {
+            if (!Applying || !IgnoreHelper.Instance.IsIgnored() || !Handlers.TryGetValue(schema, out var handler) ||
+                !Bounded(desired) || !handler.Codec.IsValid(desired) || !Supported(em, target, handler.Kind))
+                throw new InvalidOperationException("Invalid property capture probe");
+            handler.Codec.Write(em, target, desired.ToArray());
+            if (ReadForProbe(em, schema, target) is not { } actual || !actual.SequenceEqual(desired))
+                throw new InvalidOperationException("Property codec did not apply the requested value");
         }
     }
 }

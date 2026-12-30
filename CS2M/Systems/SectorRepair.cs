@@ -229,13 +229,13 @@ namespace CS2M.Systems
                     _registry.RegisteredCount == _hostCount;
                 bool rounding = Agreement.Verify(_registry.Sectors, _revision, _hostCount, _hostHash, Here, Remote, full);
                 if (Remote.Count == 0) return;
-                // Terrain readback can update already committed road furniture on
-                // later frames. Repair only a verified child, never its parent road.
-                if (complete && !rounding && _registry.AlignSectorDecorations(Here, Remote) > 0)
+                // Terrain readback can change a static child's pose on later frames.
+                // Only repair verified children after a complete, current survey.
+                if (full && !rounding && _registry.AlignSectorDecorations(Here, Remote) > 0)
                 {
                     Status = 1;
                     NetworkInterface.Instance.LocalPlayer.Recovery.Clear();
-                    Log.Info($"[Sector] Restored road furniture from host at revision {_revision}. Awaiting verification.");
+                    Log.Info($"[Sector] Restored child transforms from host at revision {_revision}. Awaiting verification.");
                     return;
                 }
                 var first = Remote[0].Fingerprint != 0 ? Remote[0] : Here[0];

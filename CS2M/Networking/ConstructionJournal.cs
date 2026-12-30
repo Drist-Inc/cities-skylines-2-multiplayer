@@ -95,7 +95,7 @@ namespace CS2M.Networking
             byte[] action = encode(cmd);
             byte[] receipt = cmd.SenderId == 0 ? null : cmd.AwaitHost ? action : encode(new EntityNetIdBindCommand
             {
-                ActionSeq = cmd.ActionSeq, Revision = cmd.Revision, Bindings = cmd.AssignedBindings
+                ActionSeq = cmd.ActionSeq, Revision = cmd.Revision, Bindings = cmd.AssignedBindings, Outcome = cmd.Outcome
             });
             var entry = new Entry(cmd.Revision, cmd.SenderId, cmd.ActionSeq, action, receipt);
             Revision = cmd.Revision;
@@ -290,6 +290,7 @@ namespace CS2M.Networking
     internal sealed class ConstructionReceiver
     {
         internal const string IncompleteBindings = "Incomplete construction bindings";
+        internal const string OutcomeMismatch = "ECS result differs from host";
         private const long FirstRetryMs = 1500;
         private readonly List<(long revision, string reason)> _failures = new();
         private long _observed;
@@ -303,6 +304,9 @@ namespace CS2M.Networking
         internal long ProcessedThrough => _processedThrough;
         public long FailedRevision { get; private set; }
         public string FailureReason { get; private set; }
+        internal long PendingOutcome { get; set; }
+        internal bool CheckingOutcome => PendingOutcome > 0 && FailureReason == OutcomeMismatch &&
+            CanRetryCreation(PendingOutcome);
         private long _processedThrough;
         public bool HasGap => _observed > ReceivedThrough;
         // Include holes seen before a dependent UI action arrived. Later edits
@@ -315,6 +319,7 @@ namespace CS2M.Networking
         {
             _observed = ReceivedThrough = AppliedThrough = _processedThrough = snapshot;
             FailedRevision = 0;
+            PendingOutcome = 0;
             FailureReason = null;
             _failures.Clear();
             _requests = 0;

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using Colossal.Serialization.Entities;
@@ -16,14 +17,19 @@ namespace CS2M.Util
     public static class MessagePackExtensions
     {
         public static MessagePackSerializerOptionsBuilder BetterGraphOf(
-            this MessagePackSerializerOptionsBuilder builder, Type self, params Assembly[] assemblies)
+            this MessagePackSerializerOptionsBuilder builder, Type self, params Assembly[] assemblies) =>
+            ConfigureGraph(builder, self, assemblies, assemblies.Length, null);
+
+        internal static MessagePackSerializerOptionsBuilder ConfigureGraph(
+            this MessagePackSerializerOptionsBuilder builder, Type self, Assembly[] assemblies, int builtIns,
+            Action<Type, Type[]> describe)
         {
             var result = new List<Type>();
             Add(self);
 
             void Add(Type type)
             {
-                if (result.Contains(type)) return;
+                if (type.IsEnum || result.Contains(type)) return;
 
                 if (type.IsConstructedGenericType)
                 {
@@ -53,11 +59,30 @@ namespace CS2M.Util
                 }
             }
 
-            foreach (Type t in result)
+            // Attributeless assigns keys by property name in the current culture.
+            // Keep the original core subtype IDs. Plugins always follow the core
+            // and are ordered by assembly and full name, never by load order.
+            var culture = CultureInfo.CurrentCulture;
+            try
             {
-                if (t.IsAbstract) builder.AllSubTypesOf(t, assemblies);
-                else builder.AutoKeyed(t);
+                CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+                foreach (Type t in result)
+                {
+                    if (!t.IsAbstract)
+                    {
+                        builder.AutoKeyed(t);
+                        describe?.Invoke(t, Type.EmptyTypes);
+                        continue;
+                    }
+                    var types = t.GetSubTypes(assemblies)
+                        .OrderBy(x => Array.IndexOf(assemblies, x.Assembly))
+                        .ThenBy(x => Array.IndexOf(assemblies, x.Assembly) < builtIns ? "" : x.FullName,
+                            StringComparer.Ordinal).ToArray();
+                    foreach (var sub in types) builder.SubType(t, sub);
+                    describe?.Invoke(t, types);
+                }
             }
+            finally { CultureInfo.CurrentCulture = culture; }
 
             return builder;
         }

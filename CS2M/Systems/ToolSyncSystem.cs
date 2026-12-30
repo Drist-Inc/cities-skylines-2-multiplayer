@@ -185,6 +185,7 @@ namespace CS2M.Systems
                 Log.Warn($"[ToolSync] Could not reserve local {toolName} #{cmd.ActionSeq}.");
                 return 0;
             }
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER) _registry.RememberOwners(cmd);
             ToolSyncState.PendingLocalAction = cmd;
             return cmd.Definitions.Count;
         }
@@ -746,6 +747,7 @@ namespace CS2M.Systems
                     });
                 }
 
+                pending.Outcome = _registry.CaptureOutcome(pending);
                 CommandInternal.Instance.SendToClients(pending);
                 NetworkInterface.Instance.Journal.ConfirmRemovals(pending, id => _registry.TryGetEntity(id, out _));
                 ToolSyncState.History.Record(pending, "applied");
@@ -863,7 +865,8 @@ namespace CS2M.Systems
                 player.LastAcceptedAction = cmd.ActionSeq;
                 cmd.Revision = 0;
                 cmd.AssignedBindings = null;
-                cmd.Decorations = null;
+                cmd.Outcome = null;
+                cmd.PreviousOwners = null;
                 if (!ToolSyncState.TryQueueHost(cmd))
                 {
                     Decide(cmd, ConstructionResult.Rejected, ToolSyncState.HostQueueFull);
@@ -965,6 +968,7 @@ namespace CS2M.Systems
                         }
                     }
                     reason ??= ValidateReferences(cmd, network.LocalPlayer.PlayerType == PlayerType.CLIENT);
+                    if (hosting && reason == null) _registry.RememberOwners(cmd);
                     validation.Report("validate", cmd);
                     if (session != ToolSyncState.Session || queue.Count == 0 || !ReferenceEquals(queue.Peek(), cmd))
                         return;
@@ -1203,10 +1207,12 @@ namespace CS2M.Systems
             }
             else if (bindCmd.Result == ConstructionResult.AlreadyRemoved)
                 FinishReceipt(bindCmd, "applied", bindCmd.Reason);
-            else if (created == null || !BindEntitiesToServerIds(created, bindCmd.Bindings, bindCmd.Revision))
-                FinishReceipt(bindCmd, "failed", ConstructionReceiver.IncompleteBindings);
             else
-                FinishReceipt(bindCmd, "applied");
+            {
+                var failure = created == null ? ConstructionReceiver.IncompleteBindings :
+                    BindOutcome(created, bindCmd.Bindings, bindCmd.Revision, bindCmd.Outcome);
+                FinishReceipt(bindCmd, failure == null ? "applied" : "failed", failure);
+            }
         }
 
         private static void FinishReceipt(EntityNetIdBindCommand bind, string result, string reason = null)
@@ -1258,7 +1264,8 @@ namespace CS2M.Systems
                 // The journal assigns one revision to both the receipt and the replay.
                 RemotePlayer sender = NetworkInterface.Instance.GetPlayerById(cmd.SenderId);
                 cmd.AssignedBindings = bindings;
-                cmd.Decorations = creates ? _registry.CaptureDecorations(cmd) : null;
+                cmd.Outcome = _registry.CaptureOutcome(cmd);
+                cmd.Outcome?.CompactTransform(cmd);
                 CommandInternal.Instance.SendToOtherClients(cmd, sender);
                 NetworkInterface.Instance.Journal.ConfirmRemovals(cmd, CanResolve);
                 ToolSyncState.History.Record(cmd, "applied");
@@ -1266,9 +1273,9 @@ namespace CS2M.Systems
             }
             else if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.CLIENT)
             {
-                bool bound = BindEntitiesToServerIds(created, cmd.AssignedBindings, cmd.Revision, cmd.Decorations);
+                string failure = BindOutcome(created, cmd.AssignedBindings, cmd.Revision, cmd.Outcome);
+                bool bound = failure == null;
                 ReleaseAuthor(cmd);
-                string failure = bound ? null : ConstructionReceiver.IncompleteBindings;
                 var stream = NetworkInterface.Instance.LocalPlayer.Construction;
                 if (ReferenceEquals(_retryingCreation, cmd))
                 {

@@ -233,6 +233,8 @@ namespace CS2M.Commands.Data.Tools
         public string ToolName { get; set; }
         public List<SerializedToolDefinition> Definitions { get; set; } = new();
         public List<EntityNetIdBinding> AssignedBindings { get; set; } = new();
-        public List<RoadDecoration> Decorations { get; set; }
+        public EcsOutcome Outcome { get; set; }
+        // Local only. The previous parent can disappear during demolition.
+        internal ulong[] PreviousOwners;
     }
 }

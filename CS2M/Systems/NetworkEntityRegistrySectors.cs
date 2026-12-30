@@ -49,6 +49,8 @@ namespace CS2M.Systems
             item.Key = GetCanonicalKey(entity);
             item.Detail = Describe(entity);
             item.Links = ReadSectorLinks(entity, item);
+            if (item.Links is { Length: > 0 } && TrySurfaceChild(entity, out var pose, out _))
+                item.Rotation = new[] { pose.Qx, pose.Qy, pose.Qz, pose.Qw };
             return item;
         }
 

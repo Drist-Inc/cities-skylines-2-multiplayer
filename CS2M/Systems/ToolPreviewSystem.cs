@@ -89,8 +89,9 @@ namespace CS2M.Systems
         protected override void OnUpdate()
         {
             var net = NetworkInterface.Instance;
+            bool localNetwork = TransformSync.DrawingNetwork && net.LocalPlayer.CanEdit;
             if (!Command.IsMultiplayerActive || net.LocalPlayer.PlayerStatus != PlayerStatus.PLAYING ||
-                net.PlayerListJoined.Count < 2)
+                net.PlayerListJoined.Count < 2 && !localNetwork)
             {
                 _preview.Reset();
                 _remote.Clear();
@@ -114,12 +115,16 @@ namespace CS2M.Systems
                     if (!_preview.Full) CapturePlacement();
                 }
                 var cmd = _preview.Update(now);
-                if (cmd != null) CommandInternal.Instance.SendToAll(cmd);
+                if (cmd != null && net.PlayerListJoined.Count >= 2) CommandInternal.Instance.SendToAll(cmd);
             }
 
-            if (_remote.Count == 0) return;
+            if (_remote.Count == 0 && !localNetwork) return;
             var buffer = _overlay.GetBuffer(out JobHandle handle);
             handle.Complete();
+            if (localNetwork)
+                for (int i = 0; i < _preview.Count; i++)
+                    Draw(buffer, _preview.Items, i * ToolPreviewBatch.Stride,
+                        PlayerCursorSystem.Palette[net.LocalPlayer.PlayerId % PlayerCursorSystem.Palette.Length]);
             _expired.Clear();
             foreach (var pair in _remote)
             {

@@ -1,6 +1,5 @@
 ﻿extern alias UnityShims;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -23,15 +22,15 @@ namespace CS2M.Commands
     {
         public static CommandInternal Instance;
 
-        private readonly ConcurrentDictionary<Type, CommandHandler> _cmdMapping =
-            new ConcurrentDictionary<Type, CommandHandler>();
-
-        private MessagePackSerializerOptions _model;
+        private volatile CommandModel _protocol;
+        internal IEnumerable<string> WireCapabilities => _protocol?.Capabilities ?? Array.Empty<string>();
 
         public CommandInternal()
         {
             Command.ConnectToCSM(SendToAll, SendToServer, SendToClients, GetCommandHandler);
         }
+
+        internal CommandInternal(CommandModel protocol) => _protocol = protocol;
 
         public void SendToClient(Player player, CommandBase command)
         {
@@ -75,7 +74,7 @@ namespace CS2M.Commands
 
         public void HandleClientConnect(Player player)
         {
-            foreach (CommandHandler handler in _cmdMapping.Values)
+            foreach (CommandHandler handler in _protocol.Handlers.Values)
             {
                 try
                 {
@@ -90,7 +89,7 @@ namespace CS2M.Commands
 
         public void HandleClientDisconnect(Player player)
         {
-            foreach (CommandHandler handler in _cmdMapping.Values)
+            foreach (CommandHandler handler in _protocol.Handlers.Values)
             {
                 try
                 {
@@ -105,13 +104,13 @@ namespace CS2M.Commands
 
         public CommandHandler GetCommandHandler(Type commandType)
         {
-            _cmdMapping.TryGetValue(commandType, out CommandHandler handler);
+            _protocol.Handlers.TryGetValue(commandType, out CommandHandler handler);
             return handler;
         }
 
         public TH GetCommandHandler<T, TH>() where T : CommandBase where TH : CommandHandler<T>
         {
-            _cmdMapping.TryGetValue(typeof(T), out CommandHandler handler);
+            _protocol.Handlers.TryGetValue(typeof(T), out CommandHandler handler);
             return (TH)handler;
         }
 
@@ -123,67 +122,77 @@ namespace CS2M.Commands
 
         public byte[] Serialize(CommandBase command)
         {
-            return MessagePackSerializer.Serialize(command, _model);
+            return MessagePackSerializer.Serialize(command, _protocol.Options);
         }
 
         public CommandBase Deserialize(byte[] bytes)
         {
-            return MessagePackSerializer.Deserialize<CommandBase>(bytes, _model);
+            return MessagePackSerializer.Deserialize<CommandBase>(bytes, _protocol.Options);
         }
 
         // The reader is recycled after this callback. Decode synchronously and
         // keep only the deserialized command with its own arrays.
         internal CommandBase Deserialize(ArraySegment<byte> packet) =>
             MessagePackSerializer.Deserialize<CommandBase>(
-                new ReadOnlyMemory<byte>(packet.Array, packet.Offset, packet.Count), _model);
+                new ReadOnlyMemory<byte>(packet.Array, packet.Offset, packet.Count), _protocol.Options);
 
-        public void RefreshModel()
+        public void RefreshModel() => RefreshModel(ModSupport.Instance.ConnectedMods);
+
+        internal void RefreshModel(IEnumerable<ModConnection> connections)
         {
-            _cmdMapping.Clear();
-            try
+            if (Command.IsMultiplayerActive)
+                throw new InvalidOperationException("Cannot replace the command protocol during a session.");
+            _protocol = CommandModel.Build(connections.SelectMany(c => c.CommandAssemblies));
+        }
+    }
+
+    // Publish the serializer and all handlers together after successful registration.
+    internal sealed class CommandModel
+    {
+        internal readonly IReadOnlyDictionary<Type, CommandHandler> Handlers;
+        internal readonly MessagePackSerializerOptions Options;
+        internal readonly string[] Capabilities;
+
+        private CommandModel(Dictionary<Type, CommandHandler> handlers, MessagePackSerializerOptions options,
+            string[] capabilities)
+        {
+            Handlers = handlers;
+            Options = options;
+            Capabilities = capabilities;
+        }
+
+        internal static CommandModel Build(IEnumerable<Assembly> extensions)
+        {
+            var core = new[] { typeof(CommandBase).Assembly, typeof(Mod).Assembly, typeof(BaseGame.BaseGameMain).Assembly };
+            var assemblies = core.Concat(extensions.Except(core)
+                .OrderBy(a => a.GetName().Name, StringComparer.Ordinal)).ToArray();
+            if (assemblies.Select(a => a.GetName().Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != assemblies.Length)
+                throw new InvalidOperationException("Ambiguous command assembly name.");
+
+            var handlers = new Dictionary<Type, CommandHandler>();
+            foreach (var assembly in assemblies)
+            foreach (var type in AssemblyHelper.FindImplementationsInAssembly(assembly, typeof(CommandHandler)))
             {
-                IFormatterResolver resolver = CompositeResolver.Create(
-                    ColossalResolver.Instance,
-                    UnityBlitResolver.Instance,
-                    UnityResolver.Instance,
-                    StandardResolver.Instance
-                );
-                MessagePackSerializerOptionsBuilder options =
-                    MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure();
-
-                List<Type> packets = AssemblyHelper.FindClassesInCSM(typeof(CommandHandler)).ToList();
-                var assemblies = new List<Assembly>
-                {
-                    typeof(CommandBase).Assembly,
-                    typeof(Mod).Assembly
-                };
-                foreach (ModConnection connection in ModSupport.Instance.ConnectedMods.OrderBy(mod => mod.Name))
-                {
-                    assemblies.AddRange(connection.CommandAssemblies);
-                    connection.CommandAssemblies.ForEach(input =>
-                        packets.AddRange(AssemblyHelper.FindImplementationsInAssembly(input, typeof(CommandHandler))));
-                }
-
-                options.BetterGraphOf(typeof(CommandBase), assemblies.ToArray());
-
-                Log.Info($"Initializing data model with {packets.Count} commands...");
-
-                foreach (Type type in packets)
-                {
-                    var handler = (CommandHandler)Activator.CreateInstance(type);
-                    bool added = _cmdMapping.TryAdd(handler.GetDataType(), handler);
-                    if (!added)
-                    {
-                        Log.Debug($"Handler for {handler.GetDataType()} already exists");
-                    }
-                }
-
-                _model = options.Build();
+                var handler = (CommandHandler)Activator.CreateInstance(type);
+                var command = handler.GetDataType();
+                if (command == null || command.IsAbstract || !typeof(CommandBase).IsAssignableFrom(command) ||
+                    !assemblies.Contains(command.Assembly) || handlers.ContainsKey(command) ||
+                    !core.Contains(assembly) && (core.Contains(command.Assembly) || handler.AllowBeforeJoined ||
+                        handler.Channel != DeliveryChannel.Gameplay &&
+                        (handler.TransactionCmd || handler.Channel != DeliveryChannel.Transient)))
+                    throw new InvalidOperationException($"Invalid or duplicate command handler {type.FullName}");
+                handlers.Add(command, handler);
             }
-            catch (Exception ex)
-            {
-                Log.Error("Failed to initialize data model", ex);
-            }
+
+            var resolver = CompositeResolver.Create(ColossalResolver.Instance, UnityBlitResolver.Instance,
+                UnityResolver.Instance, StandardResolver.Instance);
+            var options = MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure();
+            // The core protocol is versioned by CS2M. Keep its handshake unchanged
+            // unless a mod actually contributes additional command assemblies.
+            var schema = assemblies.Length == core.Length ? null : new CommandSchema();
+            options.ConfigureGraph(typeof(CommandBase), assemblies, core.Length, schema == null ? null : schema.Record);
+            return new CommandModel(handlers, options.Build(), schema == null ? Array.Empty<string>() :
+                new[] { ModSupport.WirePrefix + schema.Fingerprint(handlers) });
         }
     }
 }

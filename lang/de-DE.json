@@ -224,6 +224,7 @@
   "CS2M.UI.JoinError.SYNC_UNAVAILABLE": "CS2M konnte die Mod-Synchronisierung nicht aktivieren. Details stehen in CS2M.log.",
   "CS2M.UI.JoinError.SYNC_UNAVAILABLE.server": "Der Host kann Änderungen aus {SERVER} nicht synchronisieren.",
   "CS2M.UI.JoinError.SYNC_UNAVAILABLE.client": "Dein PC kann Änderungen aus {CLIENT} nicht synchronisieren.",
+  "CS2M.UI.JoinError.COMMANDS_MISMATCH": "Die Formate der Netzwerkbefehle stimmen nicht überein. Verwende dieselben Versionen von CS2M und den Mods wie der Host.",
   "CS2M.UI.JoinError.MODS_MISMATCH": "Die Mods stimmen nicht überein!",
   "CS2M.UI.JoinError.MODS_MISMATCH.server": "Prüfe, ob die Mods aktiviert sind und ihre Versionen mit denen des Hosts übereinstimmen. Benötigt werden {SERVER}.",
   "CS2M.UI.JoinError.MODS_MISMATCH.client": "Dem Server fehlen die folgenden Mods: {CLIENT}.",

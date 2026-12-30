@@ -175,11 +175,14 @@ namespace CS2M.Helpers
                     }
                     if (remaining != 0) throw new InvalidDataException("Truncated ZIP member.");
                 }
-                if (ReadIdentity(stage, "CS2M.dll") != expected)
-                    throw new InvalidDataException("CS2M.dll version differs from the release.");
-                ReadIdentity(stage, "CS2M.API.dll");
-                ReadIdentity(stage, "CS2M.BaseGame.dll");
-                ReadIdentity(stage, "CS2M.Updater.exe");
+                foreach (string binary in Required)
+                {
+                    if (!binary.EndsWith(".dll", StringComparison.Ordinal) &&
+                        !binary.EndsWith(".exe", StringComparison.Ordinal)) continue;
+                    var actual = ReadIdentity(stage, binary);
+                    if (actual != expected)
+                        throw new InvalidDataException($"{binary} has version {actual}, expected {expected}.");
+                }
                 return stage;
             }
             catch

@@ -7,6 +7,7 @@ using CS2M.Commands;
 using CS2M.Helpers;
 using CS2M.Systems;
 using CS2M.API;
+using CS2M.API.Commands;
 using Game;
 using Game.SceneFlow;
 using HarmonyLib;
@@ -60,6 +61,9 @@ namespace CS2M.Mods
     internal class ModSupport
     {
         internal const string UnavailablePrefix = "!unavailable/";
+        internal const string EditProtocol = "CS2M edits v4";
+        internal const string WirePrefix = "wire/v1/";
+        internal static bool IsWire(string entry) => entry?.StartsWith(WirePrefix, StringComparison.Ordinal) == true;
         private static ModSupport _instance;
         public static ModSupport Instance => _instance ??= new ModSupport();
 
@@ -72,6 +76,7 @@ namespace CS2M.Mods
         // Bind once before showing compatibility in that first menu.
         internal void EnsureTools()
         {
+            EnsureConnections();
             if (_adapters == null) Mod.InstallToolAdapters();
         }
 
@@ -114,113 +119,135 @@ namespace CS2M.Mods
             }
         }
 
-        // Bidirectional checks stop a peer with a different wire schema before
-        // either side can enqueue a construction command.
-        public List<string> RequiredModsForSync => ConnectedNonClientModNames
-            .Concat(new[] { "CS2M edits v3" })
+        private readonly List<EcsRegistry> _registries = new();
+        private readonly List<string> _errors = new();
+        private readonly HashSet<string> _cleanupErrors = new(StringComparer.Ordinal);
+        private readonly HashSet<ModConnection> _active = new();
+        private HashSet<Assembly> _loaded;
+        private bool _inGame;
+
+        // Only protocol identities are compared. Display names can be localized.
+        public List<string> RequiredModsForSync => ConnectedMods
+            .Where(c => c.ModClass != null)
+            .Select(c => ModInventory.Identifier(c.ModClass.Assembly.GetName().Name, c.ModClass.FullName))
+            .Concat(new[] { EditProtocol })
+            .Concat(_errors)
+            .Concat(_cleanupErrors)
             .Concat(ToolAdapters)
             .Concat(ModDocuments.RequiredSchemas.Select(key => "document/" + key))
-            .Concat(ModChanges.RequiredSchemas.Select(key => "property/" + key)).ToList();
-
-        private IEnumerable<string> ConnectedNonClientModNames
-        {
-            get
-            {
-                return ConnectedMods.Where(connection =>
-                    connection.ModClass != null
-                ).Select(connection => connection.Name).ToList();
-            }
-        }
-
-        private static IEnumerable<string> AssetNames
-        {
-            get
-            {
-                return new List<string>(); /*PackageManager.FilterAssets(UserAssetType.CustomAssetMetaData)
-                    .Where(asset => asset.isEnabled)
-                    .Select(asset => new EntryData(asset))
-                    .Select(entry => entry.entryName.Split('(')[0].Trim());*/
-            }
-        }
+            .Concat(ModChanges.RequiredSchemas.Select(key => "property/" + key))
+            .Concat(CommandInternal.Instance?.WireCapabilities ?? Array.Empty<string>()).ToList();
 
         public void Init()
         {
-            LoadModConnections();
+            EcsEdits.Submit = ModChanges.TrySubmit;
+            EcsEdits.Capture = ModChanges.TryCapture;
+            EnsureConnections();
             GameManager.instance.onGamePreload += OnGamePreload;
-            //Singleton<PluginManager>.instance.eventPluginsChanged += LoadModConnections;
-            //Singleton<PluginManager>.instance.eventPluginsStateChanged += LoadModConnections;
         }
 
-        private void LoadModConnections()
+        // CS2M can load before a partner mod. Refresh before opening the
+        // socket, never while a peer or a map transfer uses the live model.
+        internal void EnsureConnections()
         {
-            ConnectedMods.Clear();
-            IEnumerable<Type> handlers = AssemblyHelper.FindClassesInMods(typeof(ModConnection));
+            if (Command.IsMultiplayerActive) return;
+            var loaded = new HashSet<Assembly>(ModInventory.Entries()
+                .Where(m => m.Loaded && m.Entry != null).Select(m => m.Entry.Assembly)) { typeof(Mod).Assembly };
+            if (loaded.SetEquals(_loaded ?? Enumerable.Empty<Assembly>())) return;
+            BindConnections(loaded, CommandInternal.Instance, Log.Warn);
+        }
 
-            foreach (Type handler in handlers)
+        internal void BindConnections(HashSet<Assembly> loaded, CommandInternal commands, Action<string> warn)
+        {
+            ReleaseConnections(warn);
+            _loaded = loaded;
+            foreach (var assembly in loaded.OrderBy(a => a.GetName().Name, StringComparer.Ordinal))
             {
-                if (handler.IsAbstract)
+                foreach (var type in AssemblyHelper.FindImplementationsInAssembly(assembly, typeof(ModConnection))
+                             .OrderBy(t => t.FullName, StringComparer.Ordinal))
                 {
-                    continue;
-                }
-
-                ModConnection connectionInstance = (ModConnection)Activator.CreateInstance(handler);
-
-                if (connectionInstance != null)
-                {
-                    if (connectionInstance.Enabled)
+                    try
                     {
-                        Log.Info($"Mod connected: {connectionInstance.Name}");
-                        ConnectedMods.Add(connectionInstance);
+                        var connection = (ModConnection)Activator.CreateInstance(type);
+                        if (!connection.Enabled) continue;
+                        _registries.Add(EcsRegistry.Bind(connection));
+                        ConnectedMods.Add(connection);
                     }
-                    else
-                    {
-                        Log.Debug($"Mod support for {connectionInstance.Name} found but not enabled.");
-                    }
-                }
-                else
-                {
-                    Log.Warn($"Mod {handler.Assembly} failed to instantiate.");
+                    catch (Exception ex) { Failed(type, ex, warn); }
                 }
             }
 
-            // Refresh data model
-            CommandInternal.Instance.RefreshModel();
+            try { commands.RefreshModel(ConnectedMods); }
+            catch (Exception ex)
+            {
+                // Both peers must be able to exchange the built-in rejection.
+                ReleaseConnections(warn);
+                _loaded = loaded;
+                Failed(typeof(CommandInternal), ex, warn);
+                commands.RefreshModel(Array.Empty<ModConnection>());
+            }
+            if (_inGame) SetHandlers(true, warn);
+        }
+
+        private void Failed(Type type, Exception ex, Action<string> warn)
+        {
+            _errors.Add(UnavailablePrefix + type.Assembly.GetName().Name);
+            warn?.Invoke($"[ModSync] Cannot bind {type.FullName}: {ex.GetBaseException().Message}");
+        }
+
+        internal void SetHandlers(bool enabled, Action<string> warn)
+        {
+            _inGame = enabled;
+            foreach (var mod in ConnectedMods)
+            {
+                if (enabled ? !_active.Add(mod) : !_active.Remove(mod)) continue;
+                try
+                {
+                    if (enabled) mod.RegisterHandlers();
+                    else mod.UnregisterHandlers();
+                }
+                catch (Exception ex)
+                {
+                    if (!enabled) _cleanupErrors.Add(UnavailablePrefix + mod.GetType().Assembly.GetName().Name);
+                    Failed(mod.GetType(), ex, warn);
+                }
+            }
         }
 
         private void OnGamePreload(Purpose purpose, GameMode mode)
         {
-            // Both the join menu and a loaded host must advertise the same schemas.
-            if (mode is GameMode.Game or GameMode.MainMenu) Mod.InstallToolAdapters();
-            if (mode == GameMode.Game)
-            {
-                // TODO: Decide by mode if the function should be called
-                foreach (ModConnection mod in ConnectedMods)
-                {
-                    mod.RegisterHandlers();
-                }
-            }
-            else if (mode == GameMode.MainMenu)
-            {
-                foreach (ModConnection mod in ConnectedMods)
-                {
-                    mod.UnregisterHandlers();
-                }
-            }
+            if (mode is not (GameMode.Game or GameMode.MainMenu)) return;
+            if (mode == GameMode.MainMenu) SetHandlers(false, Log.Warn);
+            EnsureConnections();
+            Mod.InstallToolAdapters();
+            if (mode == GameMode.Game) SetHandlers(true, Log.Warn);
+        }
+
+        internal void ReleaseConnections(Action<string> warn)
+        {
+            bool inGame = _inGame;
+            SetHandlers(false, warn);
+            _inGame = inGame;
+            foreach (var registry in _registries) registry.Dispose();
+            _registries.Clear();
+            _errors.Clear();
+            ConnectedMods.Clear();
+            _loaded = null;
         }
 
         public void DestroyConnections()
         {
+            GameManager.instance.onGamePreload -= OnGamePreload;
+            _inGame = false;
+            ReleaseConnections(Log.Warn);
+            _cleanupErrors.Clear();
+            EcsEdits.Submit = null;
+            EcsEdits.Capture = null;
             _adapters = null;
             ModChanges.Clear();
             ModDocuments.Clear();
             ToolAdapters.Clear();
             BoundModules.Clear();
-            ConnectedMods.Clear();
-            ConnectedMods.TrimExcess();
-
-            GameManager.instance.onGamePreload -= OnGamePreload;
-            //Singleton<PluginManager>.instance.eventPluginsChanged -= LoadModConnections;
-            //Singleton<PluginManager>.instance.eventPluginsStateChanged -= LoadModConnections;
         }
     }
 }

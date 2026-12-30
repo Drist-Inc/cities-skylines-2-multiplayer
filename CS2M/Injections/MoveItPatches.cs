@@ -14,6 +14,9 @@ namespace CS2M.Injections
     internal sealed class MoveItPatches : IToolAdapter
     {
         private static TransformFields _fields;
+        private static Action _refreshHandles;
+        private static WeakReference<object> _awaitingCleanup;
+        private static int _cleanupSession;
 
         public string AssemblyName => "MoveIt";
 
@@ -25,12 +28,64 @@ namespace CS2M.Injections
             var commit = action.GetMethod("Finalise", Type.EmptyTypes)
                 ?? throw new MissingMethodException(action.FullName, "Finalise");
             _fields = new TransformFields(action);
-            hooks.Patch(transform, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(BeforeTransform)));
+            var manager = assembly.GetType("MoveIt.Managers.ControlPointManager");
+            var tool = assembly.GetType("MoveIt.Tool.MIT");
+            var refresh = manager == null ? null : AccessTools.DeclaredMethod(manager, "UpdateAllExisting", Type.EmptyTypes);
+            _refreshHandles = null;
+            if (tool != null && refresh != null && refresh.IsStatic && refresh.ReturnType == typeof(void))
+            {
+                _refreshHandles = (Action)refresh.CreateDelegate(typeof(Action));
+                foreach (var name in new[] { "MoveStart", "RotationStart" })
+                {
+                    var start = AccessTools.DeclaredMethod(tool, name, Type.EmptyTypes);
+                    if (start != null) hooks.Patch(start, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(RefreshHandles)));
+                }
+            }
+            var neighbours = AccessTools.DeclaredMethod(action, "TransformNeighbours", Type.EmptyTypes);
+            // Staging must cover both the drag and the tool's final rebuild.
+            var terrain = AccessTools.DeclaredMethod(action, "UpdateTerrain", new[] { typeof(Colossal.Mathematics.Bounds3) });
+            var buildings = AccessTools.DeclaredMethod(action, "UpdateNearbyBuildingConnections",
+                new[] { typeof(EntityManager), typeof(Colossal.Mathematics.Bounds3) });
+            var cleanup = AccessTools.DeclaredMethod(action, "Cleanup", Type.EmptyTypes);
+            var accessor = assembly.GetType("MoveIt.QAccessor.QEntity.QEntity");
+            var dirty = accessor == null ? null : AccessTools.DeclaredMethod(accessor, "TryAddUpdate", new[] { typeof(Entity) });
+            if (terrain != null && dirty != null && buildings != null && cleanup != null &&
+                !terrain.IsStatic && !buildings.IsStatic && !cleanup.IsStatic)
+            {
+                hooks.Patch(terrain, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(AllowRebuild)));
+                hooks.Patch(buildings, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(AllowRebuild)));
+                hooks.Patch(cleanup, postfix: new HarmonyMethod(typeof(MoveItPatches), nameof(AfterCleanup)));
+                hooks.Patch(dirty, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(AllowUpdate)));
+                _fields.StageRoads = true;
+            }
+            hooks.Patch(transform, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(BeforeTransform)),
+                postfix: new HarmonyMethod(typeof(MoveItPatches), nameof(AfterTransform)));
+            if (neighbours != null)
+                hooks.Patch(neighbours, postfix: new HarmonyMethod(typeof(MoveItPatches), nameof(AfterNeighbours)));
             var tick = AccessTools.DeclaredMethod(action, "Do", Type.EmptyTypes);
             if (tick != null && !tick.IsStatic && !tick.IsAbstract)
                 hooks.Patch(tick, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(HoldTransform)));
             hooks.Patch(commit, postfix: new HarmonyMethod(typeof(MoveItPatches), nameof(AfterFinalise)));
             capabilities.Add("Move It/transform.v2");
+        }
+
+        // The other peer can move a segment while Move It still holds handles
+        // from the previous local action. Read the committed curve before the
+        // tool constructs its initial states, never in the middle of a drag.
+        private static void RefreshHandles()
+        {
+            if (_refreshHandles == null || !CityPatchGuard.ShouldSend() || TransformSync.Previewing) return;
+            try { _refreshHandles(); }
+            catch (Exception ex) { Log.Warn($"[MoveIt] Cannot refresh control points: {ex.GetBaseException().Message}"); }
+        }
+
+        // Correct neighbour curves before the game regenerates their geometry,
+        // including intermediate frames of a drag.
+        private static void AfterNeighbours(object __instance)
+        {
+            if (!CityPatchGuard.ShouldSend()) return;
+            try { TransformSync.StabilizeNeighbours(__instance, _fields.Neighbours(__instance)); }
+            catch (Exception ex) { Log.Warn($"[MoveIt] Cannot check adjacent curves: {ex.GetBaseException().Message}"); }
         }
 
         // Do runs while the button is held. When snapped to the same point,
@@ -48,14 +103,33 @@ namespace CS2M.Injections
         {
             try
             {
-                if (!CityPatchGuard.ShouldSend() || TransformSync.Continue(__instance)) return;
-                TransformSync.Begin(__instance, _fields.Collect(__instance), "Move It");
+                if (!CityPatchGuard.ShouldSend()) return;
+                if (!TransformSync.Continue(__instance))
+                    TransformSync.Begin(__instance, _fields.Collect(__instance), "Move It");
+                if (_fields.StageRoads) TransformSync.BeginNetworkFrame(__instance);
             }
             catch (Exception ex)
             {
                 Log.Warn($"[MoveIt] Could not capture initial transform: {ex.GetBaseException().Message}");
             }
         }
+
+        // Cleanup still advances the phase. Only suppress its local side effects
+        // for the staged action. The shared write refreshes the network on both peers.
+        private static bool PendingCleanup(object action) =>
+            _awaitingCleanup != null && _cleanupSession == ToolSyncState.Session &&
+            _awaitingCleanup.TryGetTarget(out var target) && ReferenceEquals(target, action);
+
+        private static bool AllowRebuild(object __instance) =>
+            !TransformSync.InNetworkFrame(__instance) && !PendingCleanup(__instance);
+
+        private static void AfterCleanup(object __instance)
+        {
+            if (PendingCleanup(__instance)) _awaitingCleanup = null;
+        }
+
+        private static bool AllowUpdate(Entity __0) => !TransformSync.Drafting(__0);
+        private static void AfterTransform(object __instance) => TransformSync.EndNetworkFrame(__instance);
 
         // Undo and Redo select the old or new state of the same action and
         // schedule Finalise on the next tool update without a drag phase.
@@ -64,7 +138,11 @@ namespace CS2M.Injections
             try
             {
                 if (!CityPatchGuard.ShouldSend() || !(bool)_fields.HasMoved.GetValue(__instance)) return;
-                TransformSync.Capture(__instance);
+                if (TransformSync.Capture(__instance))
+                {
+                    _awaitingCleanup = new WeakReference<object>(__instance);
+                    _cleanupSession = ToolSyncState.Session;
+                }
             }
             catch (Exception ex)
             {
@@ -74,6 +152,7 @@ namespace CS2M.Injections
 
         private sealed class TransformFields
         {
+            internal bool StageRoads;
             internal readonly FieldInfo HasMoved;
             private readonly FieldInfo _allEntities;
             private readonly FieldInfo _active;
@@ -128,12 +207,17 @@ namespace CS2M.Injections
                     else entities.Add(entity);
                 }
 
+                entities.UnionWith(Neighbours(action));
+                entities.Remove(Entity.Null);
+                return entities;
+            }
+
+            internal IEnumerable<Entity> Neighbours(object action)
+            {
                 // NativeList<T>'s explicit IEnumerable implementation throws.
                 var neighbours = (IEnumerable)_asArray.Invoke(_neighbours.GetValue(action), null);
                 foreach (var neighbour in neighbours)
-                    entities.Add((Entity)_neighbourEntity.GetValue(neighbour));
-                entities.Remove(Entity.Null);
-                return entities;
+                    yield return (Entity)_neighbourEntity.GetValue(neighbour);
             }
         }
     }

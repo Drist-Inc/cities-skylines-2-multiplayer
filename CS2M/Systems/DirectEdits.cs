@@ -29,7 +29,7 @@ namespace CS2M.Systems
         {
             if (!cmd.AwaitHost || cmd.Removal != AreaRemoval.None || cmd.Definitions.Count > Limit ||
                 cmd.References == null || cmd.References.Count > Limit * 3 ||
-                cmd.Decorations?.Count > 0)
+                !EcsOutcome.Valid(cmd.Outcome, cmd.Revision))
                 return "Invalid direct edit batch";
             if (cmd.AssignedBindings?.Count > 0)
             {

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <TargetFramework>net472</TargetFramework>
+        <IsPackable>false</IsPackable>
+    </PropertyGroup>
+
+    <Import Project="$(CSII_TOOLPATH)\Mod.props" Condition="'$(HasModdingToolchain)' == 'true'" />
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\CS2M.API\CS2M.API.csproj" />
+        <Reference Include="Unity.Entities" Private="false" />
+        <Reference Include="Unity.Collections" Private="false" />
+    </ItemGroup>
+</Project>

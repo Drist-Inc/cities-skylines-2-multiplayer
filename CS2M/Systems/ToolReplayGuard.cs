@@ -53,6 +53,8 @@ namespace CS2M.Systems
             }
             if (cmd.Removal != AreaRemoval.None && !DistrictDeletePatch.Valid(cmd))
                 return "Invalid removal target or identity";
+            if (!DirectEdits.Handles(cmd) && !EcsOutcome.Valid(cmd.Outcome, cmd.Revision))
+                return "Invalid ECS result";
 
             // Host-authorized edits and deletions always require an identity for each
             // world dependency. Replay checks those identities against live entities.

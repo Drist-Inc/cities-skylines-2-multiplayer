@@ -47,6 +47,53 @@ namespace CS2M.Test
             Assert.That(Check(true).Errors.HasFlag(PreconditionsUtil.Errors.MOD_LIST_UNAVAILABLE), Is.True);
         }
 
+        [TestCase(true)]
+        [TestCase(false)]
+        public void RoadSnapshotsRequireBothPeersEvenWhenDifferentModBuildsAreAllowed(bool newerHost)
+        {
+            var old = new List<string> { "CS2M edits v3" };
+            var current = new List<string> { ModSupport.EditProtocol };
+            var client = new PreconditionsCheckCommand { LoadedMods = new(), Mods = newerHost ? old : current };
+            var result = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(result, newerHost ? current : old, new(), client, allowDifferentModVersions: true);
+            Assert.That(result.Errors, Is.EqualTo(PreconditionsUtil.Errors.MODS_MISMATCH));
+        }
+
+        [TestCase(true, true)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        public void DifferentCommandFormatsBlockEvenWithVersionToleranceAndNeverExposeHashes(bool hostWire, bool clientWire)
+        {
+            var host = new List<string> { "Traffic" };
+            if (hostWire) host.Add("wire/v1/" + new string('A', 64));
+            var client = new PreconditionsCheckCommand { LoadedMods = new(), Mods = new() { "Traffic" } };
+            if (clientWire) client.Mods.Add("wire/v1/" + new string('B', 64));
+            var result = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(result, host, new(), client, allowDifferentModVersions: true);
+            Assert.That(result.Errors, Is.EqualTo(PreconditionsUtil.Errors.MODS_MISMATCH));
+            var response = new PreconditionsErrorCommand { Errors = result.Errors, Mods = host, MissingMods = result.MissingMods };
+            var messages = new List<string>();
+            LocalPlayer.AppendModErrors(messages, response, client.Mods);
+            Assert.That(messages, Is.EqualTo(new[] { "CS2M.UI.JoinError.COMMANDS_MISMATCH" }));
+        }
+
+        [Test]
+        public void CommandFormatErrorsPreservePackageAndIntegrationDifferences()
+        {
+            var response = new PreconditionsErrorCommand
+            {
+                Errors = PreconditionsUtil.Errors.MODS_MISMATCH,
+                Mods = new() { "wire/v1/" + new string('a', 64), "Anarchy" },
+                MissingMods = new() { "City Pack" }
+            };
+            var messages = new List<string>();
+            LocalPlayer.AppendModErrors(messages, response, new() { "Traffic", "wire/v1/" + new string('b', 64) });
+            Assert.That(messages, Is.EqualTo(new[]
+            {
+                "CS2M.UI.JoinError.COMMANDS_MISMATCH", "precondition:MODS_MISMATCH", "Anarchy, City Pack", "Traffic"
+            }));
+        }
+
         [TestCase("Traffic", 32)]
         [TestCase("Traffic v1.2", 32)]
         [TestCase("Traffic 1.2", 31)]
@@ -66,7 +113,7 @@ namespace CS2M.Test
         public void AFailedHookRejectsEvenIdenticalPlaysetsAndNamesTheAffectedSide(bool hostFailed, bool clientFailed)
         {
             List<string> Integrations(bool failed) =>
-                new() { "CS2M edits v3", failed ? ModSupport.UnavailablePrefix + "Traffic" : "Traffic/lanes.v1" };
+                new() { ModSupport.EditProtocol, failed ? ModSupport.UnavailablePrefix + "Traffic" : "Traffic/lanes.v1" };
             var host = Integrations(hostFailed);
             var client = new PreconditionsCheckCommand { LoadedMods = new() { "Traffic" }, Mods = Integrations(clientFailed) };
             var result = new PreconditionsUtil.Result();

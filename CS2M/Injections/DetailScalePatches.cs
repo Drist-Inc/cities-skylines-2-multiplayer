@@ -17,15 +17,15 @@ namespace CS2M.Injections
     {
         internal const string Schema = "edt.scale.v1";
         private static readonly ScaleBatch Pending = new();
-        private static bool _enabled;
+        private static IObjectProperty _adapter;
 
         public string AssemblyName => "ExtraDetailingTools";
 
         public void Attach(IToolHooks hooks, Assembly assembly, ICollection<string> capabilities)
         {
-            if (_enabled && ModChanges.IsRegistered(Schema)) return;
-            _enabled = false;
             Pending.Clear();
+            if (_adapter != null && ModChanges.IsRegistered(Schema)) return;
+            _adapter = null;
             var system = assembly.GetType("ExtraDetailingTools.Systems.TransformRequestSystem", true);
             var apply = AccessTools.DeclaredMethod(system, "ApplyScale", new[] { typeof(Entity), typeof(float3) });
             var update = AccessTools.DeclaredMethod(system, "OnUpdate", Type.EmptyTypes);
@@ -37,90 +37,46 @@ namespace CS2M.Injections
             hooks.Patch(update, postfix: new HarmonyMethod(typeof(DetailScalePatches), nameof(AfterUpdate)));
             hooks.Patch(apply, prefix: new HarmonyMethod(typeof(DetailScalePatches), nameof(BeforeScale)));
             // A partially installed pair of hooks must leave EDT untouched.
-            _enabled = ModChanges.Register(Schema, adapter);
-            if (!_enabled) throw new InvalidOperationException("Duplicate scale schema");
+            if (!ModChanges.Register(Schema, adapter)) throw new InvalidOperationException("Duplicate scale schema");
+            _adapter = adapter;
         }
 
-        private static bool BeforeScale(Entity __0, float3 __1)
+        private static bool BeforeScale(ComponentSystemBase __instance, Entity __0, float3 __1)
         {
-            if (!_enabled || !Command.IsMultiplayerActive || IgnoreHelper.Instance.IsIgnored()) return true;
+            if (_adapter == null || !Command.IsMultiplayerActive || IgnoreHelper.Instance.IsIgnored() ||
+                __instance.World != World.DefaultGameObjectInjectionWorld) return true;
             var local = NetworkInterface.Instance.LocalPlayer;
             if (local.CanEdit && CityPatchGuard.ShouldSend())
-                Pending.Store(ToolSyncState.Session, local.NowMs, __0, __1);
+            {
+                try
+                {
+                    var before = Pending.Baseline(ToolSyncState.Session, __0, _adapter, __instance.EntityManager);
+                    if (!Pending.Store(ToolSyncState.Session, local.NowMs, __0, before, __1))
+                        Log.Warn("[EDT] Invalid scale target, value or pending queue full.");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"[EDT] Cannot capture scale: {ex.GetBaseException().Message}");
+                }
+            }
             // Suppress EDT's local command buffer on both peers. The host checks
             // the object and previous value before either side writes the scale.
             return false;
         }
 
-        private static void AfterUpdate()
+        private static void AfterUpdate() => Pending.Update(Schema, _adapter);
+
+        internal sealed class ScaleBatch : PropertyGestureBatch<float3>
         {
-            if (Pending.Count == 0) return;
-            if (!Command.IsMultiplayerActive || !NetworkInterface.Instance.LocalPlayer.CanEdit)
-            {
-                Pending.Clear();
-                return;
-            }
-            if (!CityPatchGuard.ShouldSend() || !ToolSyncState.CanCompareWorld || ToolSyncState.RemoteFrame ||
-                ToolSyncState.Outbox.Count != 0 || ToolSyncState.PendingLocalAction != null) return;
-            long now = NetworkInterface.Instance.LocalPlayer.NowMs;
-            var changes = new List<(Entity, byte[])>();
-            while (changes.Count < ModChanges.MaxItems &&
-                   Pending.TryTake(ToolSyncState.Session, now, out var target, out var scale))
-                changes.Add((target, Encode(scale)));
-            if (changes.Count == 0) return;
-            try
-            {
-                if (!ModChanges.TrySubmitBatch(Schema, changes))
-                    Log.Warn($"[EDT] Could not queue scale for {changes.Count} objects.");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"[EDT] Cannot submit scale: {ex.GetBaseException().Message}");
-            }
-        }
+            internal ScaleBatch() : base(ModChanges.MaxItems, delay: 120, expiry: 5000) { }
 
-        // The panel can send a new absolute scale on every frame of a drag.
-        // Keep only the final value per entity, never retry a rejected write.
-        internal sealed class ScaleBatch
-        {
-            private readonly Dictionary<Entity, (float3 scale, long due)> _pending = new();
-            private int _session;
-            internal int Count => _pending.Count;
-            internal void Clear() => _pending.Clear();
+            internal bool Store(int session, long now, Entity target, byte[] before, float3 scale) =>
+                Stage(session, now, target, before, scale, Valid(scale));
 
-            private void CheckSession(int session)
-            {
-                if (_session != session) Clear();
-                _session = session;
-            }
+            protected override bool ValidState(byte[] value) => TryDecode(value, out _);
 
-            internal void Store(int session, long now, Entity target, float3 scale)
-            {
-                CheckSession(session);
-                if (target == Entity.Null || !Valid(scale))
-                {
-                    _pending.Remove(target);
-                    return;
-                }
-                if (Count < 64 || _pending.ContainsKey(target))
-                    _pending[target] = (scale, now + 120);
-            }
-
-            internal bool TryTake(int session, long now, out Entity target, out float3 scale)
-            {
-                CheckSession(session);
-                target = Entity.Null;
-                scale = default;
-                long due = long.MaxValue;
-                foreach (var item in _pending)
-                {
-                    if (item.Value.due > now || item.Value.due >= due) continue;
-                    due = item.Value.due;
-                    target = item.Key;
-                    scale = item.Value.scale;
-                }
-                return _pending.Remove(target) && now - due <= 5000;
-            }
+            protected override byte[] Resolve(byte[] before, byte[] current, float3 edit) =>
+                before.SequenceEqual(current) ? Encode(edit) : null;
         }
 
         // EDT supplies this component from an optional assembly. Bind the
@@ -150,7 +106,8 @@ namespace CS2M.Injections
 
             public byte[] Read(EntityManager em, Entity target)
             {
-                if (target == Entity.Null || !em.Exists(target) || !em.HasComponent<Game.Objects.Transform>(target))
+                if (target == Entity.Null || !em.Exists(target) || !em.HasComponent<Game.Objects.Transform>(target) ||
+                    em.HasComponent<Game.Common.Deleted>(target) || em.HasComponent<Game.Tools.Temp>(target))
                     return null;
                 return Encode(em.HasComponent<T>(target)
                     ? (float3)_scale.GetValue(em.GetComponentData<T>(target))

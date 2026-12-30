@@ -224,6 +224,7 @@
   "CS2M.UI.JoinError.SYNC_UNAVAILABLE": "CS2M не смог включить синхронизацию модов. Подробности в CS2M.log.",
   "CS2M.UI.JoinError.SYNC_UNAVAILABLE.server": "На хосте не синхронизируются изменения из {SERVER}.",
   "CS2M.UI.JoinError.SYNC_UNAVAILABLE.client": "На вашем ПК не синхронизируются изменения из {CLIENT}.",
+  "CS2M.UI.JoinError.COMMANDS_MISMATCH": "Форматы сетевых команд не совпадают. Установите те же версии CS2M и модов, что у хоста.",
   "CS2M.UI.JoinError.MODS_MISMATCH": "Наборы модов не совпадают.",
   "CS2M.UI.JoinError.MODS_MISMATCH.server": "Проверьте, включены ли моды хоста и совпадают ли их версии. Требуются {SERVER}.",
   "CS2M.UI.JoinError.MODS_MISMATCH.client": "На сервере отсутствуют моды: {CLIENT}.",

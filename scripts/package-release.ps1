@@ -1,7 +1,7 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [string]$Version = "1.4.0",
+    [string]$Version = "1.6.0",
     [string]$ManagedPath = "",
     [string]$OutputDir = "dist",
     [switch]$SkipTests
@@ -80,7 +80,7 @@ foreach ($uiFile in @("CS2M.mjs", "CS2M.css")) {
     if (-not (Test-Path $uiPath)) { throw "Missing UI bundle output: $uiPath" }
 }
 
-foreach ($binary in @("CS2M.dll", "CS2M.Updater.exe")) {
+foreach ($binary in @("CS2M.dll", "CS2M.API.dll", "CS2M.BaseGame.dll", "CS2M.Updater.exe")) {
     $identity = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $ModDir $binary))
     if ($identity.Version.ToString() -ne "$Version.0") { throw "Incorrect version in $binary" }
 }

@@ -18,8 +18,11 @@ namespace CS2M.Systems
             public long Created;
             public long Revision;
             public int Attempt;
+            public EcsOutcome Outcome;
         }
 
+        private Repair _outcomeCheck;
+        private static readonly int[] OutcomeDelay = { 100, 500, 1400 };
         private readonly List<Repair> _repairs = new();
         private int _repairSession;
         private long _nextRefresh;
@@ -43,29 +46,42 @@ namespace CS2M.Systems
             return matched;
         }
 
+        private string BindOutcome(List<(Entity entity, string key)> local, List<EntityNetIdBinding> host,
+            long revision, EcsOutcome outcome)
+        {
+            if (outcome != null)
+            {
+                if (!EcsOutcome.Valid(outcome, revision)) return ConstructionReceiver.OutcomeMismatch;
+                // Bind newly created parents first. Reused children are resolved by
+                // the final owner buffers, independently of their Created tags.
+                var ids = new HashSet<ulong>(outcome.Children.ConvertAll(row => row.Id));
+                host = host?.FindAll(binding => !ids.Contains(binding.NetId));
+                TryBind(local, host);
+                if (!_registry.AlignOutcome(outcome, revision, out var leaves))
+                {
+                    var player = NetworkInterface.Instance.LocalPlayer;
+                    var stream = player.Construction;
+                    if (stream.FailedRevision == 0 && stream.ObservedThrough == revision &&
+                        stream.ProcessedThrough + 1 == revision && stream.ReceivedThrough == revision)
+                    {
+                        _outcomeCheck = new Repair
+                        {
+                            Local = local, Host = host, Revision = revision, Created = player.NowMs, Outcome = outcome
+                        };
+                        stream.PendingOutcome = revision;
+                    }
+                    return ConstructionReceiver.OutcomeMismatch;
+                }
+                local = local.FindAll(pair => !leaves.Contains(pair.entity));
+            }
+            return BindEntitiesToServerIds(local, host, revision) ? null : ConstructionReceiver.IncompleteBindings;
+        }
+
         private bool BindEntitiesToServerIds(List<(Entity entity, string key)> local, List<EntityNetIdBinding> host,
-            long revision, List<RoadDecoration> decorations = null)
+            long revision)
         {
             int matched = TryBind(local, host);
             int expected = host?.Count ?? 0;
-            int aligned = _registry.AlignDecorations(decorations);
-            if (aligned > 0)
-            {
-                Log.Debug($"[ToolSync] Aligned {aligned}/{decorations.Count} road objects at revision {revision}.");
-                // A cabinet can acquire its host ID during owner-group alignment.
-                // Verify the live batch now, before scheduling a repair with stale keys.
-                if (matched < expected && expected == local.Count && expected <= 4096 &&
-                    local.TrueForAll(item => IsLive(item.entity)))
-                {
-                    for (int i = 0; i < local.Count; i++)
-                    {
-                        var entity = local[i].entity;
-                        local[i] = (entity, _registry.GetCanonicalKey(entity));
-                    }
-                    ToolBindingMatcher.RefineDuplicates(local, _registry.Describe);
-                    matched = TryBind(local, host);
-                }
-            }
             if (matched == expected && matched == local.Count) return true;
             Log.Warn($"[ToolSync] Incomplete bindings: matched={matched}, local={local.Count}, host={expected}.");
             if (expected > matched)
@@ -101,6 +117,48 @@ namespace CS2M.Systems
             return true;
         }
 
+        // The game can finish updating geometry after ModificationEnd. Only
+        // re-read the exact same revision. Never repeat the original gesture.
+        private void PollOutcome(LocalPlayer player)
+        {
+            var check = _outcomeCheck;
+            if (check == null) return;
+            var stream = player.Construction;
+            long age = player.NowMs - check.Created;
+            if (stream.CheckingOutcome && stream.PendingOutcome == check.Revision && age < 2000)
+            {
+                if (age < OutcomeDelay[check.Attempt] || !ToolSyncState.CanCompareWorld ||
+                    ToolSyncState.Outbox.Count != 0 || ToolSyncState.PendingLocalAction != null) return;
+                if (_registry.AlignOutcome(check.Outcome, check.Revision, out var leaves, verifyOnly: true) &&
+                    VerifiedParents(check, leaves) && stream.ConfirmRepair(check.Revision))
+                {
+                    ToolSyncState.History.ConfirmOutcome(check.Revision);
+                    Log.Info($"[ToolSync] Verified ECS revision {check.Revision} after {age} ms.");
+                }
+                else if (++check.Attempt < OutcomeDelay.Length) return;
+            }
+            if (stream.FailedRevision == check.Revision)
+                Log.Warn($"[ToolSync] ECS mismatch persists at revision {check.Revision}.");
+            _outcomeCheck = null;
+            stream.PendingOutcome = 0;
+        }
+
+        private bool VerifiedParents(Repair check, HashSet<Entity> leaves)
+        {
+            var remaining = new HashSet<ulong>();
+            if (check.Host != null)
+                foreach (var binding in check.Host)
+                    if (!remaining.Add(binding.NetId)) return false;
+            foreach (var item in check.Local)
+            {
+                if (leaves.Contains(item.entity)) continue;
+                if (!IsLive(item.entity) || !_registry.TryGetNetId(item.entity, out var id) ||
+                    !remaining.Remove(id) || !_registry.TryGetEntity(id, out var bound) || bound != item.entity)
+                    return false;
+            }
+            return remaining.Count == 0;
+        }
+
         private void PollBindingRepairs()
         {
             var local = NetworkInterface.Instance.LocalPlayer;
@@ -108,11 +166,14 @@ namespace CS2M.Systems
             {
                 _repairSession = ToolSyncState.Session;
                 _repairs.Clear();
+                _outcomeCheck = null;
+                local.Construction.PendingOutcome = 0;
                 _nextRefresh = 0;
                 ClearInventory();
                 return;
             }
             if (local.PlayerType != PlayerType.CLIENT) return;
+            PollOutcome(local);
             PollInventory(local);
             if (_repairs.Count == 0) return;
             long now = local.NowMs;

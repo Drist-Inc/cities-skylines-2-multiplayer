@@ -29,8 +29,9 @@ namespace CS2M.Test
             // Metadata-only fixtures keep these tests independent of the installed
             // game, an old release and the build order of the updater project.
             _old = ManagedFile("CS2M", new Version(0, 1, 0, 0));
-            _release["CS2M.Updater.exe"] = ManagedFile("CS2M.Updater", new Version(1, 0, 0, 0));
-            _version = typeof(UpdatePackage).Assembly.GetName().Version.ToString(3);
+            var version = typeof(UpdatePackage).Assembly.GetName().Version;
+            _release["CS2M.Updater.exe"] = ManagedFile("CS2M.Updater", version);
+            _version = version.ToString(3);
             string directory = Path.GetDirectoryName(typeof(UpdatePackage).Assembly.Location);
             foreach (string file in new[] { "CS2M.dll", "CS2M.API.dll", "CS2M.BaseGame.dll" })
                 _release[file] = File.ReadAllBytes(Path.Combine(directory, file));
@@ -196,6 +197,24 @@ namespace CS2M.Test
             AssertOriginal(_mod);
             File.WriteAllBytes(Path.Combine(_mod, "CS2M.dll"), _release["CS2M.dll"]);
             Assert.Throws<InvalidDataException>(() => UpdatePackage.Install(_workspace, _version, hash));
+        }
+
+        [TestCase("CS2M.dll")]
+        [TestCase("CS2M.API.dll")]
+        [TestCase("CS2M.BaseGame.dll")]
+        [TestCase("CS2M.Updater.exe")]
+        public void MixedReleaseIsRejectedBeforeInstall(string file)
+        {
+            var stale = ManagedFile(Path.GetFileNameWithoutExtension(file), new Version(0, 1, 0, 0));
+            string hash = MakeZip(file, archive =>
+            {
+                using var output = archive.CreateEntry("CS2M/" + file).Open();
+                output.Write(stale, 0, stale.Length);
+            });
+            var error = Assert.Throws<InvalidDataException>(() => UpdatePackage.Validate(_zip, _version, hash));
+            Assert.That(error.Message, Does.Contain(file));
+            Assert.Throws<InvalidDataException>(() => UpdatePackage.Install(_workspace, _version, hash));
+            AssertOriginal(_mod);
         }
 
         [TestCase("CS2M.Updater.exe")]

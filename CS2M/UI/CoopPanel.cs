@@ -22,6 +22,7 @@ namespace CS2M.UI
         private bool _coopOpen;
         private long _nextOverview, _failureUntil;
         private int _historyVersion = -1;
+        private long _checkingRevision;
 
         private void RegisterCoopBindings()
         {
@@ -158,11 +159,14 @@ namespace CS2M.UI
             _overview.TriggerUpdate();
 
             var history = ToolSyncState.History;
-            if (!_coopOpen || _historyVersion == history.Version) return;
+            var stream = NetworkInterface.Instance.LocalPlayer.Construction;
+            long checking = stream.CheckingOutcome ? stream.FailedRevision : 0;
+            if (!_coopOpen || _historyVersion == history.Version && checking == _checkingRevision) return;
+            _checkingRevision = checking;
             _historyVersion = history.Version;
             var rows = new List<HistoryRow>(history.Entries.Count);
             for (int i = history.Entries.Count - 1; i >= 0; i--)
-                rows.Add(new HistoryRow(history.Entries[i]));
+                rows.Add(new HistoryRow(history.Entries[i], checking));
             _history.Update(rows);
         }
 
@@ -177,7 +181,12 @@ namespace CS2M.UI
         private readonly struct HistoryRow : IJsonWritable
         {
             private readonly ConstructionEvent _row;
-            public HistoryRow(ConstructionEvent row) => _row = row;
+            private readonly bool _checking;
+            public HistoryRow(ConstructionEvent row, long checking)
+            {
+                _row = row;
+                _checking = checking > 0 && row.Revision == checking && row.Reason == ConstructionReceiver.OutcomeMismatch;
+            }
             public static string Key(ConstructionEvent row) => $"{ToolSyncState.Session}/{row.Author}/{row.ActionSeq}";
 
             public void Write(IJsonWriter writer)
@@ -188,8 +197,8 @@ namespace CS2M.UI
                 writer.PropertyName("revision"); writer.Write(_row.Revision);
                 writer.PropertyName("sequence"); writer.Write(_row.ActionSeq);
                 writer.PropertyName("tool"); writer.Write(_row.ToolName ?? "");
-                writer.PropertyName("result"); writer.Write(_row.Result ?? "");
-                writer.PropertyName("reason"); writer.Write(_row.Reason ?? "");
+                writer.PropertyName("result"); writer.Write(_checking ? "checking" : _row.Result ?? "");
+                writer.PropertyName("reason"); writer.Write(_checking ? "" : _row.Reason ?? "");
                 writer.PropertyName("located"); writer.Write(_row.HasPosition);
                 writer.TypeEnd();
             }
@@ -232,8 +241,8 @@ namespace CS2M.UI
                     (ToolSyncState.PendingRemoteAction != null ? 1 : 0);
                 int misses = ToolSyncState.Guard.ConsecutiveMismatches;
                 bool checkingBindings = !host && stream.FailedRevision > 0 &&
-                    stream.FailureReason == ConstructionReceiver.IncompleteBindings &&
-                    !SectorRepair.NeedsAttention && misses < 6;
+                    (stream.CheckingOutcome || stream.FailureReason == ConstructionReceiver.IncompleteBindings &&
+                    !SectorRepair.NeedsAttention && misses < 6);
                 string state = checkingBindings ? "checking" : !host && stream.FailedRevision > 0 ? "failed" :
                     !host && stream.HasGap ? "gap" :
                     SectorRepair.NeedsAttention ? "different" :

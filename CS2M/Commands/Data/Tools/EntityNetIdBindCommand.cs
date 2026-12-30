@@ -19,6 +19,7 @@ namespace CS2M.Commands.Data.Tools
         public long Revision { get; set; }
         public ConstructionResult Result { get; set; }
         public string Reason { get; set; }
+        public Systems.EcsOutcome Outcome { get; set; }
         public List<EntityNetIdBinding> Bindings { get; set; } = new();
     }
 }

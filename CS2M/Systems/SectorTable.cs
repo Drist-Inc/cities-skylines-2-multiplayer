@@ -162,6 +162,7 @@ namespace CS2M.Systems
         // Only present on a detailed sector response. Never use entity indices.
         public ulong[] Links { get; set; }
         public float[] Curve { get; set; }
+        public float[] Rotation { get; set; }
 
         internal bool CanBind => Fingerprint != 0 && !string.IsNullOrEmpty(Key) && !string.IsNullOrEmpty(Detail);
     }
@@ -435,6 +436,7 @@ namespace CS2M.Systems
                 if (row == null || row.Id <= previous || (row.Id - 1) / SectorTable.Width != command.Page ||
                     row.Key?.Length > 1024 || row.Detail?.Length > 128 ||
                     row.Links?.Length > SectorPrecision.MaxLinks || row.Curve != null && row.Curve.Length != 12 ||
+                    row.Rotation != null && (row.Curve != null || !ChildPose.ValidRotation(row.Rotation)) ||
                     !(Math.Abs(row.X) < 100000 && Math.Abs(row.Y) < 100000 && Math.Abs(row.Z) < 100000)) return false;
                 if (row.Curve != null)
                     foreach (float coordinate in row.Curve)

@@ -65,6 +65,7 @@ namespace CS2M.Networking
         internal long NowMs => _sessionClock.ElapsedMilliseconds;
         internal int LastPacketAgeMs => _networkManager?.LastPacketAgeMs ?? -1;
         private ConnectionConfig _clientConfig;
+        private HashSet<string> _joinCapabilities;
         private readonly ReconnectSchedule _retry = new();
         private readonly BackgroundSession _background = new(
             () => UnityEngine.Application.runInBackground, value => UnityEngine.Application.runInBackground = value);
@@ -89,6 +90,7 @@ namespace CS2M.Networking
                 _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.InvalidIP");
                 return false;
             }
+            ModSupport.Instance.EnsureConnections();
             if (_downloadHost != endpoint.ToString()) _partial = null;
             _downloadHost = endpoint.ToString();
             _transferId = 0;
@@ -136,13 +138,15 @@ namespace CS2M.Networking
 
             // Some playsets finish loading their optional assemblies after menu preload.
             Mod.InstallToolAdapters();
+            var capabilities = ModSupport.Instance.RequiredModsForSync;
+            _joinCapabilities = new HashSet<string>(capabilities, StringComparer.Ordinal);
             SendToServer(new PreconditionsCheckCommand
             {
                 Username = Username,
                 Password = GetConnectionPassword(),
                 ModVersion = VersionUtil.GetModVersion(),
                 GameVersion = VersionUtil.GetGameVersion(),
-                Mods = ModSupport.Instance.RequiredModsForSync,
+                Mods = capabilities,
                 LoadedMods = PreconditionsUtil.ReadInventory(),
                 DlcIds = DlcCompat.RequiredDLCsForSync,
             });
@@ -225,11 +229,18 @@ namespace CS2M.Networking
             if (!command.Errors.HasFlag(PreconditionsUtil.Errors.MODS_MISMATCH)) return;
             // A failed binding also changes the schema list. Do not present its
             // internal keys as mods that need to be installed.
-            var missing = command.MissingMods ?? new List<string>();
-            if (unavailable && missing.Count == 0) return;
+            var missing = (command.MissingMods ?? new List<string>()).Where(s => !ModSupport.IsWire(s));
+            var serverOnly = serverMods.Except(clientMods).ToList();
+            var clientOnly = clientMods.Except(serverMods).ToList();
+            int wireDifferences = serverOnly.RemoveAll(ModSupport.IsWire) + clientOnly.RemoveAll(ModSupport.IsWire);
+            bool incompatible = !unavailable && wireDifferences != 0;
+            if (incompatible) errors.Add("CS2M.UI.JoinError.COMMANDS_MISMATCH");
+            string required = string.Join(", ", unavailable ? missing : serverOnly.Union(missing));
+            string extra = unavailable ? "" : string.Join(", ", clientOnly);
+            if ((unavailable || incompatible) && required.Length == 0 && extra.Length == 0) return;
             errors.Add("precondition:MODS_MISMATCH");
-            errors.Add(string.Join(", ", unavailable ? missing : serverMods.Except(clientMods).Union(missing)));
-            errors.Add(unavailable ? "" : string.Join(", ", clientMods.Except(serverMods)));
+            errors.Add(required);
+            errors.Add(extra);
         }
 
         private static string UnavailableNames(IEnumerable<string> mods) =>
@@ -450,6 +461,7 @@ namespace CS2M.Networking
                     return;
                 }
                 bool success = false;
+                bool integrationsChanged = false;
                 LoadingSave = true;
                 try
                 {
@@ -459,8 +471,14 @@ namespace CS2M.Networking
                     if (helper != null && await helper.LoadGame(stream) && connection == _networkManager &&
                         transferId == _transferId && PlayerStatus == PlayerStatus.LOADING_MAP)
                     {
-                        snapshot.Restore();
-                        success = true;
+                        var active = ModSupport.Instance.RequiredModsForSync;
+                        integrationsChanged = _joinCapabilities == null || !_joinCapabilities.SetEquals(active) ||
+                            active.Any(PreconditionsUtil.IsUnavailable);
+                        if (!integrationsChanged)
+                        {
+                            snapshot.Restore();
+                            success = true;
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -487,7 +505,8 @@ namespace CS2M.Networking
                 else
                 {
                     Log.Error("Failed to load transferred multiplayer save game.");
-                    _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.DownloadFailed");
+                    _uiSystem?.SetJoinErrors(integrationsChanged
+                        ? "CS2M.UI.JoinError.SYNC_UNAVAILABLE" : "CS2M.UI.JoinError.DownloadFailed");
                     Inactive();
                 }
             });
@@ -516,6 +535,7 @@ namespace CS2M.Networking
             }
 
             // Resolve the same set of loaded extensions as the joining peer.
+            ModSupport.Instance.EnsureConnections();
             Mod.InstallToolAdapters();
             _retry.Reset();
             _clientConfig = null;

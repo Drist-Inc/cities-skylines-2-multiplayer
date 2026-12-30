@@ -284,6 +284,7 @@ namespace CS2M.Helpers
                 case "test_surface":
                     return ProbeSurface(parts, net);
                 case "test_buildings":
+                case "test_child_drift":
                 case "test_ground":
                 case "test_zones":
                 case "place_building":
@@ -403,10 +404,38 @@ namespace CS2M.Helpers
                         string geometry = r.Curve == null ? "" : string.Join(",", r.Curve.Select(p => p.ToString("R", CultureInfo.InvariantCulture)));
                         var proof = em.HasComponent<Edge>(e) || em.HasComponent<Game.Net.Node>(e) ? RoadWitness.Capture(reg, e) : null;
                         string witness = proof == null ? "" : Convert.ToBase64String(proof.Context);
+                        var cuts = new List<float>();
+                        void Include(Bezier4x3 curve)
+                        {
+                            foreach (var p in new[] { curve.a, curve.b, curve.c, curve.d })
+                            {
+                                cuts.Add(p.x);
+                                cuts.Add(p.y);
+                                cuts.Add(p.z);
+                            }
+                        }
+                        if (em.HasComponent<EdgeGeometry>(e))
+                        {
+                            var g = em.GetComponentData<EdgeGeometry>(e);
+                            Include(g.m_Start.m_Left);
+                            Include(g.m_Start.m_Right);
+                            Include(g.m_End.m_Left);
+                            Include(g.m_End.m_Right);
+                            cuts.Add(g.m_Bounds.min.z);
+                            cuts.Add(g.m_Bounds.max.z);
+                        }
+                        if (em.HasComponent<NodeGeometry>(e))
+                        {
+                            var g = em.GetComponentData<NodeGeometry>(e);
+                            cuts.Add(g.m_Position);
+                            cuts.Add(g.m_Flatness);
+                            cuts.Add(g.m_Offset);
+                        }
+                        string surface = string.Join(",", cuts.Select(p => p.ToString("R", CultureInfo.InvariantCulture)));
                         using var componentTypes = em.GetComponentTypes(e, Allocator.Temp);
                         var types = new List<string>();
                         foreach (var type in componentTypes) types.Add(type.GetManagedType()?.Name);
-                        rows.Add($"{{\"id\":{id},\"key\":\"{Escape(r.Key)}\",\"detail\":\"{Escape(r.Detail)}\",\"links\":\"{links}\",\"witness\":\"{witness}\",\"curve\":[{geometry}],\"types\":\"{Escape(string.Join(",",types))}\"}}");
+                        rows.Add($"{{\"id\":{id},\"key\":\"{Escape(r.Key)}\",\"detail\":\"{Escape(r.Detail)}\",\"links\":\"{links}\",\"witness\":\"{witness}\",\"curve\":[{geometry}],\"surface\":[{surface}],\"types\":\"{Escape(string.Join(",",types))}\"}}");
                     }
                     return $"{{\"ok\":true,\"items\":[{string.Join(",",rows)}]}}";
                 }

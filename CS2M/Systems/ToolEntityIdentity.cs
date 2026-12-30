@@ -26,7 +26,7 @@ namespace CS2M.Systems
             Vector(math.forward(rotation), 100) + "/" + Vector(math.mul(rotation, new float3(0, 1, 0)), 100);
 
         internal static string Describe(EntityManager em, Entity entity, PrefabTableSystem prefabs,
-            Func<Entity, string> witnessAnchor = null)
+            Func<Entity, string> witnessAnchor = null, quaternion? proposedRotation = null)
         {
             bool Live(Entity e) => e != Entity.Null && em.Exists(e) &&
                 !em.HasComponent<Deleted>(e) && !em.HasComponent<Temp>(e);
@@ -112,7 +112,7 @@ namespace CS2M.Systems
                 parts.Add(FormattableString.Invariant($"relative:{bone.x},{bone.y},{bone.z}/{Vector(relative.m_Position, 100)}/{Orientation(relative.m_Rotation)}"));
             }
             if (em.HasComponent<Transform>(entity))
-                parts.Add("rotation:" + Orientation(em.GetComponentData<Transform>(entity).m_Rotation));
+                parts.Add("rotation:" + Orientation(proposedRotation ?? em.GetComponentData<Transform>(entity).m_Rotation));
 
             if (em.HasBuffer<SubObject>(entity))
             {

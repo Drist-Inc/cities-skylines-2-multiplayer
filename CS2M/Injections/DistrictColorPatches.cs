@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Reflection;
 using CS2M.API.Commands;
 using CS2M.Mods;
@@ -80,9 +79,9 @@ namespace CS2M.Injections
                 var local = NetworkInterface.Instance.LocalPlayer;
                 if (local.CanEdit && CityPatchGuard.ShouldSend())
                 {
-                    var before = _adapter.Read(em, target);
-                    if (before != null && !Pending.Store(ToolSyncState.Session, local.NowMs, target, before, name, color))
-                        Log.Warn("[HoverColors] Too many pending district colors.");
+                    var before = Pending.Baseline(ToolSyncState.Session, target, _adapter, em);
+                    if (!Pending.Store(ToolSyncState.Session, local.NowMs, target, before, name, color))
+                        Log.Warn("[HoverColors] Invalid district color or pending queue full.");
                 }
             }
             catch (Exception ex)
@@ -96,112 +95,45 @@ namespace CS2M.Injections
         // unconfirmed districts that are not in its ECS query yet.
         private static void ClearAreas(int __0)
         {
-            if (_adapter != null && Command.IsMultiplayerActive && __0 == (int)AreaType.District)
+            if (_adapter != null && CityPatchGuard.ShouldSend() && __0 == (int)AreaType.District)
                 Pending.Reset(ToolSyncState.Session, NetworkInterface.Instance.LocalPlayer.NowMs, false);
         }
 
         private static void ClearNames(object __0)
         {
-            if (_adapter != null && Command.IsMultiplayerActive && __0 != null &&
+            if (_adapter != null && CityPatchGuard.ShouldSend() && __0 != null &&
                 (AreaType)_layerType.GetValue(__0) == AreaType.District)
                 Pending.Reset(ToolSyncState.Session, NetworkInterface.Instance.LocalPlayer.NowMs, true);
         }
 
-        private static void AfterUpdate()
+        private static void AfterUpdate() => Pending.Update(Schema, _adapter);
+
+        internal sealed class ColorBatch : PropertyGestureBatch<(Color32? Area, Color32? Name)>
         {
-            if (Pending.Empty) return;
-            var world = World.DefaultGameObjectInjectionWorld;
-            if (!Command.IsMultiplayerActive || _adapter == null || world == null || !world.IsCreated ||
-                !NetworkInterface.Instance.LocalPlayer.CanEdit)
+            internal ColorBatch() : base(DirectEdits.Limit, delay: 100, expiry: 15000) { }
+
+            internal bool Store(int session, long now, Entity target, byte[] before, bool name, Color32 color) =>
+                Stage(session, now, target, before, name ? (null, color) : (color, null),
+                    color.a == 255 || (color.r | color.g | color.b | color.a) == 0);
+
+            internal void Reset(int session, long now, bool name) =>
+                StageAll(session, now, name ? (null, default(Color32)) : (default(Color32), null));
+
+            protected override bool ValidState(byte[] value) => ValidPair(value);
+
+            protected override (Color32? Area, Color32? Name) Combine(
+                (Color32? Area, Color32? Name) old, (Color32? Area, Color32? Name) next) =>
+                (next.Area ?? old.Area, next.Name ?? old.Name);
+
+            protected override byte[] Resolve(byte[] before, byte[] current, (Color32? Area, Color32? Name) edit)
             {
-                Pending.Clear();
-                return;
-            }
-            if (!CityPatchGuard.ShouldSend() || !ToolSyncState.CanCompareWorld || ToolSyncState.RemoteFrame ||
-                ToolSyncState.Outbox.Count != 0 || ToolSyncState.PendingLocalAction != null) return;
-            try
-            {
-                var em = world.EntityManager;
-                if (!Pending.Flush(ToolSyncState.Session, NetworkInterface.Instance.LocalPlayer.NowMs,
-                    entity => _adapter.Read(em, entity), changes => ModChanges.TrySubmitBatch(Schema, changes)))
-                    Log.Warn("[HoverColors] District color batch could not be submitted.");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"[HoverColors] Could not queue district colors: {ex.GetBaseException().Message}");
+                if (edit.Area.HasValue && !Same(current, before, 0) ||
+                    edit.Name.HasValue && !Same(current, before, 4)) return null;
+                return Encode(edit.Area ?? Decode(current, 0), edit.Name ?? Decode(current, 4));
             }
         }
 
-        // Combine the two independent sliders without copying a stale second
-        // channel over a newer edit. No submitted change is retried on rejection.
-        internal sealed class ColorBatch
-        {
-            private sealed class Change
-            {
-                internal long Due;
-                internal byte[] Before;
-                internal Color32? Area, Name;
-            }
-
-            private readonly Dictionary<Entity, Change> _pending = new();
-            private readonly Dictionary<Entity, byte[]> _sent = new();
-            private int _session;
-            internal bool Empty => _pending.Count == 0 && _sent.Count == 0;
-            internal void Clear() { _pending.Clear(); _sent.Clear(); }
-            private void Check(int session)
-            {
-                if (session != _session) Clear();
-                _session = session;
-            }
-
-            internal bool Store(int session, long now, Entity target, byte[] before, bool name, Color32 color)
-            {
-                Check(session);
-                if (!_pending.TryGetValue(target, out var change))
-                {
-                    if (_pending.Count >= DirectEdits.Limit) return false;
-                    _pending.Add(target, change = new Change { Before = before });
-                }
-                if (name) change.Name = color;
-                else change.Area = color;
-                change.Due = now + 100;
-                return true;
-            }
-
-            internal void Reset(int session, long now, bool name)
-            {
-                Check(session);
-                foreach (var pair in _pending) Store(session, now, pair.Key, pair.Value.Before, name, default);
-                foreach (var pair in _sent) Store(session, now, pair.Key, pair.Value, name, default);
-            }
-
-            internal bool Flush(int session, long now, Func<Entity, byte[]> read,
-                Func<IReadOnlyList<(Entity Target, byte[] Value)>, bool> submit)
-            {
-                Check(session);
-                var batch = new List<(Entity Target, byte[] Value)>();
-                foreach (var pair in _pending.Where(p => p.Value.Due <= now).Take(ModChanges.MaxItems).ToArray())
-                {
-                    var change = pair.Value;
-                    var entity = pair.Key;
-                    _pending.Remove(entity);
-                    if (now - change.Due > 15000) continue;
-                    var current = read(entity);
-                    if (current == null) continue;
-                    _sent.TryGetValue(entity, out var previous);
-                    bool Changed(int offset) => !Same(current, change.Before, offset) &&
-                        (previous == null || !Same(current, previous, offset));
-                    if (change.Area.HasValue && Changed(0) || change.Name.HasValue && Changed(4)) continue;
-                    var value = Encode(change.Area ?? Decode(current, 0), change.Name ?? Decode(current, 4));
-                    if (!value.SequenceEqual(current)) batch.Add((entity, value));
-                }
-                foreach (var existing in _sent.Keys.Where(e => !_pending.ContainsKey(e)).ToArray()) _sent.Remove(existing);
-                if (batch.Count == 0) return true;
-                if (!submit(batch)) return false;
-                foreach (var pair in batch) _sent[pair.Target] = pair.Value;
-                return true;
-            }
-        }
+        private static bool ValidPair(byte[] value) => value?.Length == 8 && Valid(value, 0) && Valid(value, 4);
 
         private static bool Same(byte[] a, byte[] b, int offset)
         {
@@ -245,7 +177,7 @@ namespace CS2M.Injections
                 _dirty = dirty;
             }
 
-            public bool IsValid(byte[] value) => value?.Length == 8 && Valid(value, 0) && Valid(value, 4);
+            public bool IsValid(byte[] value) => ValidPair(value);
 
             public byte[] Read(EntityManager em, Entity target)
             {

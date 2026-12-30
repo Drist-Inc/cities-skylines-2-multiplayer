@@ -32,6 +32,12 @@ namespace CS2M.API
         ///     are added to the protocol.
         /// </summary>
         public readonly List<Assembly> CommandAssemblies = new List<Assembly>();
+
+        /// <summary>
+        /// Declare reversible city properties before the connection handshake.
+        /// Only declare schemas here. The city may not be loaded yet.
+        /// </summary>
+        public virtual void RegisterProperties(IEcsRegistry registry) { }
         
         /// <summary>
         ///     Register all handlers for changes to send to other players.

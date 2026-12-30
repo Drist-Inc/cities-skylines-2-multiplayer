@@ -22,6 +22,9 @@ namespace CS2M.Systems
             internal string Tool;
             internal int Frame;
             internal long Revision;
+            internal TerrainSweep Sweep;
+            internal readonly HashSet<Entity> Roads = new();
+            internal NetworkPreview Draft;
             internal Dictionary<Entity, Transform> Expected;
             internal readonly Dictionary<Entity, SerializedToolDefinition> Before = new();
             internal readonly Dictionary<ulong, EntityNetIdBinding> References = new();
@@ -30,10 +33,32 @@ namespace CS2M.Systems
         private static Gesture _active;
         private static int _toolFrame;
         private static readonly Queue<(Gesture gesture, ToolActionCommand command)> Finished = new();
+        private static readonly Queue<(int session, TerrainSweep sweep, HashSet<Entity> roads)> TerrainUpdates = new();
 
         // A gesture may be cancelled by changing tools without a final callback.
         // Do not block the remote queue indefinitely in that case.
         internal static bool Previewing => _active != null && _toolFrame - _active.Frame <= 1;
+        internal static bool DrawingNetwork => Previewing && _active.Draft != null;
+
+        internal static bool InNetworkFrame(object action) =>
+            _active?.Draft?.Open == true && _active.Action.TryGetTarget(out var source) && ReferenceEquals(source, action);
+
+        internal static bool Drafting(Entity item) => _active?.Draft?.Open == true &&
+            (_active.Roads.Contains(item) || _active.Before.ContainsKey(item));
+
+        internal static void BeginNetworkFrame(object action)
+        {
+            var g = _active;
+            if (g == null || !g.Action.TryGetTarget(out var source) || !ReferenceEquals(source, action)) return;
+            if (g.Draft == null && NetworkPreview.Eligible(g.Before.Values))
+                g.Draft = new NetworkPreview(World.DefaultGameObjectInjectionWorld.EntityManager, g.Before.Keys);
+            g.Draft?.Enter();
+        }
+
+        internal static void EndNetworkFrame(object action)
+        {
+            if (InNetworkFrame(action)) _active.Draft.Leave();
+        }
 
         // The tool changes live entities during a drag. Render the current
         // poses after its jobs have run, without collecting a journal entry.
@@ -51,12 +76,15 @@ namespace CS2M.Systems
                 {
                     if (!manager.HasComponent<Curve>(entity)) continue;
                     var curve = manager.GetComponentData<Curve>(entity);
+                    if (gesture.Draft != null) curve = gesture.Draft.Curves[entity];
 #if CS2M_TEST_FAULTS
                     CS2M.Helpers.TestPipeServer.ApplyTestDrag(entity, ref curve);
 #endif
                     if (CurveChanged(Bezier(original.NetCourse), curve.m_Bezier))
                         preview.MovingCurve(manager, entity, curve.m_Bezier);
                 }
+                else if (original.Move.Kind == MovedKind.Node && gesture.Draft != null)
+                    preview.Point(gesture.Draft.Nodes[entity].m_Position, 4f, false);
                 else if (original.Move.Kind == MovedKind.Object)
                 {
                     if (!manager.HasComponent<Transform>(entity)) continue;
@@ -84,6 +112,7 @@ namespace CS2M.Systems
         {
             _active = null;
             Finished.Clear();
+            TerrainUpdates.Clear();
         }
 
         // Only a call that supplies both identities and final poses starts a
@@ -256,18 +285,27 @@ namespace CS2M.Systems
                     var edge = em.GetComponentData<Edge>(e);
                     Remember(gesture, registry, edge.m_Start);
                     Remember(gesture, registry, edge.m_End);
+                    gesture.Roads.Add(e);
+                    MarkIncidentEdges(em, edge.m_Start, gesture.Roads);
+                    MarkIncidentEdges(em, edge.m_End, gesture.Roads);
                 }
+                else if (old.Move.Kind == MovedKind.Node) gesture.Roads.Add(e);
                 if (old.AttachedNetId != 0) Remember(gesture, registry, em.GetComponentData<Attached>(e).m_Parent);
             }
+            foreach (var road in gesture.Roads) gesture.Sweep.IncludeGeometry(em, road);
             return true;
         }
 
-        internal static void Capture(object action)
+        internal static bool Capture(object action)
         {
             var gesture = _active;
-            if (gesture == null || !gesture.Action.TryGetTarget(out var original) || !ReferenceEquals(action, original)) return;
+            if (gesture == null || !gesture.Action.TryGetTarget(out var original) || !ReferenceEquals(action, original)) return false;
             _active = null;
-            Finish(gesture);
+            // Read the tool's final values without publishing them to simulation.
+            gesture.Draft?.Enter();
+            try { Finish(gesture); }
+            finally { gesture.Draft?.Leave(); }
+            return gesture.Draft != null;
         }
 
         private static void Finish(Gesture gesture)
@@ -275,10 +313,16 @@ namespace CS2M.Systems
             var registry = World.DefaultGameObjectInjectionWorld.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
             if (!TryCollect(gesture.Before, e => Read(registry, e), out var changed, out var refs, gesture.Expected))
             {
+                if (gesture.Draft == null) gesture.Sweep.Refresh(registry.World);
                 Warn("Selection changed during movement");
                 return;
             }
-            if (changed.Count == 0) return;
+            if (changed.Count == 0)
+            {
+                // Returning to the original pose can still leave preview heights.
+                if (gesture.Draft == null) gesture.Sweep.Refresh(registry.World);
+                return;
+            }
             var cmd = ToolSyncState.LocalAction(gesture.Tool, changed, true);
             cmd.EditKind = DirectEditKind.Transform;
             cmd.BaseRevision = gesture.Revision;
@@ -332,7 +376,34 @@ namespace CS2M.Systems
 
         internal static void Flush()
         {
+            // An exception in a patched tool can skip its postfix. Discard
+            // the unfinished preview before the modification systems run.
+            if (_active?.Draft?.Open == true)
+            {
+                _active.Draft.Leave();
+                _active = null;
+            }
+            // GeometrySystem finishes the new road cuts after PostTool. On the
+            // next pass redraw the complete footprint against those final cuts,
+            // without issuing another network edit or marking the roads dirty.
+            while (TerrainUpdates.Count != 0)
+            {
+                var (session, sweep, roads) = TerrainUpdates.Dequeue();
+                var world = World.DefaultGameObjectInjectionWorld;
+                if (session != ToolSyncState.Session || world == null || !world.IsCreated) continue;
+                var em = world.EntityManager;
+                foreach (var road in roads) sweep.IncludeGeometry(em, road);
+                sweep.Refresh(world);
+            }
             if (_active?.Expected != null && _active.Frame != _toolFrame) FinishObserved();
+            if (Previewing && _active.Expected == null && _active.Draft == null)
+            {
+                var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+                foreach (var road in _active.Roads) _active.Sweep.IncludeGeometry(em, road);
+                foreach (var pair in _active.Before)
+                    if (pair.Value.NetCourse != null && em.HasComponent<Curve>(pair.Key))
+                        _active.Sweep.Include(em.GetComponentData<Curve>(pair.Key).m_Bezier);
+            }
             _toolFrame++;
             while (Finished.Count > 0)
             {
@@ -347,14 +418,16 @@ namespace CS2M.Systems
                     foreach (var d in cmd.Definitions)
                     {
                         if (!registry.TryGetEntity(d.OriginalNetId, out var e) ||
-                            !gesture.Before.TryGetValue(e, out var old) || !Same(Read(registry, e), d))
+                            !gesture.Before.TryGetValue(e, out var old) ||
+                            !Same(Read(registry, e), gesture.Draft == null ? d : old))
                         {
                             Warn("Target changed before confirmation");
                             return;
                         }
                         restore.Add(old);
                     }
-                    using (IgnoreHelper.Instance.Scope()) Write(registry, restore);
+                    if (gesture.Draft == null)
+                        using (IgnoreHelper.Instance.Scope()) Write(registry, restore, gesture.Sweep);
                     string error = DirectEdits.Submit(cmd);
                     if (error != null)
                     {

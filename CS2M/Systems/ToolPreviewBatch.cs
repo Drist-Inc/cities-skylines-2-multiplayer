@@ -46,6 +46,7 @@ namespace CS2M.Systems
     {
         internal const int Stride = 14, PageSize = Stride * 12, MaxPages = 12;
         private readonly float[] _items = new float[PageSize * MaxPages];
+        internal float[] Items => _items;
         private readonly PlayerToolPreviewCommand _packet = new() { Data = Array.Empty<float>() };
         private double _refresh;
         internal int Count { get; private set; }
