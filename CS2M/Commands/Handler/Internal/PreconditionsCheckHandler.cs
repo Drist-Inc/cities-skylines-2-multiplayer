@@ -37,7 +37,8 @@ namespace CS2M.Commands.Handler.Internal
                 });
                 return;
             }
-            PreconditionsUtil.Result result = PreconditionsUtil.CheckPreconditions(command);
+            PreconditionsUtil.Result result = PreconditionsUtil.CheckPreconditions(command,
+                NetworkInterface.Instance.LocalPlayer.AllowDifferentModVersions);
 
             string requestedName = string.IsNullOrWhiteSpace(command.Username) ? $"Player{peer.Id}" : command.Username.Trim();
 
@@ -51,6 +52,9 @@ namespace CS2M.Commands.Handler.Internal
 
             if (result.Errors == PreconditionsUtil.Errors.NONE)
             {
+                if (result.DifferentVersions.Count > 0)
+                    Log.Warn($"[Preconditions] Peer {peer.Id} admitted with different builds of host mods: " +
+                             string.Join(", ", result.DifferentVersions));
                 RemotePlayer remotePlayer = NetworkInterface.Instance.CreateConnectedPlayer(peer, requestedName);
 
                 var joinedIds = new List<int>();

@@ -1,11 +1,51 @@
 using CS2M.Commands.Data.Tools;
 using CS2M.Systems;
+using Game.Tools;
 using NUnit.Framework;
 
 namespace CS2M.Test
 {
     public class ToolPreviewGateTests
     {
+        [Test]
+        public void ModPreviewRequiresTheSameLocalToolFrameAndSession()
+        {
+            var tool = new object();
+            var sample = new LocalToolSample(tool, 12, 4);
+            Assert.That(sample.Owns(tool, 12, 4), Is.True);
+            Assert.That(sample.Owns(tool, 13, 4), Is.False);
+            Assert.That(sample.Owns(tool, 12, 5), Is.False);
+            Assert.That(sample.Owns(new object(), 12, 4), Is.False);
+            Assert.That(default(LocalToolSample).Owns(tool, 12, 4), Is.False);
+        }
+
+        [Test]
+        public void ModPreviewDistinguishesEditsFromIncidentalSelections()
+        {
+            Assert.That(LocalToolSample.Visible(TempFlags.Create, false, false, false), Is.True);
+            Assert.That(LocalToolSample.Visible(TempFlags.Upgrade, true, false, false), Is.True);
+            Assert.That(LocalToolSample.Visible(TempFlags.Modify, true, false, false), Is.True);
+            Assert.That(LocalToolSample.Visible(TempFlags.Select, true, false, true), Is.True);
+            Assert.That(LocalToolSample.Visible(TempFlags.Select, true, false, false), Is.False);
+            Assert.That(LocalToolSample.Visible(TempFlags.Regenerate, true, false, true), Is.False);
+            Assert.That(LocalToolSample.Visible(TempFlags.Cancel, true, true, false), Is.True);
+            Assert.That(LocalToolSample.Visible(TempFlags.Cancel, true, false, true), Is.False);
+        }
+
+        [Test]
+        public void ModDeletionIsExplicitAndNeverAlsoAPlacement()
+        {
+            Assert.That(DemolitionPreviewFilter.Visible(TempFlags.Select, true), Is.False);
+            Assert.That(DemolitionPreviewFilter.Visible(TempFlags.Delete, true), Is.True);
+            Assert.That(LocalToolSample.Visible(TempFlags.Delete | TempFlags.Modify, true, false, false), Is.False);
+            foreach (var excluded in new[] { TempFlags.SubDetail, TempFlags.Hidden, TempFlags.Duplicate, TempFlags.Cancel })
+            {
+                Assert.That(DemolitionPreviewFilter.Visible(TempFlags.Delete | excluded, true), Is.False);
+                Assert.That(LocalToolSample.Visible(TempFlags.Create | excluded, false, false, false), Is.False);
+            }
+            Assert.That(DemolitionPreviewFilter.Visible(TempFlags.Delete | TempFlags.SubDetail, false), Is.True);
+        }
+
         [Test]
         public void FastPathKeepsNextFrameApplyAndNeverIssuesASecondSpawnOrApply()
         {

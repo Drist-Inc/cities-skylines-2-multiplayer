@@ -1,8 +1,10 @@
+using CS2M.API.Commands;
 using Game;
 using Game.Common;
 using Game.Prefabs;
 using Game.Tools;
 using Game.Zones;
+using HarmonyLib;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -11,11 +13,66 @@ using Transform = Game.Objects.Transform;
 
 namespace CS2M.Systems
 {
+    // The local and remote tools share a Temp world. PostTool can clear the
+    // replay flags before Rendering, so require evidence of a local update.
+    internal readonly struct LocalToolSample
+    {
+        private readonly object _tool;
+        private readonly int _frame, _session;
+
+        internal LocalToolSample(object tool, int frame, int session) =>
+            (_tool, _frame, _session) = (tool, frame, session);
+
+        internal bool Owns(object active, int frame, int session) =>
+            _tool != null && ReferenceEquals(active, _tool) && frame == _frame && session == _session;
+
+        internal static bool Visible(TempFlags flags, bool original, bool brush, bool selection)
+        {
+            if ((flags & (TempFlags.Delete | TempFlags.Hidden | TempFlags.Duplicate | TempFlags.SubDetail)) != 0 ||
+                !brush && (flags & TempFlags.Cancel) != 0) return false;
+            if ((flags & (TempFlags.Create | TempFlags.Replace | TempFlags.Upgrade |
+                TempFlags.Modify | TempFlags.Dragging)) != 0) return true;
+            // A brush can be marked Cancel to stay transient. A selected block
+            // carries its edits in the cell buffer. Ignore regenerated neighbours.
+            if ((flags & TempFlags.Regenerate) != 0) return false;
+            return brush || selection || !original && (flags & TempFlags.Select) == 0;
+        }
+    }
+
     public partial class ToolPreviewSystem : GameSystemBase
     {
         private EntityQuery _placementObjects, _placementEdges, _placementAreas, _placementZones;
-        private EntityQuery _placementBrushes, _placementDefinitions;
+        private EntityQuery _placementBrushes, _placementDefinitions, _modTemps;
         private PrefabSystem _placementPrefabs;
+        private LocalToolSample _localSample;
+
+        private static bool ExternalTool(ToolBaseSystem tool) =>
+            tool.GetType().Assembly != typeof(ToolBaseSystem).Assembly;
+
+        [HarmonyPatch(typeof(ToolSystem), "ToolUpdate")]
+        private static class LocalToolUpdate
+        {
+            private static void Postfix(ToolSystem __instance, bool __runOriginal)
+            {
+                var tool = __instance.activeTool;
+                if (!Command.IsMultiplayerActive || tool == null || !ExternalTool(tool)) return;
+                var preview = __instance.World.GetExistingSystemManaged<ToolPreviewSystem>();
+                if (preview == null) return;
+                preview._localSample = __runOriginal && tool.Enabled
+                    ? new LocalToolSample(tool, UnityEngine.Time.frameCount, ToolSyncState.Session)
+                    : default;
+            }
+        }
+
+        private bool CanSampleMod(ToolBaseSystem tool)
+        {
+            int frame = UnityEngine.Time.frameCount;
+            if (!_localSample.Owns(tool, frame, ToolSyncState.Session) || ToolSyncState.PendingLocalAction != null)
+                return false;
+            // An explicit gesture from a tool adapter already described this preview.
+            if (_preview.Count != 0 && _hover.frame == frame && ReferenceEquals(_hover.tool, tool)) return false;
+            return PlayerCursorSystem.PointerOverWorld;
+        }
 
         private void CreatePlacementQueries()
         {
@@ -32,13 +89,29 @@ namespace CS2M.Systems
                 ComponentType.Exclude<Deleted>());
             _placementDefinitions = GetEntityQuery(ComponentType.ReadOnly<CreationDefinition>(),
                 ComponentType.Exclude<Deleted>());
+            // A single query emits each entity once even if it supplies several shapes.
+            _modTemps = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<Temp>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>(), ComponentType.ReadOnly<Game.Tools.Hidden>() },
+                Any = new[]
+                {
+                    ComponentType.ReadOnly<Transform>(), ComponentType.ReadOnly<Game.Net.Edge>(),
+                    ComponentType.ReadOnly<AreaNode>(), ComponentType.ReadOnly<Block>(),
+                    ComponentType.ReadOnly<Brush>(), ComponentType.ReadOnly<BrushDefinition>(),
+                    ComponentType.ReadOnly<Zoning>(), ComponentType.ReadOnly<ObjectDefinition>(),
+                    ComponentType.ReadOnly<NetCourse>()
+                }
+            });
         }
 
         private void CapturePlacement()
         {
             ToolBaseSystem tool = _tools.activeTool;
-            if (tool == null || tool is BulldozeToolSystem or DefaultToolSystem or SelectionToolSystem ||
-                _tools.applyMode == ApplyMode.Apply || _preview.Full) return;
+            if (tool == null || _tools.applyMode == ApplyMode.Apply || _preview.Full) return;
+            bool external = ExternalTool(tool);
+            if (external ? !CanSampleMod(tool) : tool is BulldozeToolSystem or DefaultToolSystem or SelectionToolSystem)
+                return;
 
             // Dedicated previews carry road/utility styling and single-lot collision warnings.
             if (tool is NetToolSystem net && net.prefab is RoadPrefab or PipelinePrefab or PowerLinePrefab)
@@ -49,6 +122,17 @@ namespace CS2M.Systems
                 _placementPrefabs.TryGetEntity(building, out singleBuilding);
 
             int before = _preview.Count;
+            if (external)
+            {
+                bool dedicated = CaptureTemps(_modTemps, singleBuilding, true);
+                if (!dedicated && before == _preview.Count && !_placementDefinitions.IsEmptyIgnoreFilter)
+                    CaptureDefinitions(tool, singleBuilding);
+                // Tools that edit an existing entity can have a selection but no
+                // placement. Never substitute a hover for a more precise gesture.
+                if (!dedicated && _preview.Count == 0 && !ToolSelection.TryPreview(tool, EntityManager, _preview))
+                    CaptureToolHit();
+                return;
+            }
             if (tool is TerrainToolSystem || tool is ObjectToolSystem { actualMode: ObjectToolSystem.Mode.Brush })
                 CaptureTemps(_placementBrushes);
             bool dedicatedLot = false;
@@ -66,7 +150,20 @@ namespace CS2M.Systems
                 CaptureDefinitions(tool, singleBuilding);
         }
 
-        private bool CaptureTemps(EntityQuery query, Entity singleBuilding = default)
+        private void CaptureToolHit()
+        {
+            // Use this tool's completed raycast. Do not issue another query or
+            // change pick filters for a mod that owns its own selection.
+            if (!_demolitionRaycast.GetRaycastResult(out RaycastResult result)) return;
+            Entity e = result.m_Owner;
+            if (e == Entity.Null || !EntityManager.Exists(e) || EntityManager.HasComponent<Deleted>(e) ||
+                EntityManager.HasComponent<Temp>(e) || EntityManager.HasComponent<Game.Tools.Hidden>(e)) return;
+            if (EntityManager.HasComponent<Game.Net.Node>(e) || EntityManager.HasComponent<Game.Net.Edge>(e) ||
+                EntityManager.HasComponent<Game.Areas.Area>(e) || EntityManager.HasComponent<Game.Objects.Static>(e))
+                _preview.AddTarget(EntityManager, e, false);
+        }
+
+        private bool CaptureTemps(EntityQuery query, Entity singleBuilding = default, bool external = false)
         {
             if (_preview.Full || query.IsEmptyIgnoreFilter) return false;
             // Read only the chunks for the active tool. No whole-city scan or per-item allocation.
@@ -85,12 +182,16 @@ namespace CS2M.Systems
                     if ((t.m_Flags & (TempFlags.Delete | TempFlags.Hidden | TempFlags.Duplicate |
                         TempFlags.SubDetail)) != 0) continue;
                     Entity e = ids[i];
+                    if (external && !LocalToolSample.Visible(t.m_Flags, t.m_Original != Entity.Null,
+                        EntityManager.HasComponent<Brush>(e) || EntityManager.HasComponent<BrushDefinition>(e),
+                        EntityManager.HasComponent<Block>(e) || EntityManager.HasBuffer<AreaNode>(e) ||
+                        EntityManager.HasComponent<Zoning>(e))) continue;
                     // The game marks the visible vegetation brush as Cancel to keep it
                     // transient. Its generated trees are separate, ordinary Temp objects.
-                    if ((t.m_Flags & TempFlags.Cancel) != 0 && !EntityManager.HasComponent<Brush>(e)) continue;
+                    if (!external && (t.m_Flags & TempFlags.Cancel) != 0 && !EntityManager.HasComponent<Brush>(e)) continue;
                     // Snapping regenerates neighbours. Zoning, however, always references
                     // the original block and puts selection flags on its temporary cells.
-                    if (t.m_Original != Entity.Null && (t.m_Flags & (TempFlags.Create | TempFlags.Replace |
+                    if (!external && t.m_Original != Entity.Null && (t.m_Flags & (TempFlags.Create | TempFlags.Replace |
                         TempFlags.Upgrade | TempFlags.Modify | TempFlags.Dragging)) == 0 &&
                         !EntityManager.HasComponent<Block>(e) && !EntityManager.HasBuffer<AreaNode>(e)) continue;
                     if (EntityManager.HasComponent<Owner>(e) && (t.m_Flags & TempFlags.Upgrade) == 0 &&
@@ -100,6 +201,7 @@ namespace CS2M.Systems
                     bool dedicated = singleBuilding != Entity.Null && t.m_Original == Entity.Null &&
                         (t.m_Flags & (TempFlags.Create | TempFlags.Upgrade)) == TempFlags.Create &&
                         EntityManager.HasComponent<Game.Buildings.Building>(e) &&
+                        EntityManager.HasComponent<PrefabRef>(e) &&
                         EntityManager.GetComponentData<PrefabRef>(e).m_Prefab == singleBuilding;
                     AddPlacement(e, dedicated, ref deferred);
                 }
@@ -112,16 +214,21 @@ namespace CS2M.Systems
         {
             _placementDefinitions.CompleteDependency();
             var entities = GetEntityTypeHandle();
+            bool external = ExternalTool(tool);
+            var hidden = GetComponentTypeHandle<Game.Tools.Hidden>(true);
+            var temporary = GetComponentTypeHandle<Temp>(true);
             var definitions = GetComponentTypeHandle<CreationDefinition>(true);
             using var chunks = _placementDefinitions.ToArchetypeChunkArray(Allocator.Temp);
             Entity? deferred = null;
             foreach (var chunk in chunks)
             {
+                if (external && (chunk.Has(ref hidden) || chunk.Has(ref temporary))) continue;
                 var ids = chunk.GetNativeArray(entities);
                 var values = chunk.GetNativeArray(ref definitions);
                 for (int i = 0; i < ids.Length && !_preview.Full; i++)
                 {
                     CreationDefinition d = values[i];
+                    if (external && d.m_Flags == CreationFlags.Select) continue;
                     if ((d.m_Flags & (CreationFlags.Permanent | CreationFlags.Delete |
                         CreationFlags.Hidden | CreationFlags.Duplicate)) != 0) continue;
                     if (d.m_Owner != Entity.Null && (d.m_Flags & (CreationFlags.Upgrade | CreationFlags.Stamping)) == 0 &&

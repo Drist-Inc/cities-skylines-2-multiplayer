@@ -50,6 +50,11 @@ namespace CS2M.Helpers
             {
                 types = assembly.GetTypes();
             }
+            catch (ReflectionTypeLoadException ex)
+            {
+                // One unresolved optional type must not hide unrelated handlers.
+                types = ex.Types;
+            }
             catch
             {
                 // ignored
@@ -57,6 +62,7 @@ namespace CS2M.Helpers
 
             foreach (Type type in types)
             {
+                if (type == null) continue;
                 bool isValid = false;
                 try
                 {

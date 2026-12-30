@@ -1,13 +1,121 @@
 using System;
+using System.Collections.Generic;
 using CS2M.Commands.Data.Tools;
 using CS2M.Networking;
 using CS2M.Systems;
 using NUnit.Framework;
+using Unity.Entities;
+using PreviewSelection = CS2M.Systems.ToolSelection.PreviewSelection;
 
 namespace CS2M.Test
 {
     public class ToolSelectionTests
     {
+        private sealed class TrafficSelection
+        {
+            public Entity _selectedNode;
+            public Entity Hovered => throw new InvalidOperationException();
+        }
+
+        private sealed class MarkingSelection
+        {
+            public sealed class Entry
+            {
+                public List<Entity> Nodes = new();
+                public List<Entity> Edges = new();
+            }
+            public Entry ActiveEntry { get; set; }
+        }
+
+        private sealed class RoadSelection
+        {
+            public enum State { None, Picker, ManageRoads, ActionSelection, Editing, EditingSingle, EditingNonExistent }
+            public sealed class Panel
+            {
+                public State Mode { get; set; }
+                public Entity workingEntity = new() { Index = 42, Version = 1 };
+            }
+            public Panel roadBuilderUISystem = new();
+        }
+
+        private sealed class GizmoSelection
+        {
+            public Entity m_SelectedEntity = new() { Index = 1, Version = 3 };
+            public List<Entity> m_SelectedEntities = new();
+        }
+
+        [TestCase("Traffic", "Traffic.Tools.PriorityToolSystem", true)]
+        [TestCase("Traffic", "Traffic.Tools.LaneConnectorToolSystem", true)]
+        [TestCase("Other", "Traffic.Tools.LaneConnectorToolSystem", false)]
+        [TestCase("Traffic", "Traffic.Tools.OtherToolSystem", false)]
+        public void PreviewRequiresKnownAssemblyAndTool(string assembly, string name, bool known)
+        {
+            var source = PreviewSelection.Identify(assembly, name);
+            Assert.That(source, Is.EqualTo(known ? PreviewSelection.Source.Traffic : PreviewSelection.Source.Unknown));
+        }
+
+        [Test]
+        public void TrafficReleasesTargetOnDeselectAndDoesNotInspectUnrelatedProperties()
+        {
+            var tool = new TrafficSelection { _selectedNode = new Entity { Index = 5, Version = 1 } };
+            var reader = new PreviewSelection(tool.GetType(), PreviewSelection.Source.Traffic);
+            Assert.That(reader.Read(tool), Is.True);
+            Assert.That(reader.Targets, Is.EqualTo(new[] { tool._selectedNode }));
+            tool._selectedNode = Entity.Null;
+            Assert.That(reader.Read(tool), Is.False);
+            Assert.That(reader.Targets, Is.Empty);
+            Assert.Throws<MissingFieldException>(() => new PreviewSelection(typeof(GizmoSelection), PreviewSelection.Source.Traffic));
+        }
+
+        [Test]
+        public void MarkingGroupPreservesOrderAndDoesNotChangeTheNativeLists()
+        {
+            var a = new Entity { Index = 7, Version = 1 };
+            var b = new Entity { Index = 9, Version = 1 };
+            var tool = new MarkingSelection { ActiveEntry = new() { Nodes = { a }, Edges = { b, b } } };
+            var reader = new PreviewSelection(tool.GetType(), PreviewSelection.Source.Marking);
+            Assert.That(reader.Read(tool), Is.True);
+            Assert.That(reader.Targets, Is.EqualTo(new[] { a, b }));
+            tool.ActiveEntry.Nodes.Clear();
+            Assert.That(reader.Read(tool), Is.True);
+            Assert.That(reader.Targets, Is.EqualTo(new[] { b }));
+            Assert.That(tool.ActiveEntry.Edges, Has.Count.EqualTo(2));
+            tool.ActiveEntry = null;
+            Assert.That(reader.Read(tool), Is.False);
+            Assert.That(reader.Targets, Is.Empty);
+        }
+
+        [Test]
+        public void OnlyRoadPickerCanFallBackToPointer()
+        {
+            var tool = new RoadSelection();
+            var reader = new PreviewSelection(tool.GetType(), PreviewSelection.Source.Road);
+            foreach (RoadSelection.State mode in Enum.GetValues(typeof(RoadSelection.State)))
+            {
+                tool.roadBuilderUISystem.Mode = mode;
+                Assert.That(reader.Read(tool), Is.EqualTo(mode != RoadSelection.State.Picker));
+                bool selected = mode is RoadSelection.State.ActionSelection or RoadSelection.State.Editing or
+                    RoadSelection.State.EditingSingle;
+                Assert.That(reader.Targets, Has.Count.EqualTo(selected ? 1 : 0));
+            }
+        }
+
+        [Test]
+        public void GizmoBoundsSelectionAndKeepsPrimaryFirst()
+        {
+            var tool = new GizmoSelection();
+            var reader = new PreviewSelection(tool.GetType(), PreviewSelection.Source.Gizmo);
+            for (int i = 1; i <= 500; i++) tool.m_SelectedEntities.Add(new Entity { Index = i, Version = 3 });
+            Assert.That(reader.Read(tool), Is.True);
+            Assert.That(reader.Targets, Has.Count.EqualTo(ToolPreviewBatch.MaxPages * ToolPreviewBatch.PageSize / ToolPreviewBatch.Stride));
+            Assert.That(reader.Targets[0], Is.EqualTo(tool.m_SelectedEntity));
+            Assert.That(reader.Targets, Is.Unique);
+            tool.m_SelectedEntity = Entity.Null;
+            tool.m_SelectedEntities.Clear();
+            Assert.That(reader.Read(tool), Is.False);
+            Assert.That(reader.Targets, Is.Empty);
+        }
+
         private static ConstructionReceiver Behind()
         {
             var client = new ConstructionReceiver();

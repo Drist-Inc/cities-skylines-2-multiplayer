@@ -53,6 +53,30 @@ namespace CS2M.Test
         private byte[] _manifest;
         private WorldDelta _plan;
 
+        [Test]
+        public void ModRecordsPreserveFrameDeltaAndStayOutOfNativeCodec()
+        {
+            byte[] documents = new byte[Block + 13];
+            using (var writer = new BinaryWriter(new MemoryStream(documents)))
+            {
+                writer.Write(Mods.ModDocumentSnapshot.Marker);
+                writer.Write(documents.Length - 8);
+            }
+            WorldSnapshot Capture(byte[][] world)
+            {
+                var blocks = WorldDownload.WithDocuments(world, documents);
+                int length = Total + documents.Length;
+                return WorldSnapshot.Capture(blocks, length, WorldDownload.BuildManifest(blocks, length));
+            }
+            var before = Capture(_source);
+            documents[Block] = 3;
+            var after = Capture(_target);
+            Assert.That(after.Frames, Has.Length.EqualTo(1));
+            Assert.That(WorldDelta.Plan(before, after), Is.Not.Null);
+            documents[4] ^= 1;
+            Assert.That(Capture(_target), Is.Null);
+        }
+
         [SetUp]
         public void SetUp()
         {

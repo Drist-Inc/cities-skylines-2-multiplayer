@@ -30,6 +30,24 @@ namespace CS2M.Test
         }
 
         [Test]
+        public void ChangedCityRetriesDocumentsBeforeBufferingEdits()
+        {
+            var sent = new List<byte[]>();
+            var upload = new WorldUpload(7);
+            Assert.That(upload.MarkSnapshotWritten(42, 41), Is.False);
+            Assert.That(upload.SnapshotRevision, Is.Zero);
+            upload.QueueEdit(new byte[] { 43 });
+            Assert.That(upload.MarkSnapshotWritten(43, 43), Is.True);
+            upload.QueueEdit(new byte[] { 44 });
+            Assert.That(upload.MarkSnapshotWritten(44, 44), Is.False);
+            Assert.That(upload.SnapshotRevision, Is.EqualTo(43));
+            AcceptManifest(upload);
+            Assert.That(upload.Finish(7, sent.Add, out int count), Is.True);
+            Assert.That(count, Is.EqualTo(1));
+            Assert.That(sent[0], Is.EqualTo(new byte[] { 44 }));
+        }
+
+        [Test]
         public void CancelAndStaleAcknowledgementsCannotFlushTheWrongMap()
         {
             var sent = new List<byte[]>();

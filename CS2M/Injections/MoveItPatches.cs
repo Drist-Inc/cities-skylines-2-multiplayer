@@ -3,48 +3,47 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using CS2M.Mods;
 using CS2M.Systems;
-using Game.SceneFlow;
 using HarmonyLib;
 using Unity.Collections;
 using Unity.Entities;
 
 namespace CS2M.Injections
 {
-    internal static class MoveItPatches
+    internal sealed class MoveItPatches : IToolAdapter
     {
         private static TransformFields _fields;
 
-        internal static void Install(Harmony harmony)
-        {
-            try
-            {
-                var assembly = GameManager.instance.modManager
-                    .Where(mod => mod.isLoaded && mod.asset != null)
-                    .Select(mod => mod.asset.assembly)
-                    .FirstOrDefault(candidate => candidate?.GetName().Name == "MoveIt");
-                if (assembly == null) return;
+        public string AssemblyName => "MoveIt";
 
-                var action = assembly.GetType("MoveIt.Actions.Transform.TransformBase", true);
-                var transform = AccessTools.DeclaredMethod(action, "Transform", Type.EmptyTypes)
-                    ?? throw new MissingMethodException(action.FullName, "Transform");
-                var commit = action.GetMethod("Finalise", Type.EmptyTypes)
-                    ?? throw new MissingMethodException(action.FullName, "Finalise");
-                _fields = new TransformFields(action);
-                if (Harmony.GetPatchInfo(transform)?.Owners.Contains(harmony.Id) != true)
-                    harmony.Patch(transform, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(BeforeTransform)));
-                if (Harmony.GetPatchInfo(commit)?.Owners.Contains(harmony.Id) == true) return;
-                harmony.Patch(commit, postfix: new HarmonyMethod(typeof(MoveItPatches), nameof(AfterFinalise)));
-                Log.Info($"[MoveIt] Capturing transforms from {assembly.GetName().Version}.");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"[MoveIt] Transform capture unavailable: {ex.GetBaseException().Message}");
-            }
+        public void Attach(IToolHooks hooks, Assembly assembly, ICollection<string> capabilities)
+        {
+            var action = assembly.GetType("MoveIt.Actions.Transform.TransformBase", true);
+            var transform = AccessTools.DeclaredMethod(action, "Transform", Type.EmptyTypes)
+                ?? throw new MissingMethodException(action.FullName, "Transform");
+            var commit = action.GetMethod("Finalise", Type.EmptyTypes)
+                ?? throw new MissingMethodException(action.FullName, "Finalise");
+            _fields = new TransformFields(action);
+            hooks.Patch(transform, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(BeforeTransform)));
+            var tick = AccessTools.DeclaredMethod(action, "Do", Type.EmptyTypes);
+            if (tick != null && !tick.IsStatic && !tick.IsAbstract)
+                hooks.Patch(tick, prefix: new HarmonyMethod(typeof(MoveItPatches), nameof(HoldTransform)));
+            hooks.Patch(commit, postfix: new HarmonyMethod(typeof(MoveItPatches), nameof(AfterFinalise)));
+            capabilities.Add("Move It/transform.v2");
         }
 
-        // MoveIt 0.5.16 calls Transform for every drag update, then once more in
-        // Finalise. Snapshot the world before the first write of this gesture.
+        // Do runs while the button is held. When snapped to the same point,
+        // Move It skips Transform. Only extend a gesture that already moved.
+        internal static void HoldTransform(object __instance)
+        {
+#if CS2M_TEST_FAULTS
+            CS2M.Helpers.TestPipeServer.GesturePointer(__instance);
+#endif
+            if (CityPatchGuard.ShouldSend()) TransformSync.Continue(__instance);
+        }
+
+        // Snapshot the world before the first write of this gesture.
         private static void BeforeTransform(object __instance)
         {
             try

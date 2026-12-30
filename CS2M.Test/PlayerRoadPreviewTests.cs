@@ -5,6 +5,7 @@ using CS2M.API.Networking;
 using CS2M.Commands.Data.Internal;
 using CS2M.Commands.Handler.Internal;
 using CS2M.Networking;
+using CS2M.Systems;
 using MsgPack::MessagePack;
 using MsgPack::MessagePack.Attributeless;
 using NUnit.Framework;
@@ -13,6 +14,51 @@ namespace CS2M.Test
 {
     public class PlayerRoadPreviewTests
     {
+        [Test]
+        public void ASelectedJunctionRemainsVisibleWhenItsCourseCollapsesToOnePoint()
+        {
+            var batch = new ToolPreviewBatch();
+            var node = new Unity.Mathematics.float3(-47.15943f, 411.6169f, -2301.964f);
+            batch.Curve(new Colossal.Mathematics.Bezier4x3(node, node, node, node), 12f, false);
+            batch.Line(node, node, 12f, true);
+            var page = batch.Update(0);
+            Assert.That(page.IsValid(), Is.True);
+            Assert.That(page.Data[0], Is.EqualTo(1));
+            Assert.That(page.Data[1], Is.EqualTo(6));
+            Assert.That(page.Data[2], Is.EqualTo(node.x));
+            Assert.That(page.Data[4], Is.EqualTo(node.z));
+            Assert.That(page.Data[ToolPreviewBatch.Stride], Is.EqualTo(-1));
+            batch.Begin();
+            Assert.That(batch.Update(.04).Pages, Is.Zero);
+        }
+
+        [Test]
+        public void DraggingOnlyTheHandlesPreviewsTheNewCurveAndCancellingClearsIt()
+        {
+            var start = new Colossal.Mathematics.Bezier4x3();
+            start.d.z = 64;
+            var drag = start;
+            var batch = new ToolPreviewBatch();
+            Assert.That(TransformSync.CurveChanged(start, drag), Is.False);
+            drag.b.x = 7;
+            Assert.That(TransformSync.CurveChanged(start, drag), Is.True);
+            batch.Curve(drag, 4, false);
+            var page = batch.Update(0);
+            Assert.That(page.IsValid(), Is.True);
+            Assert.That(page.Data[5], Is.EqualTo(7));
+            batch.Begin();
+            drag.b.x = 0;
+            drag.c.x = -6;
+            Assert.That(TransformSync.CurveChanged(start, drag), Is.True);
+            batch.Curve(drag, 4, false);
+            Assert.That(batch.Update(.04).Data[8], Is.EqualTo(-6));
+            batch.Begin();
+            var clear = batch.Update(.08);
+            Assert.That(clear.IsValid(), Is.True);
+            Assert.That(clear.Pages, Is.Zero);
+            Assert.That(batch.Update(.12), Is.Null);
+        }
+
         private static RemotePlayer Player(int id, PlayerStatus status = PlayerStatus.PLAYING)
         {
             var player = new RemotePlayer(id, "peer", PlayerType.CLIENT);

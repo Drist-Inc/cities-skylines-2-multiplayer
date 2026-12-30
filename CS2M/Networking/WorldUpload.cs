@@ -78,11 +78,15 @@ namespace CS2M.Networking
             return reason;
         }
 
-        public void MarkSnapshotWritten(long revision = 0)
+        // A document snapshot is taken before the game starts serializing its
+        // registry. If a change slipped in, retry before buffering later edits.
+        internal bool MarkSnapshotWritten(long revision = 0, long? documentRevision = null)
         {
-            if (_snapshotWritten) return;
+            if (_snapshotWritten || _stop.IsCancellationRequested ||
+                (documentRevision.HasValue && documentRevision.Value != revision)) return false;
             SnapshotRevision = revision;
             _snapshotWritten = true;
+            return true;
         }
 
         public bool QueueEdit(byte[] packet)
@@ -185,8 +189,9 @@ namespace CS2M.Networking
         }
 
         public WorldTransferCommand Prepare(IReadOnlyList<byte[]> blocks, int length, WorldSnapshot previous = null,
-            bool enablePatches = true)
+            bool enablePatches = true, int documentBytes = 0)
         {
+            WorldDownload.ValidateDocumentLength(length, documentBytes);
             var hashes = WorldDownload.BuildManifest(blocks, length);
             Snapshot = enablePatches ? WorldSnapshot.Capture(blocks, length, hashes) : null;
             _delta = WorldDelta.Plan(previous, Snapshot);
@@ -195,6 +200,7 @@ namespace CS2M.Networking
             {
                 Kind = WorldTransferKind.Manifest,
                 TransferId = Id,
+                BlockIndex = documentBytes,
                 Manifest = new WorldManifest
                 {
                     SnapshotRevision = SnapshotRevision,

@@ -9,6 +9,14 @@ using Unity.Mathematics;
 
 namespace CS2M.Systems
 {
+    internal static class DemolitionPreviewFilter
+    {
+        internal static bool Visible(TempFlags flags, bool external) =>
+            (flags & TempFlags.Delete) != 0 &&
+            (flags & (TempFlags.Hidden | TempFlags.Cancel | TempFlags.Duplicate)) == 0 &&
+            (!external || (flags & TempFlags.SubDetail) == 0);
+    }
+
     public partial class ToolPreviewSystem : GameSystemBase
     {
         private EntityQuery _demolitionDefinitions;
@@ -28,10 +36,12 @@ namespace CS2M.Systems
         {
             _demolitionTargets.Clear();
             if (_tools.activeTool == null || _tools.applyMode == ApplyMode.Apply || _preview.Full) return;
+            bool external = ExternalTool(_tools.activeTool);
+            if (external && !CanSampleMod(_tools.activeTool)) return;
 
             Entity hovered = Entity.Null;
             float3 hitPosition = default;
-            if (_tools.activeTool is BulldozeToolSystem)
+            if (!external && _tools.activeTool is BulldozeToolSystem)
             {
                 var input = InputManager.instance;
                 if (input == null || !input.controlOverWorld || input.mouseOverUI || input.hasInputFieldFocus ||
@@ -44,13 +54,16 @@ namespace CS2M.Systems
             // Read the tool's explicit targets first, then any additional snapped deletions.
             // Scan read-only chunks so a large brush doesn't copy every temporary entity each sample.
             int before = _preview.Count;
+            var hidden = GetComponentTypeHandle<Game.Tools.Hidden>(true);
             if (!_demolitionDefinitions.IsEmptyIgnoreFilter)
             {
                 _demolitionDefinitions.CompleteDependency();
                 var type = GetComponentTypeHandle<CreationDefinition>(true);
+                var temporary = GetComponentTypeHandle<Temp>(true);
                 using var chunks = _demolitionDefinitions.ToArchetypeChunkArray(Allocator.Temp);
                 foreach (var chunk in chunks)
                 {
+                    if (external && (chunk.Has(ref hidden) || chunk.Has(ref temporary))) continue;
                     var definitions = chunk.GetNativeArray(ref type);
                     foreach (var def in definitions)
                     {
@@ -70,12 +83,11 @@ namespace CS2M.Systems
                 using var chunks = _demolitionTemps.ToArchetypeChunkArray(Allocator.Temp);
                 foreach (var chunk in chunks)
                 {
+                    if (external && chunk.Has(ref hidden)) continue;
                     var temps = chunk.GetNativeArray(ref type);
                     foreach (var temp in temps)
                     {
-                        if ((temp.m_Flags & TempFlags.Delete) == 0 ||
-                            (temp.m_Flags & (TempFlags.Hidden | TempFlags.Cancel | TempFlags.Duplicate)) != 0)
-                            continue;
+                        if (!DemolitionPreviewFilter.Visible(temp.m_Flags, external)) continue;
                         AddDemolitionTarget(temp.m_Original);
                         if (_preview.Full) return;
                     }

@@ -7,11 +7,11 @@ using CS2M.API;
 using CS2M.API.Commands;
 using CS2M.API.Helpers;
 using CS2M.Networking;
+using CS2M.Mods;
 using CS2M.Systems;
 using Game.Common;
 using Game.Input;
 using Game.Objects;
-using Game.SceneFlow;
 using Game.Tools;
 using HarmonyLib;
 using Unity.Collections;
@@ -23,7 +23,7 @@ namespace CS2M.Injections
 {
     // Tree Controller 1.7.6 directly schedules Tree and PrefabRef writes. Intercept
     // only those clicks. Ordinary planting uses ObjectToolSystem and its own replay.
-    internal static class TreeControllerPatches
+    internal sealed class TreeControllerPatches : IToolAdapter
     {
         private enum Selection { Single, BuildingOrNet, Radius, Map }
         private delegate bool Raycast(ToolBaseSystem tool, out Entity entity, out RaycastHit hit);
@@ -32,29 +32,20 @@ namespace CS2M.Injections
         private static int _session;
         private static bool _warned;
 
-        internal static void Install(Harmony harmony)
+        public string AssemblyName => "Tree_Controller";
+
+        public void Attach(IToolHooks hooks, Assembly assembly, ICollection<string> capabilities)
         {
-            try
-            {
-                var assembly = GameManager.instance.modManager.Where(m => m.isLoaded && m.asset != null)
-                    .Select(m => m.asset.assembly).FirstOrDefault(a => a?.GetName().Name == "Tree_Controller");
-                if (assembly == null) return;
-                var type = assembly.GetType("Tree_Controller.Tools.TreeControllerTool", true);
-                var update = AccessTools.DeclaredMethod(type, "OnUpdate", new[] { typeof(JobHandle) });
-                if (update?.ReturnType != typeof(JobHandle)) throw new MissingMethodException(type.FullName, "OnUpdate");
-                if (Harmony.GetPatchInfo(update)?.Owners.Contains(harmony.Id) == true) return;
-                _input = new Input(type);
-                ComponentType Component(string name) => ComponentType.ReadWrite(assembly.GetType("Tree_Controller." + name, true));
-                TreeEditSync.Deciduous = Component("DeciduousData");
-                TreeEditSync.Evergreen = Component("Evergreen");
-                TreeEditSync.Lumber = Component("Components.LumberResource");
-                harmony.Patch(update, prefix: new HarmonyMethod(typeof(TreeControllerPatches), nameof(BeforeUpdate)));
-                Log.Info($"[TreeController] Capturing existing tree edits from {assembly.GetName().Version}.");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"[TreeController] Capture unavailable: {ex.GetBaseException().Message}");
-            }
+            var type = assembly.GetType("Tree_Controller.Tools.TreeControllerTool", true);
+            var update = AccessTools.DeclaredMethod(type, "OnUpdate", new[] { typeof(JobHandle) });
+            if (update?.ReturnType != typeof(JobHandle)) throw new MissingMethodException(type.FullName, "OnUpdate");
+            _input = new Input(type);
+            ComponentType Component(string name) => hooks.Component(assembly.GetType("Tree_Controller." + name, true));
+            TreeEditSync.Deciduous = Component("DeciduousData");
+            TreeEditSync.Evergreen = Component("Evergreen");
+            TreeEditSync.Lumber = Component("Components.LumberResource");
+            hooks.Patch(update, prefix: new HarmonyMethod(typeof(TreeControllerPatches), nameof(BeforeUpdate)));
+            capabilities.Add("Tree Controller/trees.v1");
         }
 
         private sealed class Input
@@ -108,7 +99,6 @@ namespace CS2M.Injections
                     _session = ToolSyncState.Session;
                     _warned = false;
                 }
-                if (!pressed && !secondary && !held) return true;
                 var ui = _input.Ui.GetValue(__instance);
                 var mode = (Selection)Convert.ToInt32(_input.Mode.Invoke(ui, null));
                 bool editing = mode switch
@@ -117,8 +107,8 @@ namespace CS2M.Injections
                     Selection.Radius => held,
                     _ => pressed
                 };
-                if (!editing) return true;
-                if (!NetworkInterface.Instance.LocalPlayer.CanEdit || !CityPatchGuard.ShouldSend()) return false;
+                if (!editing && mode == Selection.Map) return true;
+                if (!NetworkInterface.Instance.LocalPlayer.CanEdit || !CityPatchGuard.ShouldSend()) return !editing;
                 if (!_input.Hit(__instance, out var target, out var hit)) return true;
                 if (mode == Selection.Map)
                 {
@@ -126,10 +116,27 @@ namespace CS2M.Injections
                     return false;
                 }
                 var em = __instance.EntityManager;
+                // Reuse the game's raycast. Do not query the spatial index or enumerate
+                // the owner's trees merely to show the cursor before a click.
+                float radius = 0;
+                if (mode == Selection.Radius)
+                {
+                    radius = (float)_input.Radius.Invoke(ui, null);
+                    if (radius > 0 && radius <= 256)
+                        ToolPreviewSystem.Hover(__instance, hit.m_HitPosition, radius, deleting: false);
+                }
+                else if (TreeEditSync.IsTree(em, target))
+                    ToolPreviewSystem.Hover(__instance, target, deleting: false);
+                else if (em.Exists(target) && em.HasBuffer<SubObject>(target))
+                {
+                    if (mode == Selection.BuildingOrNet) ToolPreviewSystem.Hover(__instance, target, deleting: false);
+                    else ToolPreviewSystem.Hover(__instance, hit.m_HitPosition, 2f, deleting: false);
+                }
+                if (!editing) return true;
+
                 var trees = new List<Entity>();
                 if (mode == Selection.Radius)
                 {
-                    float radius = (float)_input.Radius.Invoke(ui, null);
                     if (!CollectRadius(__instance.World, hit.m_HitPosition, radius, trees))
                     {
                         Warn("Reduce the brush radius.");

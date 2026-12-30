@@ -2,7 +2,7 @@
 {
     public class PreconditionsCheckCommand : PreconditionsDataCommand
     {
-        // Active third-party IMod identifiers, independent of CS2M API integrations.
+        // Active third-party builds and content packages, independent of API integrations.
         public System.Collections.Generic.List<string> LoadedMods { get; set; }
 
         /// <summary>

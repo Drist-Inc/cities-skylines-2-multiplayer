@@ -115,6 +115,7 @@
     </ItemGroup>
 
     <ItemGroup>
+        <EmbeddedResource Include="Mods\PlaysetCatalog.tsv" LogicalName="CS2M.PlaysetCatalog.tsv"/>
         <Content Include="..\lang\*" LinkBase="lang">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </Content>

@@ -211,7 +211,8 @@ namespace CS2M.Helpers
         public Task<SlicedPacketStream> SaveGame(int sliceLength, Action snapshotWritten = null) =>
             SaveGame(sliceLength, snapshotWritten, CancellationToken.None);
 
-        internal async Task<SlicedPacketStream> SaveGame(int sliceLength, Action snapshotWritten, CancellationToken cancellation)
+        internal async Task<SlicedPacketStream> SaveGame(int sliceLength, Action snapshotWritten, CancellationToken cancellation,
+            Action beforeSave = null)
         {
             // Cancel a queued join while waiting for the current writer. Once
             // RunOnce has begun it must finish and restore the autosave setting.
@@ -227,6 +228,7 @@ namespace CS2M.Helpers
 
             var registry = World.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
             registry.EnsureAllPersistentEntitiesRegistered();
+            beforeSave?.Invoke();
             // Disable auto-save so it doesn't collide with our save process
             bool autoSaveEnabled = SharedSettings.instance.general.autoSave;
             SharedSettings.instance.general.autoSave = false;

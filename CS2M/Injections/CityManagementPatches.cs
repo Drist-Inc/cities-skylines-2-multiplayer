@@ -29,6 +29,17 @@ namespace CS2M.Injections
         internal static bool AllowPanelChange() => !Command.IsMultiplayerActive ||
             !NetworkInterface.Instance.LocalPlayer.WaitingForEdits || IgnoreHelper.Instance.IsIgnored();
 
+        internal static bool PrepareTaxChange(TaxSystem tax)
+        {
+            if (!Command.IsMultiplayerActive) return true;
+            if (!AllowPanelChange()) return false;
+            // A paused client can replay panel edits before TaxSystem.OnUpdate.
+            // The setters clamp against cached limits, initially [0, 0]. The
+            // game's getter initializes them from the loaded city's prefab.
+            tax.GetTaxParameterData();
+            return true;
+        }
+
         public static bool ShouldSend()
         {
             return Command.IsMultiplayerActive &&
@@ -117,7 +128,7 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.TaxRate), MethodType.Setter)]
     internal static class TaxSetTotalPatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+        private static bool Prefix(TaxSystem __instance) => CityPatchGuard.PrepareTaxChange(__instance);
 
         private static void Postfix(int __0)
         {
@@ -129,7 +140,7 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetTaxRate))]
     internal static class TaxSetAreaPatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+        private static bool Prefix(TaxSystem __instance) => CityPatchGuard.PrepareTaxChange(__instance);
 
         public static void Postfix(TaxAreaType areaType, int rate)
         {
@@ -146,7 +157,7 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetResidentialTaxRate))]
     internal static class TaxSetResidentialPatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+        private static bool Prefix(TaxSystem __instance) => CityPatchGuard.PrepareTaxChange(__instance);
 
         public static void Postfix(int jobLevel, int rate)
         {
@@ -163,7 +174,7 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetCommercialTaxRate))]
     internal static class TaxSetCommercialPatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+        private static bool Prefix(TaxSystem __instance) => CityPatchGuard.PrepareTaxChange(__instance);
 
         public static void Postfix(Resource resource, int rate)
         {
@@ -180,7 +191,7 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetIndustrialTaxRate))]
     internal static class TaxSetIndustrialPatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+        private static bool Prefix(TaxSystem __instance) => CityPatchGuard.PrepareTaxChange(__instance);
 
         public static void Postfix(Resource resource, int rate)
         {
@@ -197,7 +208,7 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(TaxSystem), nameof(TaxSystem.SetOfficeTaxRate))]
     internal static class TaxSetOfficePatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
+        private static bool Prefix(TaxSystem __instance) => CityPatchGuard.PrepareTaxChange(__instance);
 
         public static void Postfix(Resource resource, int rate)
         {

@@ -29,12 +29,25 @@ namespace CS2M.Systems
         {
             if (!cmd.AwaitHost || cmd.Removal != AreaRemoval.None || cmd.Definitions.Count > Limit ||
                 cmd.References == null || cmd.References.Count > Limit * 3 ||
-                cmd.AssignedBindings?.Count > 0 || cmd.Decorations?.Count > 0)
+                cmd.Decorations?.Count > 0)
                 return "Invalid direct edit batch";
+            if (cmd.AssignedBindings?.Count > 0)
+            {
+                // Only a committed journal entry can bind regenerated objects.
+                if (cmd.Revision <= 0) return "Unexpected direct edit bindings";
+                var ids = new HashSet<ulong>();
+                foreach (var b in cmd.AssignedBindings)
+                    if (b == null || b.NetId == 0 || b.NetId == ulong.MaxValue ||
+                        string.IsNullOrWhiteSpace(b.CanonicalKey) || !ids.Add(b.NetId))
+                        return "Invalid regenerated object";
+                foreach (var r in cmd.References)
+                    if (r == null || ids.Contains(r.NetId)) return "Reused direct edit target";
+            }
             var targets = new HashSet<ulong>();
             foreach (var d in cmd.Definitions)
             {
-                if (d.OriginalNetId == 0 || !targets.Add(d.OriginalNetId) || d.Flags != 0 ||
+                if ((d.OriginalNetId == 0) != (cmd.EditKind == DirectEditKind.Document) ||
+                    !targets.Add(d.OriginalNetId) || d.Flags != 0 ||
                     d.MissingDeleteDependency || d.SubPrefab != null || d.OwnerDef != null ||
                     d.OwnerNetId != 0 || d.AttachedPrefab != null || d.Extras != null ||
                     d.BrushDef != null || d.Upgraded != null || d.Zoning != null ||
@@ -48,6 +61,9 @@ namespace CS2M.Systems
                 DirectEditKind.Transform => TransformSync.Validate(cmd),
                 DirectEditKind.Tree => TreeEditSync.Validate(cmd),
                 DirectEditKind.ObjectOption => ObjectOptionSync.Validate(cmd),
+                DirectEditKind.Property => Mods.ModChanges.Validate(cmd),
+                DirectEditKind.Document => Mods.ModDocuments.Validate(cmd),
+                DirectEditKind.SubElement => SubElementSync.Validate(cmd),
                 _ => "Unknown tool"
             };
         }
@@ -58,6 +74,9 @@ namespace CS2M.Systems
                 DirectEditKind.Transform => TransformSync.Apply(cmd, registry),
                 DirectEditKind.Tree => TreeEditSync.Apply(cmd, registry),
                 DirectEditKind.ObjectOption => ObjectOptionSync.Apply(cmd, registry),
+                DirectEditKind.Property => Mods.ModChanges.Apply(cmd, registry),
+                DirectEditKind.Document => Mods.ModDocuments.Apply(cmd, registry),
+                DirectEditKind.SubElement => SubElementSync.Apply(cmd, registry),
                 _ => "Unknown tool"
             };
     }

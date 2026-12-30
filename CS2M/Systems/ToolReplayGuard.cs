@@ -74,6 +74,7 @@ namespace CS2M.Systems
             }
 
             bool Missing(ulong id) => id != 0 && references?.Contains(id) != true;
+            if (!TrafficTool.ValidBatch(cmd, Missing)) return "Invalid traffic junction or lane identity";
 
             foreach (SerializedToolDefinition definition in cmd.Definitions)
             {
@@ -81,7 +82,10 @@ namespace CS2M.Systems
                 {
                     return "Null tool definition";
                 }
-                if (definition.Move != null && cmd.EditKind != DirectEditKind.Transform ||
+                if (definition.Property != null && cmd.EditKind != DirectEditKind.Property ||
+                    definition.Document != null && cmd.EditKind != DirectEditKind.Document ||
+                    definition.SubElement != null && cmd.EditKind != DirectEditKind.SubElement ||
+                    definition.Move != null && cmd.EditKind != DirectEditKind.Transform ||
                     definition.OptionChange != null && cmd.EditKind != DirectEditKind.ObjectOption)
                     return "Unexpected direct edit data";
 

@@ -218,7 +218,9 @@ namespace CS2M.Systems
                 var cmd = Capture(toolName, constructionOnly: true);
                 // An unchanged zone selection or a missing brush is not a local-only
                 // edit. Clear it without falling through to speculative ApplyTool.
-                if (cmd == null) return _toolSystem.activeTool is ZoneToolSystem or TerrainToolSystem ? -1 : 0;
+                if (cmd == null)
+                    return _toolSystem.activeTool is ZoneToolSystem or TerrainToolSystem || TrafficTool.IsTool(toolName)
+                        ? -1 : 0;
                 string reason = ToolSyncState.Guard.GetRejection(cmd);
                 if (reason != null)
                 {
@@ -279,7 +281,7 @@ namespace CS2M.Systems
 
             if (constructionOnly)
             {
-                bool construction = false;
+                bool construction = TrafficTool.IsTool(toolName);
                 foreach (var e in entities)
                 {
                     var flags = EntityManager.GetComponentData<CreationDefinition>(e).m_Flags;
@@ -288,7 +290,7 @@ namespace CS2M.Systems
                         EntityManager.HasComponent<BrushDefinition>(e) || EntityManager.HasComponent<Zoning>(e) ||
                         EntityManager.HasComponent<NetCourse>(e) || EntityManager.HasComponent<ObjectDefinition>(e) ||
                         EntityManager.HasComponent<Upgraded>(e) || EntityManager.HasBuffer<WaypointDefinition>(e) ||
-                        (toolName is "Area Tool" or "AreaTool" && EntityManager.HasBuffer<Game.Areas.Node>(e)))
+                        EntityManager.HasBuffer<Game.Areas.Node>(e))
                     {
                         construction = true;
                         break;
@@ -348,6 +350,8 @@ namespace CS2M.Systems
                     Remember(def.OriginalNetId);
                     Remember(def.OwnerNetId);
                     Remember(def.AttachedNetId);
+                    if (def.Extras?.Traffic != null)
+                        foreach (var id in def.Extras.Traffic.References()) Remember(id);
                     if (def.RouteWaypoints != null)
                     {
                         foreach (var waypoint in def.RouteWaypoints)
@@ -564,7 +568,7 @@ namespace CS2M.Systems
                 }
             }
 
-            ToolExtras.Capture(EntityManager, e, _prefabTable, dto);
+            ToolExtras.Capture(EntityManager, e, _prefabTable, dto, _registry);
             return dto;
         }
 
@@ -774,9 +778,10 @@ namespace CS2M.Systems
 
         private static bool Prefix(ToolSystem __instance)
         {
-            if (ToolSyncState.Incoming.Count == 0 && ToolSyncState.RemotePreview == null) return true;
+            if (!Command.IsMultiplayerActive) return true;
             var tool = __instance.activeTool;
             var local = NetworkInterface.Instance.LocalPlayer;
+            if (ToolSyncState.Incoming.Count == 0 && ToolSyncState.RemotePreview == null) return true;
             bool drawing = TransformSync.Previewing || local.CanEdit &&
                 (tool is ZoneToolSystem or TerrainToolSystem) && (Active(Primary(tool)) || Active(Secondary(tool)));
             return !ToolSyncState.ReserveRemoteFrame(
@@ -801,6 +806,7 @@ namespace CS2M.Systems
         private EntityQuery _definitionQuery;
         private EntityQuery _errorQuery;
         private readonly List<Entity> _spawnedDefinitions = new();
+        private Entity _ownedTrafficNode;
         private readonly ToolPreviewGate _previewGate = new();
         private SyncWatch _previewWait;
         private SyncWatch _commitWait;
@@ -825,6 +831,7 @@ namespace CS2M.Systems
             base.OnGameLoadingComplete(purpose, mode);
             // Entity indices from the previous world can be reused by the new one.
             _spawnedDefinitions.Clear();
+            _ownedTrafficNode = Entity.Null;
             _repairs.Clear();
             _endingDistrict = null;
             ClearInventory();
@@ -957,7 +964,7 @@ namespace CS2M.Systems
                             return;
                         }
                     }
-                    reason ??= ValidateReferences(cmd);
+                    reason ??= ValidateReferences(cmd, network.LocalPlayer.PlayerType == PlayerType.CLIENT);
                     validation.Report("validate", cmd);
                     if (session != ToolSyncState.Session || queue.Count == 0 || !ReferenceEquals(queue.Peek(), cmd))
                         return;
@@ -974,9 +981,18 @@ namespace CS2M.Systems
                     else if (DirectEdits.Handles(cmd))
                     {
                         string error = DirectEdits.Apply(cmd, _registry);
-                        if (error == null) CompleteReplay(cmd);
-                        else Reject(cmd, error);
-                        ToolSyncState.OfferInputAfterCommit();
+                        if (error == null)
+                        {
+                            // An edit can regenerate owned objects later in the
+                            // modification phase. Include their IDs in this revision.
+                            _commitWait = SyncWatch.Start();
+                            ToolSyncState.PendingRemoteAction = cmd;
+                        }
+                        else
+                        {
+                            Reject(cmd, error);
+                            ToolSyncState.OfferInputAfterCommit();
+                        }
                     }
                     else if (cmd.Removal != AreaRemoval.None)
                     {
@@ -990,6 +1006,7 @@ namespace CS2M.Systems
                         bool ready = !_tempQuery.IsEmpty || !cmd.Definitions.Exists(d => d.NetCourse != null || d.RouteWaypoints != null ||
                             d.ObjectDef != null || d.AreaNodes?.Count > 0 || (d.Flags & (uint)CreationFlags.Delete) != 0);
                         string previewError = PreviewError(cmd);
+                        if (ready && previewError == null) previewError = TrafficRuntime.PreviewError(cmd, _registry);
                         var result = _previewGate.Result(cmd, session, UnityEngine.Time.frameCount, ready, previewError != null);
                         if (result == PreviewStep.Wait)
                         {
@@ -1043,6 +1060,7 @@ namespace CS2M.Systems
                         var spawn = SyncWatch.Start();
                         _registry.OrderJunctions(cmd);
                         foreach (var dto in cmd.Definitions) SpawnDefinition(dto);
+                        _ownedTrafficNode = TrafficRuntime.BeginPreview(cmd, _registry);
                         spawn.Report("spawn", cmd);
                         _previewWait = SyncWatch.Start();
                         keepQueued = true;
@@ -1161,6 +1179,8 @@ namespace CS2M.Systems
         private void DestroySpawnedDefinitions()
         {
             ToolSyncState.RemotePreview = null;
+            TrafficRuntime.EndPreview(EntityManager, _ownedTrafficNode);
+            _ownedTrafficNode = Entity.Null;
             foreach (Entity e in _spawnedDefinitions)
             {
                 if (EntityManager.Exists(e) && EntityManager.HasComponent<CreationDefinition>(e))
@@ -1204,14 +1224,16 @@ namespace CS2M.Systems
 
         internal void CompleteReplay(ToolActionCommand cmd)
         {
-            bool creates = cmd.Removal == AreaRemoval.None && !DirectEdits.Handles(cmd);
+            bool direct = DirectEdits.Handles(cmd);
+            bool creates = cmd.Removal == AreaRemoval.None && !direct;
             if (creates) _commitWait.Report("ModificationEnd", cmd, 65);
             var collect = SyncWatch.Start();
-            var created = creates ? _registry.CollectCreated() :
+            var created = creates ? _registry.CollectCreated() : direct ? _registry.CollectCreated(cmd.References) :
                 new List<(Entity entity, string key)>();
             collect.Report("collect", cmd);
             var commit = SyncWatch.Start();
             string incomplete = ToolReplayGuard.VerifyDemolition(cmd, CanResolve);
+            incomplete ??= TrafficRuntime.Verify(cmd, _registry);
             if (incomplete != null)
             {
                 // Never send an approval that could destroy a target still present
@@ -1317,7 +1339,7 @@ namespace CS2M.Systems
 
         // Check the whole batch before changing the local preview. Check it again
         // before ApplyTool because the simulation ran between the two frames.
-        internal string ValidateReferences(ToolActionCommand cmd)
+        internal string ValidateReferences(ToolActionCommand cmd, bool clientReplay = false)
         {
             if (cmd.References != null)
             {
@@ -1325,9 +1347,22 @@ namespace CS2M.Systems
                 {
                     if (reference == null || !_registry.TryGetEntity(reference.NetId, out Entity target) || !IsLive(target))
                         return $"Missing target #{reference?.NetId}";
-                    if (!ToolBindingMatcher.Equivalent(reference.CanonicalKey, _registry.GetCanonicalKey(target)))
+                    bool network = EntityManager.HasComponent<Edge>(target) || EntityManager.HasComponent<Game.Net.Node>(target);
+                    var key = _registry.GetCanonicalKey(target);
+                    if (network && cmd.EditKind == DirectEditKind.Transform)
+                    {
+                        var current = _registry.CaptureRoadWitness(target, movement: true);
+                        if (!TransformSync.MatchesRoad(cmd, reference, key, current, clientReplay, out var difference))
+                        {
+                            Log.Warn($"[ToolSync] Movement proof mismatch={difference}, target={reference.NetId}, " +
+                                $"seq={cmd.ActionSeq}, base={cmd.BaseRevision}, revision={cmd.Revision}.");
+                            return $"Changed road geometry or junction #{reference.NetId}";
+                        }
+                        continue;
+                    }
+                    if (!ToolBindingMatcher.Equivalent(reference.CanonicalKey, key))
                         return $"Changed target #{reference.NetId}";
-                    if (EntityManager.HasComponent<Edge>(target) || EntityManager.HasComponent<Game.Net.Node>(target))
+                    if (network)
                     {
                         if (reference.Witness == null ? reference.Detail != _registry.Describe(target) :
                             !RoadWitness.Matches(reference.Witness, RoadWitness.Capture(_registry, target)))
@@ -1347,7 +1382,8 @@ namespace CS2M.Systems
                     (!_registry.TryGetEntity(dto.OriginalNetId, out Entity victim) || !IsLive(victim) ||
                      !EntityManager.HasComponent<PrefabRef>(victim)))
                     return $"Unsafe demolition target #{dto.OriginalNetId}";
-                if (!ToolExtras.CanResolve(dto.Extras, _prefabTable)) return "Unresolved tool component prefab";
+                if (!ToolExtras.CanResolve(dto.Extras, _prefabTable, _registry))
+                    return dto.Extras?.Traffic != null ? "Changed traffic junction or lane" : "Unresolved tool component prefab";
                 if (!CanResolve(dto.Prefab, out var prefab) || !CanResolve(dto.SubPrefab) || !CanResolve(dto.AttachedPrefab) ||
                     !CanResolve(dto.OwnerDef?.Prefab) || !CanResolve(dto.BrushDef?.ToolPrefab))
                     return "Unresolved tool prefab";
@@ -1386,6 +1422,9 @@ namespace CS2M.Systems
                         return "Invalid network original";
 
                     Entity source = EntityManager.GetComponentData<PrefabRef>(original).m_Prefab;
+                    if (TrafficTool.IsTool(cmd.ToolName) &&
+                        (source != prefab || !TrafficRuntime.AtNode(EntityManager, original, course)))
+                        return "Changed Traffic node";
                     if (!IsLive(source) || !EntityManager.HasComponent<PrefabData>(source) ||
                         !EntityManager.HasComponent<NetData>(source))
                         return "Invalid original network prefab";
@@ -1556,7 +1595,7 @@ namespace CS2M.Systems
                 });
             }
 
-            ToolExtras.Spawn(EntityManager, e, _prefabTable, dto.Extras);
+            ToolExtras.Spawn(EntityManager, e, _prefabTable, dto.Extras, _registry);
             if (dto.AreaNodes != null)
             {
                 DynamicBuffer<Game.Areas.Node> buf = EntityManager.AddBuffer<Game.Areas.Node>(e);

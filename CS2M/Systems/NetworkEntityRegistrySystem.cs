@@ -431,18 +431,40 @@ namespace CS2M.Systems
 
         // Called before the game's normal cleanup. Visit only this frame's deletes and
         // creations here. Saves and checksums already remove any older stale entries.
-        public List<(Entity entity, string key)> CollectCreated()
+        public List<(Entity entity, string key)> CollectCreated() => CollectCreated(null);
+
+        internal List<(Entity entity, string key)> CollectCreated(
+            List<CS2M.Commands.Data.Tools.EntityNetIdBinding> owners)
         {
             PurgeMarkedDeletedFast();
             using NativeArray<Entity> entities = _createdQuery.ToEntityArray(Allocator.Temp);
             var results = new List<(Entity entity, string key)>(entities.Length);
+            HashSet<ulong> ids = null;
+            if (owners != null && entities.Length > 0)
+            {
+                ids = new HashSet<ulong>();
+                foreach (var owner in owners) ids.Add(owner.NetId);
+            }
             for (int i = 0; i < entities.Length; i++)
             {
                 Entity e = entities[i];
+                // Never attach unrelated creations from simulation to a direct edit.
+                if (ids != null && (_entityToNetId.ContainsKey(e) || !OwnedBy(e, ids))) continue;
                 results.Add((e, BuildCanonicalSortKey(e)));
             }
             ToolBindingMatcher.RefineDuplicates(results, Describe);
             return results;
+        }
+
+        private bool OwnedBy(Entity entity, HashSet<ulong> owners)
+        {
+            for (int depth = 0; depth < 8 && EntityManager.HasComponent<Owner>(entity); depth++)
+            {
+                entity = EntityManager.GetComponentData<Owner>(entity).m_Owner;
+                if (!EntityManager.Exists(entity)) return false;
+                if (TryGetNetId(entity, out ulong id) && owners.Contains(id)) return true;
+            }
+            return false;
         }
 
         internal string Describe(Entity e) => ToolEntityIdentity.Describe(EntityManager, e, _prefabTable);

@@ -1,54 +1,48 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using CS2M.API.Commands;
 using CS2M.Commands.Data.Tools;
+using CS2M.Mods;
 using CS2M.Systems;
 using Game.Common;
 using Game.Objects;
-using Game.SceneFlow;
 using Game.UI.InGame;
 using HarmonyLib;
 using Unity.Entities;
 
 namespace CS2M.Injections
 {
-    internal static class AnarchyPatches
+    internal sealed class AnarchyPatches : IToolAdapter
     {
         internal static AnarchyBridge Bridge { get; private set; }
+        internal static bool ComponentsReady { get; private set; }
 
-        internal static void Install(Harmony harmony)
+        public string AssemblyName => "Anarchy";
+
+        public void Attach(IToolHooks hooks, Assembly assembly, ICollection<string> capabilities)
         {
             Bridge = null;
+            ComponentsReady = false;
             TransformSync.CanMove = null;
             TransformSync.Moved = null;
-            try
+            var panel = assembly.GetType("Anarchy.Systems.Common.SelectedInfoPanelTogglesSystem", true);
+            var bridge = new AnarchyBridge(assembly.GetType("Anarchy.Bridge.AnarchyBridge", true), panel);
+            var prevent = AccessTools.DeclaredMethod(panel, "PreventOverrideButtonToggled", Type.EmptyTypes)
+                ?? throw new MissingMethodException(panel.FullName, "PreventOverrideButtonToggled");
+            var transform = AccessTools.DeclaredMethod(panel, "TransformRecordButtonToggled", Type.EmptyTypes)
+                ?? throw new MissingMethodException(panel.FullName, "TransformRecordButtonToggled");
+            foreach (var method in new[] { prevent, transform })
             {
-                var assembly = GameManager.instance.modManager
-                    .Where(mod => mod.isLoaded && mod.asset != null)
-                    .Select(mod => mod.asset.assembly)
-                    .FirstOrDefault(candidate => candidate?.GetName().Name == "Anarchy");
-                if (assembly == null) return;
-                var panel = assembly.GetType("Anarchy.Systems.Common.SelectedInfoPanelTogglesSystem", true);
-                var bridge = new AnarchyBridge(assembly.GetType("Anarchy.Bridge.AnarchyBridge", true), panel);
-                var prevent = AccessTools.DeclaredMethod(panel, "PreventOverrideButtonToggled", Type.EmptyTypes)
-                    ?? throw new MissingMethodException(panel.FullName, "PreventOverrideButtonToggled");
-                var transform = AccessTools.DeclaredMethod(panel, "TransformRecordButtonToggled", Type.EmptyTypes)
-                    ?? throw new MissingMethodException(panel.FullName, "TransformRecordButtonToggled");
-                foreach (var method in new[] { prevent, transform })
-                {
-                    if (Harmony.GetPatchInfo(method)?.Owners.Contains(harmony.Id) == true) continue;
-                    harmony.Patch(method, prefix: new HarmonyMethod(typeof(AnarchyPatches), nameof(BeforeToggle)));
-                }
-                Bridge = bridge;
-                TransformSync.CanMove = CanMove;
-                TransformSync.Moved = Moved;
-                Log.Info($"[Anarchy] Selected object locks from {assembly.GetName().Version}.");
+                hooks.Patch(method, prefix: new HarmonyMethod(typeof(AnarchyPatches), nameof(BeforeToggle)));
             }
-            catch (Exception ex)
-            {
-                Log.Warn($"[Anarchy] Object locks unavailable: {ex.GetBaseException().Message}");
-            }
+            Bridge = bridge;
+            TransformSync.CanMove = CanMove;
+            TransformSync.Moved = Moved;
+            capabilities.Add("Anarchy/locks.v1");
+            ComponentsReady = AnarchyComponentsPatch.Install(hooks, assembly);
+            if (ComponentsReady) capabilities.Add("Anarchy/brush.v1");
         }
 
         // The original button queues a local EntityCommandBuffer. Defer that change
@@ -118,6 +112,7 @@ namespace CS2M.Injections
     {
         private readonly Type _panel;
         private readonly MethodInfo _disturbable;
+        private readonly MethodInfo _overridable;
         private readonly FieldInfo _previous;
         internal readonly Func<InfoSectionBase, Entity> Selected;
         private readonly Func<ComponentType> _preventType;
@@ -132,6 +127,7 @@ namespace CS2M.Injections
         {
             _panel = panel;
             _disturbable = panel.GetMethod("CheckDisturbable", new[] { typeof(Entity) });
+            _overridable = panel.GetMethod("CheckOverridable", new[] { typeof(Entity) });
             _previous = AccessTools.Field(panel, "m_PreviouslySelectedEntity");
             if (_previous?.FieldType != typeof(Entity))
                 throw new MissingFieldException(panel.FullName, "m_PreviouslySelectedEntity");
@@ -156,10 +152,13 @@ namespace CS2M.Injections
                 _previous.SetValue(panel, Entity.Null);
         }
 
-        internal bool CanUpdateLock(World world, Entity entity)
+        internal bool CanUpdateLock(World world, Entity entity) => CanAdd(world, entity, ObjectOption.TransformLock);
+
+        internal bool CanAdd(World world, Entity entity, ObjectOption option)
         {
             var panel = world.GetExistingSystemManaged(_panel);
-            return panel != null && _disturbable?.Invoke(panel, new object[] { entity }) is true;
+            var check = option == ObjectOption.PreventOverride ? _overridable : _disturbable;
+            return panel != null && check?.Invoke(panel, new object[] { entity }) is true;
         }
 
         internal bool Has(EntityManager em, Entity entity, ObjectOption option) =>

@@ -27,6 +27,7 @@ namespace CS2M.UI
         private GameMode _gameMode = GameMode.Other;
         private ValueBinding<bool> _hostMenuVisible;
         private ValueBinding<int> _hostPort;
+        private ValueBinding<bool> _allowVersions;
 
         private ValueBinding<string> _joinIPAddress;
         private ValueBinding<bool> _joinMenuVisible;
@@ -91,6 +92,8 @@ namespace CS2M.UI
             AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", _playerNames.Load()));
 
             var player = NetworkInterface.Instance.LocalPlayer;
+            AddBinding(_allowVersions = new ValueBinding<bool>(Mod.Name, "allowDifferentModVersions", player.AllowDifferentModVersions));
+            AddBinding(new TriggerBinding<bool>(Mod.Name, "setAllowDifferentModVersions", SetAllowDifferentModVersions));
             AddBinding(_playerStatus = new ValueBinding<string>(Mod.Name, "PlayerStatus", player.PlayerStatus.ToString()));
             var isClient = new ValueBinding<bool>(Mod.Name, "IsClient", player.PlayerType == PlayerType.CLIENT);
             AddBinding(isClient);
@@ -114,6 +117,7 @@ namespace CS2M.UI
 
             player.PlayerTypeChangedEvent += (_, type) =>
             {
+                _allowVersions.Update(player.AllowDifferentModVersions);
                 isClient.Update(type == PlayerType.CLIENT);
                 if (type != PlayerType.CLIENT) ChatPanel.ResetResyncWait();
             };
@@ -240,6 +244,14 @@ namespace CS2M.UI
             RememberUsername();
             NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
             NetworkInterface.Instance.Connect(new ConnectionConfig(_joinIPAddress.value, _joinPort.value, _password.value));
+        }
+
+        internal void SetAllowDifferentModVersions(bool allow)
+        {
+            var player = NetworkInterface.Instance.LocalPlayer;
+            if (player.PlayerType == PlayerType.CLIENT) return;
+            player.AllowDifferentModVersions = allow;
+            _allowVersions.Update(allow);
         }
 
         private void HostGame()

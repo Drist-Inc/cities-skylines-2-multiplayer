@@ -115,7 +115,7 @@ namespace CS2M.Systems
             {
                 var x = Bezier(a.NetCourse);
                 var y = Bezier(b.NetCourse);
-                return x.a.Equals(y.a) && x.b.Equals(y.b) && x.c.Equals(y.c) && x.d.Equals(y.d) &&
+                return !CurveChanged(x, y) &&
                     a.NetCourse.Start.EntityNetId == b.NetCourse.Start.EntityNetId &&
                     a.NetCourse.End.EntityNetId == b.NetCourse.End.EntityNetId;
             }
@@ -132,6 +132,17 @@ namespace CS2M.Systems
             return true;
         }
 
+        // A parent proof in a batch can belong to a different object. Verify the
+        // link on each target before allowing the batch to mutate the world.
+        internal static bool MatchesAttachment(SerializedToolDefinition d, ulong actualParent)
+        {
+            ulong previous = d.Move.PreviousAttachedNetId;
+            if (actualParent == 0) return previous == 0 && d.AttachedNetId == 0;
+            if (d.Move.Kind != MovedKind.Object || actualParent == d.OriginalNetId) return false;
+            return previous == 0 ? actualParent == d.AttachedNetId :
+                d.AttachedNetId == 0 && actualParent == previous;
+        }
+
         internal static string Apply(ToolActionCommand cmd, NetworkEntityRegistrySystem registry)
         {
             // Validate every target before changing any of them. A segment may move
@@ -144,7 +155,7 @@ namespace CS2M.Systems
                 if (d.Move.Kind == MovedKind.Object && CanMove?.Invoke(registry.World, e) == false)
                     return "Transform lock cannot be updated";
                 if (old == null || old.OriginalNetId != d.OriginalNetId || old.Move.Kind != d.Move.Kind ||
-                    (d.AttachedNetId != 0 && d.AttachedNetId != old.AttachedNetId) ||
+                    !MatchesAttachment(d, old.AttachedNetId) ||
                     old.AttachedNetId != 0 && !cmd.References.Exists(r => r.NetId == old.AttachedNetId) ||
                     old.AreaNodes?.Count != d.AreaNodes?.Count ||
                     old.NetCourse?.Start.EntityNetId != d.NetCourse?.Start.EntityNetId ||
@@ -262,7 +273,9 @@ namespace CS2M.Systems
             var em = registry.EntityManager;
             if (!em.HasComponent<Attached>(e)) return;
             var link = em.GetComponentData<Attached>(e);
-            registry.TryGetEntity(id, out var parent);
+            var parent = Entity.Null;
+            if (id != 0 && !registry.TryGetEntity(id, out parent))
+                throw new InvalidOperationException("Missing movement parent");
             if (parent == link.m_Parent) return;
             if (link.m_Parent != Entity.Null && em.HasBuffer<SubObject>(link.m_Parent))
             {
@@ -275,7 +288,10 @@ namespace CS2M.Systems
             if (parent != Entity.Null && em.HasBuffer<SubObject>(parent))
             {
                 updated.Add(parent);
-                em.GetBuffer<SubObject>(parent).Add(new SubObject { m_SubObject = e });
+                var children = em.GetBuffer<SubObject>(parent);
+                int i = 0;
+                while (i < children.Length && children[i].m_SubObject != e) i++;
+                if (i == children.Length) children.Add(new SubObject { m_SubObject = e });
             }
             link.m_Parent = parent;
             em.SetComponentData(e, link);

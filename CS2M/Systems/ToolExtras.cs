@@ -40,9 +40,10 @@ namespace CS2M.Systems
         public float[] ColorChannels { get; set; } // Three RGBA colors in channel order.
         public float[] LocalCurve { get; set; } // Four local XYZ control points.
         public LocalNodeDto[] LocalNodes { get; set; }
+        public TrafficEdit Traffic { get; set; }
 
         internal static void Capture(EntityManager em, Entity entity, PrefabTableSystem table,
-            SerializedToolDefinition dto)
+            SerializedToolDefinition dto, NetworkEntityRegistrySystem registry = null)
         {
             ToolExtras data = null;
             if (em.HasBuffer<SubReplacement>(entity))
@@ -98,6 +99,13 @@ namespace CS2M.Systems
                 }
                 (data ??= new ToolExtras()).LocalNodes = nodes;
             }
+            if (registry != null && dto.NetCourse == null && dto.Prefab == null && dto.Flags == 0 &&
+                TrafficTool.IsTool(registry.World.GetExistingSystemManaged<ToolSystem>()?.activeTool?.toolID))
+            {
+                var edit = TrafficRuntime.Capture(registry, entity);
+                if (edit == null) dto.MissingDependency = true;
+                else (data ??= new ToolExtras()).Traffic = edit;
+            }
             dto.Extras = data;
             if (data != null && !data.IsWellFormed()) dto.MissingDependency = true;
         }
@@ -115,6 +123,9 @@ namespace CS2M.Systems
 
         internal bool IsWellFormed()
         {
+            if (Traffic != null)
+                return Replacements == null && Layer == null && ColorChannels == null &&
+                    LocalCurve == null && LocalNodes == null && Traffic.IsWellFormed();
             if (Layer >= (byte)SurfaceLayer.Count || !ValidTuple(ColorChannels) || !ValidTuple(LocalCurve))
                 return false;
             if (LocalNodes != null)
@@ -151,10 +162,12 @@ namespace CS2M.Systems
             return table != null && table.TryResolvePrefab(key, out prefab) && IsTree(table.World.EntityManager, prefab);
         }
 
-        internal static bool CanResolve(ToolExtras data, PrefabTableSystem table)
+        internal static bool CanResolve(ToolExtras data, PrefabTableSystem table,
+            NetworkEntityRegistrySystem registry = null)
         {
             if (data == null) return true;
             if (!data.IsWellFormed()) return false;
+            if (data.Traffic != null) return registry != null && TrafficRuntime.CanResolve(registry, data.Traffic);
             if (data.Replacements == null || data.Replacements.Length == 0) return true;
             if (table == null) return false;
             foreach (var item in data.Replacements)
@@ -162,10 +175,16 @@ namespace CS2M.Systems
             return true;
         }
 
-        internal static void Spawn(EntityManager em, Entity entity, PrefabTableSystem table, ToolExtras data)
+        internal static void Spawn(EntityManager em, Entity entity, PrefabTableSystem table, ToolExtras data,
+            NetworkEntityRegistrySystem registry = null)
         {
             if (data == null) return;
             if (!data.IsWellFormed()) throw new InvalidDataException("Invalid tool component data.");
+            if (data.Traffic != null)
+            {
+                TrafficRuntime.Spawn(registry, entity, data.Traffic);
+                return;
+            }
             if (data.Replacements != null)
             {
                 // Resolve before changing the archetype. Never copy a sender's Entity handle.

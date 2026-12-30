@@ -26,11 +26,10 @@ namespace CS2M
 
         internal static void InstallToolAdapters()
         {
-            // Resolve optional tools after the playset has finished loading.
-            var harmony = new Harmony(HarmonyPatchID);
-            Injections.MoveItPatches.Install(harmony);
-            Injections.TreeControllerPatches.Install(harmony);
-            Injections.AnarchyPatches.Install(harmony);
+            // Report only adapters that bound their local methods successfully.
+            // The same plugin can load with different patch results on two peers.
+            ModSupport.Instance.InstallTools(new Harmony(HarmonyPatchID));
+            Log.Info("[ModSync] Active adapters: " + string.Join(", ", ModSupport.Instance.RequiredModsForSync));
         }
 
         /// <summary>
@@ -81,6 +80,7 @@ namespace CS2M
             // Patch methods
             var harmony = new Harmony(HarmonyPatchID);
             harmony.PatchAll(Assembly.GetExecutingAssembly());
+            Injections.AssetImportPatches.Install(harmony);
 
             // Set up systems
             World world = World.DefaultGameObjectInjectionWorld;
@@ -111,6 +111,7 @@ namespace CS2M
         {
             TestPipeServer.StopIfRunning();
             NetworkInterface.Instance.StopServer();
+            Injections.AssetImportPatches.Uninstall();
             new Harmony(HarmonyPatchID).UnpatchAll(HarmonyPatchID);
 
             ModSupport.Instance.DestroyConnections();

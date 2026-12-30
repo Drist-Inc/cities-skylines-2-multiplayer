@@ -22,6 +22,7 @@ namespace CS2M.Systems
             internal string Tool;
             internal int Frame;
             internal long Revision;
+            internal Dictionary<Entity, Transform> Expected;
             internal readonly Dictionary<Entity, SerializedToolDefinition> Before = new();
             internal readonly Dictionary<ulong, EntityNetIdBinding> References = new();
         }
@@ -34,6 +35,44 @@ namespace CS2M.Systems
         // Do not block the remote queue indefinitely in that case.
         internal static bool Previewing => _active != null && _toolFrame - _active.Frame <= 1;
 
+        // The tool changes live entities during a drag. Render the current
+        // poses after its jobs have run, without collecting a journal entry.
+        internal static void Preview(EntityManager manager, ToolPreviewBatch preview)
+        {
+            var gesture = _active;
+            if (!Previewing || !gesture.Action.TryGetTarget(out _)) return;
+            foreach (var pair in gesture.Before)
+            {
+                if (preview.Full) break;
+                var entity = pair.Key;
+                if (!Live(manager, entity)) continue;
+                var original = pair.Value;
+                if (original.Move.Kind == MovedKind.Edge)
+                {
+                    if (!manager.HasComponent<Curve>(entity)) continue;
+                    var curve = manager.GetComponentData<Curve>(entity);
+#if CS2M_TEST_FAULTS
+                    CS2M.Helpers.TestPipeServer.ApplyTestDrag(entity, ref curve);
+#endif
+                    if (CurveChanged(Bezier(original.NetCourse), curve.m_Bezier))
+                        preview.MovingCurve(manager, entity, curve.m_Bezier);
+                }
+                else if (original.Move.Kind == MovedKind.Object)
+                {
+                    if (!manager.HasComponent<Transform>(entity)) continue;
+                    var pose = gesture.Expected != null && gesture.Expected.TryGetValue(entity, out var expected)
+                        ? expected : manager.GetComponentData<Transform>(entity);
+                    if (!pose.m_Position.Equals(Position(original.ObjectDef)) ||
+                        !pose.m_Rotation.value.Equals(Rotation(original.ObjectDef).value))
+                        preview.MovingObject(manager, entity, pose);
+                }
+                else preview.AddTarget(manager, entity, false);
+            }
+        }
+
+        internal static bool CurveChanged(Colossal.Mathematics.Bezier4x3 a, Colossal.Mathematics.Bezier4x3 b) =>
+            !a.a.Equals(b.a) || !a.b.Equals(b.b) || !a.c.Equals(b.c) || !a.d.Equals(b.d);
+
         internal static bool Continue(object action)
         {
             if (_active == null || !_active.Action.TryGetTarget(out var old) || !ReferenceEquals(action, old)) return false;
@@ -45,6 +84,66 @@ namespace CS2M.Systems
         {
             _active = null;
             Finished.Clear();
+        }
+
+        // Only a call that supplies both identities and final poses starts a
+        // gesture. Idle input cannot reserve the remote queue. A keyboard edit
+        // and a drag use the same path and settle on the first quiet PostTool.
+        internal static void Observe(object tool, Dictionary<Entity, Transform> targets)
+        {
+            if (targets == null || targets.Count == 0) return;
+            try
+            {
+                if (_active?.Expected != null)
+                {
+                    if (!_active.Action.TryGetTarget(out var previous) || !ReferenceEquals(previous, tool))
+                        FinishObserved();
+                    else
+                    {
+                        bool extend = false;
+                        foreach (var target in targets.Keys)
+                            if (!_active.Before.ContainsKey(target)) { extend = true; break; }
+                        if (extend)
+                        {
+                            var registry = World.DefaultGameObjectInjectionWorld.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+                            if (!AddTargets(_active, registry, targets.Keys, true)) return;
+                        }
+                        if (UpdateExpected(_active.Expected, targets)) _active.Frame = _toolFrame;
+                        return;
+                    }
+                }
+                if (Previewing) return;
+                Begin(tool, targets.Keys, "Transform", includeChildren: true);
+                if (_active == null) return;
+                foreach (var e in targets.Keys)
+                    if (!_active.Before.ContainsKey(e)) { _active = null; return; }
+                _active.Expected = targets;
+            }
+            catch (Exception ex) { Warn(ex.GetBaseException().Message); }
+        }
+
+        internal static bool UpdateExpected(Dictionary<Entity, Transform> expected,
+            Dictionary<Entity, Transform> next)
+        {
+            bool changed = false;
+            foreach (var pair in next)
+            {
+                if (expected.TryGetValue(pair.Key, out var previous) &&
+                    previous.m_Position.Equals(pair.Value.m_Position) &&
+                    previous.m_Rotation.value.Equals(pair.Value.m_Rotation.value)) continue;
+                expected[pair.Key] = pair.Value;
+                changed = true;
+            }
+            return changed;
+        }
+
+        private static void FinishObserved()
+        {
+            var gesture = _active;
+            _active = null;
+            if (gesture?.Expected == null) return;
+            try { Finish(gesture); }
+            catch (Exception ex) { Warn(ex.GetBaseException().Message); }
         }
 
         private static bool Live(EntityManager em, Entity entity) => entity != Entity.Null && em.Exists(entity) &&
@@ -62,16 +161,41 @@ namespace CS2M.Systems
             if (id == 0 || gesture.References.ContainsKey(id)) return;
             var em = registry.EntityManager;
             bool network = em.HasComponent<Edge>(entity) || em.HasComponent<Node>(entity);
-            var witness = network ? RoadWitness.Capture(registry, entity) : null;
+            var witness = network ? registry.CaptureRoadWitness(entity, movement: true) : null;
             gesture.References.Add(id, new EntityNetIdBinding
             {
                 NetId = id, CanonicalKey = registry.GetCanonicalKey(entity), Witness = witness,
-                Detail = witness == null ? registry.SelectionDetail(entity) : null
+                Detail = network ? null : registry.SelectionDetail(entity)
             });
         }
 
-        internal static void Begin(object action, IEnumerable<Entity> entities, string tool)
+        // Freeze the conflict boundary before the first preview write. A prior
+        // failed replay still holds the ACK. The host checks every fresh proof.
+        internal static long CaptureRevision(ConstructionReceiver stream) =>
+            stream.FailedRevision != 0 && stream.CanCompare(stream.ProcessedThrough)
+                ? stream.ProcessedThrough : stream.AppliedThrough;
+
+        // Only a committed host action carries the absolute replacement pose.
+        // Endpoints and other dependencies outside its write set stay strict.
+        internal static bool MatchesRoad(ToolActionCommand cmd, EntityNetIdBinding reference, string actualKey,
+            RoadWitness actual, bool clientReplay, out RoadWitness.Difference difference)
         {
+            difference = RoadWitness.Compare(reference.Witness, actual);
+            if (difference is RoadWitness.Difference.Invalid or RoadWitness.Difference.Context) return false;
+            if (difference == RoadWitness.Difference.None)
+                return ToolBindingMatcher.Equivalent(reference.CanonicalKey, actualKey);
+            // The canonical key also contains position and direction. The movement
+            // digest independently proves the binding, prefab and topology.
+            return !string.IsNullOrWhiteSpace(actualKey) && !string.IsNullOrWhiteSpace(reference.CanonicalKey) &&
+                clientReplay && cmd.Revision > 0 &&
+                cmd.AwaitHost && cmd.EditKind == DirectEditKind.Transform &&
+                cmd.Definitions.Exists(d => d.OriginalNetId == reference.NetId &&
+                    d.Move?.Kind is MovedKind.Edge or MovedKind.Node);
+        }
+
+        internal static void Begin(object action, IEnumerable<Entity> entities, string tool, bool includeChildren = false)
+        {
+            if (_active?.Expected != null) FinishObserved();
             _active = null;
             var network = NetworkInterface.Instance;
             var local = network.LocalPlayer;
@@ -82,28 +206,47 @@ namespace CS2M.Systems
                 Action = new WeakReference<object>(action),
                 Tool = tool,
                 Frame = _toolFrame,
-                Revision = local.PlayerType == PlayerType.CLIENT ? local.Construction.AppliedThrough : network.Journal.Revision
+                Revision = local.PlayerType == PlayerType.CLIENT ? CaptureRevision(local.Construction) : network.Journal.Revision
             };
+            if (AddTargets(gesture, registry, entities, includeChildren)) _active = gesture;
+        }
+
+        private static bool AddTargets(Gesture gesture, NetworkEntityRegistrySystem registry,
+            IEnumerable<Entity> entities, bool includeChildren)
+        {
             var em = registry.EntityManager;
             var targets = new HashSet<Entity>();
-            foreach (var e in entities)
+            var pending = new Queue<Entity>(entities);
+            while (pending.Count != 0)
             {
-                if (!Live(em, e)) continue;
-                targets.Add(e);
+                var e = pending.Dequeue();
+                if (gesture.Before.ContainsKey(e) || !Live(em, e) || !targets.Add(e)) continue;
+                if (includeChildren)
+                {
+                    if (em.HasBuffer<SubObject>(e))
+                        foreach (var item in em.GetBuffer<SubObject>(e, true)) pending.Enqueue(item.m_SubObject);
+                    if (em.HasBuffer<SubNet>(e))
+                        foreach (var item in em.GetBuffer<SubNet>(e, true)) pending.Enqueue(item.m_SubNet);
+                    if (em.HasBuffer<Game.Areas.SubArea>(e))
+                        foreach (var item in em.GetBuffer<Game.Areas.SubArea>(e, true)) pending.Enqueue(item.m_Area);
+                    if (em.HasBuffer<Game.Buildings.InstalledUpgrade>(e))
+                        foreach (var item in em.GetBuffer<Game.Buildings.InstalledUpgrade>(e, true)) pending.Enqueue(item.m_Upgrade);
+                }
                 if (em.HasComponent<Node>(e) && em.HasBuffer<ConnectedEdge>(e))
                 {
                     var edges = em.GetBuffer<ConnectedEdge>(e, true);
                     for (int i = 0; i < edges.Length; i++) targets.Add(edges[i].m_Edge);
                 }
-                if (targets.Count > DirectEdits.Limit)
+                if (gesture.Before.Count + targets.Count > DirectEdits.Limit || pending.Count > DirectEdits.Limit)
                 {
                     Warn("Selection exceeds the multiplayer limit");
-                    return;
+                    return false;
                 }
             }
 
             foreach (var e in targets)
             {
+                if (gesture.Before.ContainsKey(e)) continue;
                 var old = Read(registry, e);
                 if (old == null) continue;
                 gesture.Before.Add(e, old);
@@ -116,27 +259,64 @@ namespace CS2M.Systems
                 }
                 if (old.AttachedNetId != 0) Remember(gesture, registry, em.GetComponentData<Attached>(e).m_Parent);
             }
-            _active = gesture;
+            return true;
         }
 
         internal static void Capture(object action)
         {
             var gesture = _active;
-            _active = null;
             if (gesture == null || !gesture.Action.TryGetTarget(out var original) || !ReferenceEquals(action, original)) return;
+            _active = null;
+            Finish(gesture);
+        }
+
+        private static void Finish(Gesture gesture)
+        {
             var registry = World.DefaultGameObjectInjectionWorld.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
-            var changed = new List<SerializedToolDefinition>();
-            var refs = new HashSet<ulong>();
-            foreach (var pair in gesture.Before)
+            if (!TryCollect(gesture.Before, e => Read(registry, e), out var changed, out var refs, gesture.Expected))
+            {
+                Warn("Selection changed during movement");
+                return;
+            }
+            if (changed.Count == 0) return;
+            var cmd = ToolSyncState.LocalAction(gesture.Tool, changed, true);
+            cmd.EditKind = DirectEditKind.Transform;
+            cmd.BaseRevision = gesture.Revision;
+            foreach (ulong id in refs)
+                if (gesture.References.TryGetValue(id, out var reference)) cmd.References.Add(reference);
+
+            // The tool may still hold component lookups until PostTool.
+            Finished.Enqueue((gesture, cmd));
+        }
+
+        internal static bool TryCollect(Dictionary<Entity, SerializedToolDefinition> before,
+            Func<Entity, SerializedToolDefinition> read, out List<SerializedToolDefinition> changed,
+            out HashSet<ulong> refs, IReadOnlyDictionary<Entity, Transform> expected = null)
+        {
+            changed = new();
+            refs = new();
+            int matched = 0;
+            bool movedRoot = false;
+            foreach (var pair in before)
             {
                 var old = pair.Value;
-                var current = Read(registry, pair.Key);
-                if (current == null || current.OriginalNetId != old.OriginalNetId || current.Move.Kind != old.Move.Kind)
+                var current = read(pair.Key);
+                if (current == null || current.OriginalNetId != old.OriginalNetId || current.Move.Kind != old.Move.Kind ||
+                    current.NetCourse?.Start.EntityNetId != old.NetCourse?.Start.EntityNetId ||
+                    current.NetCourse?.End.EntityNetId != old.NetCourse?.End.EntityNetId ||
+                    current.AreaNodes?.Count != old.AreaNodes?.Count ||
+                    current.AttachedNetId != 0 && current.AttachedNetId != old.AttachedNetId) return false;
+                bool unchanged = Same(old, current);
+                if (expected != null && expected.TryGetValue(pair.Key, out var pose))
                 {
-                    Warn("Selection changed during movement");
-                    return;
+                    if (current.ObjectDef == null || !Position(current.ObjectDef).Equals(pose.m_Position) ||
+                        !Rotation(current.ObjectDef).value.Equals(pose.m_Rotation.value)) return false;
+                    matched++;
+                    movedRoot |= !unchanged;
                 }
-                if (Same(old, current)) continue;
+                if (unchanged) continue;
+                current.Move.PreviousAttachedNetId = current.AttachedNetId == 0 ? old.AttachedNetId : 0;
+                if (!MatchesAttachment(current, old.AttachedNetId)) return false;
                 changed.Add(current);
                 refs.Add(old.OriginalNetId);
                 if (old.NetCourse != null)
@@ -146,19 +326,13 @@ namespace CS2M.Systems
                 }
                 if (old.AttachedNetId != 0) refs.Add(old.AttachedNetId);
             }
-            if (changed.Count == 0) return;
-            var cmd = ToolSyncState.LocalAction(gesture.Tool, changed, true);
-            cmd.EditKind = DirectEditKind.Transform;
-            cmd.BaseRevision = gesture.Revision;
-            foreach (ulong id in refs)
-                if (gesture.References.TryGetValue(id, out var reference)) cmd.References.Add(reference);
-
-            // Move It still holds component lookups. Defer structural changes until PostTool.
-            Finished.Enqueue((gesture, cmd));
+            // A no-op on a root cannot authorize unrelated changes on its children.
+            return expected == null || matched == expected.Count && (changed.Count == 0 || movedRoot);
         }
 
         internal static void Flush()
         {
+            if (_active?.Expected != null && _active.Frame != _toolFrame) FinishObserved();
             _toolFrame++;
             while (Finished.Count > 0)
             {
@@ -212,10 +386,12 @@ namespace CS2M.Systems
             {
                 var m = d.Move;
                 if (m == null || d.Prefab != null || !Coordinate(m.ElevationX) || !Coordinate(m.ElevationY) ||
-                    (m.ElevationFlags & ~15) != 0 || m.Kind != MovedKind.Object && d.AttachedNetId != 0)
+                    (m.ElevationFlags & ~15) != 0)
                     return "Invalid movement data";
+                ulong parent = m.PreviousAttachedNetId != 0 ? m.PreviousAttachedNetId : d.AttachedNetId;
+                if (!MatchesAttachment(d, parent)) return "Invalid movement attachment";
                 ids.Add(d.OriginalNetId);
-                if (d.AttachedNetId != 0) ids.Add(d.AttachedNetId);
+                if (parent != 0) ids.Add(parent);
                 if (m.Kind == MovedKind.Edge)
                 {
                     var c = d.NetCourse;
@@ -243,7 +419,7 @@ namespace CS2M.Systems
             {
                 if (string.IsNullOrEmpty(reference.Detail) && reference.Witness == null)
                     return "Missing movement identity";
-                ids.Remove(reference.NetId);
+                if (!ids.Remove(reference.NetId)) return "Unexpected movement dependency";
             }
             return ids.Count == 0 ? null : "Unbound movement";
         }

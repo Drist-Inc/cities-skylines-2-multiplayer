@@ -35,6 +35,8 @@
     </ItemGroup>
 
     <ItemGroup>
+        <EmbeddedResource Include="Fixtures\playset-12425800.txt" LogicalName="playset-12425800.txt" />
+        <EmbeddedResource Include="Fixtures\playset-12425800.packages.csv" LogicalName="playset-12425800.packages.csv" />
         <ProjectReference Include="..\CS2M.API\CS2M.API.csproj"/>
         <ProjectReference Include="..\CS2M\CS2M.csproj" Aliases="global,ModAssembly"/>
     </ItemGroup>
@@ -51,6 +53,7 @@
         <Reference Include="Unity.Entities">
         </Reference>
         <Reference Include="Game" />
+        <Reference Include="Colossal.Mathematics" />
         <Reference Include="Unity.Mathematics" />
         <Reference Include="UnityEngine">
         </Reference>

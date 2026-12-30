@@ -242,14 +242,19 @@ namespace CS2M.Test
             }
         }
 
-        [Test]
-        public void ModListsRoundTripInBothHandshakeMessages()
+        internal static MessagePackSerializerOptions HandshakeModel()
         {
             var resolver = CompositeResolver.Create(new IMessagePackFormatter[] { new EmptyGameVersion() },
                 new IFormatterResolver[] { ColossalResolver.Instance, StandardResolver.Instance });
-            var model = MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure()
+            return MessagePackSerializerOptions.Standard.WithResolver(resolver).Configure()
                 .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(WorldTransferCommand).Assembly)
                 .Build();
+        }
+
+        [Test]
+        public void ModListsRoundTripInBothHandshakeMessages()
+        {
+            var model = HandshakeModel();
             CommandBase RoundTrip(CommandBase value) =>
                 MessagePackSerializer.Deserialize<CommandBase>(MessagePackSerializer.Serialize(value, model), model);
             var offer = new PreconditionsCheckCommand { LoadedMods = new() { "Roads" }, Mods = new() };

@@ -4,11 +4,15 @@ CS2M lets players build and manage one city together. The host shares a city sna
 
 [Подключение, синхронизация строительства и восстановление на русском](docs/construction-sync.ru.md)
 
+[Поддерживаемые моды, операции и ограничения для плейсета 12425800](docs/mod-compatibility.ru.md)
+
 ## Install on Windows
 
 **Use the same CS2M 1.4.0 build on the host and every client.** Game versions, required DLCs and required mods must also match.
 
-Before sharing the city, the host checks the client's list of active code mods. Missing requirements block the join and appear in the join menu. All active host `IMod` entries are required except CS2M itself and recognized client-only mods (currently I18NEverywhere). Extra code mods on the client can pass this check. A tool that changes placement rules may let a client attempt a build that the host rejects. CS2M API integrations must match in both directions. The check compares identifiers. It skips file versions, settings and asset-only packs. Use the same gameplay mods and content on all PCs.
+Before sharing the city, the host checks the client's active mods. Missing requirements block the join and appear in the join menu. Use the same gameplay mods and content on all PCs. I18n Everywhere is optional. CS2M integrations must match in both directions. Extra client mods can pass the check, but different placement rules may cause the host to reject a build.
+
+When all players use matching builds from the current source, CS2M also checks code mod versions and module IDs, plus the name, size and ZIP directory hash of each required `.cok` pack. To verify every entry in playset 12425800 offline, run [Check-Playset.ps1](scripts/Check-Playset.ps1) with `-VerifyContent`.
 
 1. Save the host's city to a separate slot and close the game. If upgrading manually, move the old `CS2M` folder outside `Mods`.
 2. Extract the entire `CS2M` folder from `CS2M-1.4.0-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
@@ -43,7 +47,7 @@ The host orders edits from supported tools in the construction journal. A comman
 | Tree Controller 1.7.6 | Species, age and decoration of up to 128 existing trees per edit. No whole-map edits or conversions between trees and bushes. |
 | Anarchy 1.8.1 | Prevent override and transform lock on one selected object. Brush operations are outside this handler. |
 
-These are optional integrations. Test the listed actions on both peers before using them on an important city. Other tools can reuse the same operations through an adapter. Custom lane rules, generated road configurations and mod-specific save files need separate support.
+The [mod compatibility list in Russian](docs/mod-compatibility.ru.md) covers all 10 integrations in the current source, including Traffic, Road Builder and Traffic Marking Painter. It also lists standard tools, local features, simulation mods and content packs. The table above describes the published 1.4.0 release. Test each action on both peers before using it on an important city.
 
 ### Map transfer
 

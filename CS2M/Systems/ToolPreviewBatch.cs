@@ -62,6 +62,15 @@ namespace CS2M.Systems
             float3 c = default, float3 d = default)
         {
             if (Full || !math.isfinite(width) || !Valid(a) || !Valid(b) || !Valid(c) || !Valid(d)) return;
+            // Some tools describe a selected node as a zero-length course.
+            // The overlay skips these strokes, so send the footprint instead.
+            if ((kind == 3 && math.distancesq(a.xz, d.xz) < .01f) ||
+                (kind == 2 && math.distancesq(a.xz, b.xz) < .001f))
+            {
+                kind = 1;
+                width *= .5f;
+                b = c = d = default;
+            }
             int i = Count++ * Stride;
             _items[i] = deleting ? -kind : kind;
             _items[i + 1] = math.clamp(width, 0.1f, 2048f);
@@ -83,6 +92,18 @@ namespace CS2M.Systems
         internal void Line(float3 a, float3 b, float width, bool deleting) => Add(2, deleting, width, a, b);
         internal void Curve(Bezier4x3 curve, float width, bool deleting) =>
             Add(3, deleting, width, curve.a, curve.b, curve.c, curve.d);
+        internal void MovingCurve(EntityManager manager, Entity entity, Bezier4x3 curve)
+        {
+            var prefab = manager.GetComponentData<Game.Prefabs.PrefabRef>(entity).m_Prefab;
+            Curve(curve, NetWidth(manager, entity, manager.Exists(prefab) ? prefab : Entity.Null), false);
+        }
+
+        internal void MovingObject(EntityManager manager, Entity entity, Game.Objects.Transform pose)
+        {
+            var prefab = manager.GetComponentData<Game.Prefabs.PrefabRef>(entity).m_Prefab;
+            AddObject(manager, manager.Exists(prefab) ? prefab : Entity.Null, pose.m_Position, pose.m_Rotation, false);
+        }
+
         internal void Lot(float3 center, float yaw, float width, float depth, bool deleting) =>
             Add(4, deleting, width, center, new float3(math.atan2(math.sin(yaw), math.cos(yaw)),
                 math.clamp(depth, 0.1f, 2048f), 0));

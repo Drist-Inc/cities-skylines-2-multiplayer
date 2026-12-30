@@ -14,14 +14,17 @@ const el = React.createElement;
 function fixture(menu) {
     const state = {modSupport: [], PlayerStatus: "INACTIVE", JoinErrorMessage: [], SavedServers: [],
         UpdateState: "disabled", AvailableVersion: "", UpdaterMissing: false};
-    const ui = {state, buttons: []};
+    const ui = {state, buttons: [], tabs: []};
     const passthrough = ({children}) => children;
     const modules = {
         "react": React,
         "react/jsx-runtime": require("react/jsx-runtime"),
         "../../mod.json": {default: require("../mod.json")},
         "cs2/api": {
-            bindValue: (_, name) => name,
+            bindValue: (_, name, fallback) => {
+                state[name] ??= fallback;
+                return name;
+            },
             useValue: name => state[name],
             trigger: (_, name, ...args) => { ui.trigger = name; ui.args = args; }
         },
@@ -43,8 +46,18 @@ function fixture(menu) {
         })[name] || passthrough},
         "cs2/input": {FocusBoundary: passthrough, NavigationScope: passthrough},
         "./saved-servers.module.scss": {default: {}},
+        "./compatibility.module.scss": {default: {}},
+        "./marker-settings.module.scss": {default: {}},
         "./host-recovery.module.scss": {default: {}},
-        "cs2/ui": {Scrollable: passthrough, Button: ({disabled, onSelect, children}) => {
+        "cs2/ui": {Scrollable: passthrough, Button: ({disabled, onSelect, children, role, "aria-checked": checked, "aria-pressed": pressed}) => {
+            if (role === "switch") {
+                ui.toggle = {checked, select: disabled ? null : onSelect};
+                return children;
+            }
+            if (pressed !== undefined) {
+                ui.tabs.push({pressed, select: onSelect});
+                return children;
+            }
             ui.buttons.push(disabled ? null : onSelect);
             return children;
         }}, "cs2/l10n": {
@@ -65,12 +78,17 @@ function fixture(menu) {
         vm.runInNewContext(outputText, {exports, require: name => modules[name]}, {filename: file});
         return exports;
     }
+    // Keep only the selected tab between static renders of the same menu.
+    modules.react = {...React, useState: initial => [ui.tab ?? initial, value => { ui.tab = value; }]};
+    modules["./compatibility"] = load("screens/compatibility.tsx");
+    modules.react = React;
     modules["./saved-servers"] = load("screens/saved-servers.tsx");
     modules["./mod-updates"] = load("screens/mod-updates.tsx");
     modules["../screens/join-game-menu"] = load("screens/join-game-menu.tsx");
     modules["../screens/host-game-menu"] = load("screens/host-game-menu.tsx");
     ui.settings = status => {
         ui.buttons.length = 0;
+        ui.toggle = null;
         state.PlayerStatus = status;
         state.Username = "Alex";
         const screen = modules["../screens/" + menu + "-game-menu"];
@@ -92,6 +110,7 @@ function fixture(menu) {
     const Native = () => "native";
     ui.render = (slot, visible, scoped = true) => {
         ui.buttons.length = 0;
+        ui.tabs.length = 0;
         ui.selectFooter = null;
         ui.trigger = null;
         state.JoinMenuVisible = menu === "join" && visible;
@@ -191,7 +210,74 @@ test("saved profiles expose only their address and login and connect without ref
     assert.equal(fixture("host").settings("INACTIVE").includes("Servers."), false);
 });
 
+test("only the host can allow different mod versions before and during play", () => {
+    const host = fixture("host");
+    const join = fixture("join");
+    for (const status of ["INACTIVE", "PLAYING"]) {
+        assert.doesNotMatch(join.settings(status), /AllowDifferentModVersions/);
+        assert.equal(join.toggle, null);
+        assert.match(host.settings(status), /AllowDifferentModVersions.*AllowDifferentModVersions\.Hint/);
+        assert.equal(host.toggle.checked, false);
+        host.toggle.select();
+        assert.equal(host.trigger, "setAllowDifferentModVersions");
+        assert.deepEqual(host.args, [true]);
+        host.settings(status);
+        assert.equal(host.toggle.checked, false);
+        host.state.allowDifferentModVersions = true;
+        host.settings(status);
+        assert.equal(host.toggle.checked, true);
+        host.toggle.select();
+        assert.equal(host.trigger, "setAllowDifferentModVersions");
+        assert.deepEqual(host.args, [false]);
+        host.state.allowDifferentModVersions = false;
+    }
+});
+
+test("compatibility labels and fallback messages exist in each language", () => {
+    const dir = path.join(__dirname, "../../lang");
+    const keys = ["Tab.Mod", "Tab.Content", "Tab.DLC", "Empty", "Inactive"].map(s => "." + s);
+    for (const status of ["Synced", "Standard", "Local", "Simulation", "Content", "Unknown", "Unsupported"]) {
+        keys.push("[" + status + "]", ".Hint." + status);
+    }
+    for (const file of fs.readdirSync(dir).filter(name => name.endsWith(".json"))) {
+        const locale = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
+        assert.ok(locale["CS2M.UI.AllowDifferentModVersions"]?.trim(), file);
+        assert.ok(locale["CS2M.UI.AllowDifferentModVersions.Hint"]?.trim(), file);
+        for (const key of keys) {
+            assert.ok(locale["CS2M.UI.Compatibility" + key]?.trim(), file + " " + key);
+        }
+    }
+});
+
 for (const menu of ["host", "join"]) {
+    test(menu + " groups compatibility rows without replacing the native footer", () => {
+        const ui = fixture(menu);
+        ui.state.modSupport = [
+            {name: "Inactive", category: "Mod", support: "Standard", installed: false},
+            {name: "City Pack", category: "Content", support: "Content", installed: true},
+            {name: "Move It", category: "Mod", support: "Synced", version: "0.5.16", detail: "CS2M.UI.ModDetail.MoveIt"},
+            {name: "Broken", category: "Mod", support: "Unsupported"},
+            {name: "Other version", category: "Mod", support: "Unknown", client_side: true, detail: "stale.detail"},
+            {name: "DLC: Radio", support: "Supported", client_side: true}
+        ];
+        const show = () => ui.render(0, true);
+        const mods = show();
+        assert.deepEqual(ui.tabs.map(t => t.pressed), [true, false, false]);
+        assert.match(mods, /Move It.*0\.5\.16.*Compatibility\[Synced\].*CS2M.UI.ModDetail.MoveIt/);
+        assert.match(mods, /Broken.*Compatibility.Hint.Unsupported.*Inactive.*Compatibility.Inactive/);
+        assert.match(mods, /Other version.*Compatibility.Hint.Unknown/);
+        assert.doesNotMatch(mods, /City Pack|Radio|stale\.detail/);
+        ui.tabs[1].select();
+        const packs = show();
+        assert.match(packs, /City Pack.*Compatibility\[Content\]/);
+        assert.doesNotMatch(packs, /Move It|Radio/);
+        ui.tabs[2].select();
+        assert.match(show(), /Radio.*Compatibility\[Local\]/);
+        ui.state.modSupport = [];
+        assert.match(show(), /Compatibility.Empty.*<button>/);
+        ui.selectFooter();
+        assert.equal(ui.trigger, menu === "host" ? "HostGame" : "JoinGame");
+    });
     test(menu + " shows update checks above markers and blocks staging without the helper", () => {
         const ui = fixture(menu);
         assert.doesNotMatch(ui.settings("INACTIVE"), /Update\./);

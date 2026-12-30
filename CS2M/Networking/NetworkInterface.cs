@@ -9,6 +9,7 @@ using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.Internal;
 using CS2M.Helpers;
+using CS2M.Mods;
 using CS2M.Systems;
 using LiteNetLib;
 using Unity.Entities;
@@ -206,12 +207,36 @@ namespace CS2M.Networking
                     if (!Active()) return;
                     var world = World.DefaultGameObjectInjectionWorld;
                     var helper = world.GetOrCreateSystemManaged<SaveLoadHelper>();
-                    var stream = await helper.SaveGame(WorldDownload.BlockSize,
-                        () => upload.MarkSnapshotWritten(Journal.Revision), upload.Stopped);
-                    if (!Active()) return;
+                    // Capture on the game thread while road geometry is in its
+                    // normal form. Inside the serializer it can be transient.
+                    byte[] documents = null;
+                    long? documentRevision = null;
+                    void Prepare()
+                    {
+                        documentRevision = ModDocuments.RequiredSchemas.Any() ? Journal.Revision : (long?)null;
+                        documents = ModDocumentSnapshot.Capture();
+                    }
+                    SlicedPacketStream stream;
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        bool captured = false;
+                        stream = await helper.SaveGame(WorldDownload.BlockSize, () =>
+                        {
+                            captured = upload.MarkSnapshotWritten(Journal.Revision, documentRevision);
+                        }, upload.Stopped, Prepare);
+                        if (!Active())
+                        {
+                            stream.Clear();
+                            return;
+                        }
+                        if (captured) break;
+                        stream.Clear();
+                        if (attempt >= 2) throw new InvalidOperationException("City changed during document capture");
+                    }
 
                     HostRecovery.Snapshot(stream, upload.SnapshotRevision);
-                    var blocks = stream.GetSlices();
+                    var blocks = WorldDownload.WithDocuments(stream.GetSlices(), documents);
+                    int transferBytes = checked((int)stream.Length + documents.Length);
                     bool patches = WorldUpload.UseFramePatches(player.NetPeer.Address);
                     var city = WorldCacheFiles.CityKey(Game.PSI.Telemetry.GetCurrentSession());
                     var key = WorldCacheFiles.HostKey(city, player.Username);
@@ -222,12 +247,12 @@ namespace CS2M.Networking
                     string source = previous == null ? "none" : "memory";
                     var manifest = await Task.Run(() =>
                     {
-                        if (patches && key != null && previous == null && stream.Length <= WorldSnapshot.Limit)
+                        if (patches && key != null && previous == null && transferBytes <= WorldSnapshot.Limit)
                         {
                             previous = store.Load(key);
                             if (previous != null) source = "disk";
                         }
-                        return upload.Prepare(blocks, checked((int)stream.Length), previous, patches);
+                        return upload.Prepare(blocks, transferBytes, previous, patches, documents.Length);
                     });
                     if (!Active()) return;
                     bool offered = upload.OfferTcp(manifest, player.NetPeer.Address, LocalPlayer.LocalPort, blocks);

@@ -24,12 +24,14 @@ namespace CS2M.Networking
         private WorldDownloadCache _cache;
         private System.Threading.Tasks.Task<WorldDownload> _opening;
         private WorldDownload _download;
+        private int _documentBytes;
         private byte[] _tcpToken;
         private WorldTransferCommand _deltaOffer;
         private WorldTransferCommand _cityOffer;
         private byte[] _downloadCity;
         private TcpWorldReceiver _tcp;
         internal int LocalPort => _networkManager?.LocalPort ?? 0;
+        internal bool AllowDifferentModVersions { get; set; }
         private WorldDownload _partial;
         private string _downloadHost;
         private int _transferId;
@@ -132,6 +134,8 @@ namespace CS2M.Networking
         {
             if (PlayerStatus != PlayerStatus.DIRECT_CONNECT) return false;
 
+            // Some playsets finish loading their optional assemblies after menu preload.
+            Mod.InstallToolAdapters();
             SendToServer(new PreconditionsCheckCommand
             {
                 Username = Username,
@@ -200,21 +204,40 @@ namespace CS2M.Networking
             if (err.HasFlag(PreconditionsUtil.Errors.MOD_LIST_UNAVAILABLE))
                 errors.Add("CS2M.UI.JoinError.MOD_LIST_UNAVAILABLE");
 
-            if (err.HasFlag(PreconditionsUtil.Errors.MODS_MISMATCH))
-            {
-                List<string> clientMods = ModSupport.Instance.RequiredModsForSync;
-                List<string> serverMods = command.Mods ?? new List<string>();
-
-                var clientNotServer = clientMods.Except(serverMods);
-                var serverNotClient = serverMods.Except(clientMods).Union(command.MissingMods ?? new List<string>());
-
-                errors.Add("precondition:MODS_MISMATCH");
-                errors.Add(string.Join(", ", serverNotClient));
-                errors.Add(string.Join(", ", clientNotServer));
-            }
+            if ((err & (PreconditionsUtil.Errors.SYNC_UNAVAILABLE | PreconditionsUtil.Errors.MODS_MISMATCH)) != 0)
+                AppendModErrors(errors, command, ModSupport.Instance.RequiredModsForSync);
 
             _uiSystem?.SetJoinErrors(errors.ToArray());
         }
+
+        internal static void AppendModErrors(List<string> errors, PreconditionsErrorCommand command, List<string> clientMods)
+        {
+            var serverMods = command.Mods ?? new List<string>();
+            bool unavailable = command.Errors.HasFlag(PreconditionsUtil.Errors.SYNC_UNAVAILABLE) ||
+                clientMods.Any(PreconditionsUtil.IsUnavailable) || serverMods.Any(PreconditionsUtil.IsUnavailable);
+            if (unavailable)
+            {
+                errors.Add("precondition:SYNC_UNAVAILABLE");
+                errors.Add(UnavailableNames(serverMods));
+                errors.Add(UnavailableNames(clientMods));
+            }
+
+            if (!command.Errors.HasFlag(PreconditionsUtil.Errors.MODS_MISMATCH)) return;
+            // A failed binding also changes the schema list. Do not present its
+            // internal keys as mods that need to be installed.
+            var missing = command.MissingMods ?? new List<string>();
+            if (unavailable && missing.Count == 0) return;
+            errors.Add("precondition:MODS_MISMATCH");
+            errors.Add(string.Join(", ", unavailable ? missing : serverMods.Except(clientMods).Union(missing)));
+            errors.Add(unavailable ? "" : string.Join(", ", clientMods.Except(serverMods)));
+        }
+
+        private static string UnavailableNames(IEnumerable<string> mods) =>
+            string.Join(", ", mods.Where(PreconditionsUtil.IsUnavailable)
+                .Where(s => s.Length <= ModSupport.UnavailablePrefix.Length + 128)
+                .Select(s => s.Substring(ModSupport.UnavailablePrefix.Length).Trim())
+                .Where(name => name.Length > 0 && name.All(c => char.IsLetterOrDigit(c) || c is ' ' or '.' or '-' or '_'))
+                .Distinct(StringComparer.Ordinal).Take(16));
 
         public bool WaitingToJoin()
         {
@@ -267,6 +290,7 @@ namespace CS2M.Networking
                     if (PlayerStatus != PlayerStatus.DOWNLOADING_MAP) return;
 
                     var manifest = cmd.Manifest ?? throw new System.IO.InvalidDataException("Missing map manifest.");
+                    _documentBytes = WorldDownload.ValidateDocumentLength(manifest.TotalBytes, cmd.BlockIndex);
                     // The manifest and construction commands share the ordered gameplay
                     // channel. Preserve edits arriving after the snapshot.
                     ToolSyncState.Reset(preserveHistory: Review.HasSession);
@@ -409,12 +433,12 @@ namespace CS2M.Networking
             if (!_download.Complete) return;
             Log.Info($"[WorldTransfer] #{_transferId} verified {_download.TotalBytes} bytes " +
                      $"({_wireBytes} bytes transferred) in {_downloadClock.ElapsedMilliseconds}ms.");
-            var stream = _download.ToStream();
+            var stream = _download.ToStream(_documentBytes, out var documents);
             _download = null;
-            LoadingMap(stream, _transferId);
+            LoadingMap(stream, _transferId, documents);
         }
 
-        private void LoadingMap(SlicedPacketStream stream, int transferId)
+        private void LoadingMap(SlicedPacketStream stream, int transferId, byte[] documents)
         {
             PlayerStatus = PlayerStatus.LOADING_MAP;
             var connection = _networkManager;
@@ -431,7 +455,13 @@ namespace CS2M.Networking
                 {
                     var helper = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<SaveLoadHelper>();
                     using var loading = Injections.ClientMapLoading.Begin();
-                    success = helper != null && await helper.LoadGame(stream);
+                    var snapshot = ModDocumentSnapshot.Prepare(documents);
+                    if (helper != null && await helper.LoadGame(stream) && connection == _networkManager &&
+                        transferId == _transferId && PlayerStatus == PlayerStatus.LOADING_MAP)
+                    {
+                        snapshot.Restore();
+                        success = true;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -485,6 +515,8 @@ namespace CS2M.Networking
                 return false;
             }
 
+            // Resolve the same set of loaded extensions as the joining peer.
+            Mod.InstallToolAdapters();
             _retry.Reset();
             _clientConfig = null;
             _networkManager = new NetworkManager();
@@ -542,6 +574,7 @@ namespace CS2M.Networking
             _tcpToken = null;
             _deltaOffer = null;
             _cityOffer = null;
+            _documentBytes = 0;
             _opening = null;
             Construction.Reset(0);
             JoinEdits.Begin(0, 0);
@@ -723,6 +756,7 @@ namespace CS2M.Networking
 
         public void PlayerTypeChanged(PlayerType oldPlayerType, PlayerType newPlayerType)
         {
+            if (newPlayerType != PlayerType.SERVER) AllowDifferentModVersions = false;
             Log.Debug($"LocalPlayer: changed player type from {oldPlayerType} to {newPlayerType}");
             Command.CurrentRole = newPlayerType switch
             {

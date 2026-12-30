@@ -168,10 +168,23 @@ async function recovery() {
  out({repairedMs:repaired})
  await verify('repaired bindings')
 }
+// Panel commands are not counted in the construction revision. Poll reads only,
+// never resend a write or run the simulation to initialize tax limits.
+async function checkTax(expected) {
+ const deadline=Date.now()+5000
+ let tax
+ do {
+   tax=await both('test_tax')
+   if(tax.every(t=>t.ok && t.rate===expected)) return tax
+   await sleep(75)
+ } while(Date.now()<deadline)
+ throw Error('expected tax '+expected+' on both peers, got '+JSON.stringify(tax))
+}
 async function reconnect(interrupt) {
  const old = await c('status')
  const start = Date.now()
- const rate = (await h('test_tax')).rate===14 ? 12 : 14
+ const initial = await edit(h,'test_tax')
+ const rate = initial.rate===14 ? 12 : 14
  assert.ok((await c('test_timeout')).ok)
  let last='',changed=false
  while (Date.now()-start < 90000) {
@@ -191,11 +204,14 @@ async function reconnect(interrupt) {
    if (p.status==='PLAYING' && p.playerId!==old.playerId && p.joinedCount===2) {
      assert.ok(changed,'load stage not observed')
      await verify('reconnected')
-     const tax=await both('test_tax')
+     const tax=await checkTax(interrupt ? initial.rate : rate)
      out({interrupt,tax})
-     assert.deepEqual(tax[0],tax[1])
      if (!interrupt) {
-       assert.equal(tax[0].rate,rate)
+       const next=rate===14 ? 12 : 14
+       assert.equal((await edit(c,'test_tax '+next)).rate,next)
+       out({fromClient:await checkTax(next)})
+       assert.equal((await edit(h,'test_tax '+rate)).rate,rate)
+       out({fromHost:await checkTax(rate)})
        const [a,b]=await both('nearby -655 90 2 tree')
        assert.equal(a.count,1)
        assert.deepEqual(a,b)

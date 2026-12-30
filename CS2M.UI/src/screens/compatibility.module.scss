@@ -1,0 +1,47 @@
+.header, .tabs, .line {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.header { width: 100%; justify-content: space-between; }
+.title { margin-right: 10rem; font-size: var(--fontSizeL); }
+.tab, .active {
+    font-size: var(--fontSizeS);
+    color: #e2f2ff;
+    padding: 5rem 10rem;
+    margin: 2rem 0 2rem 4rem;
+    background-color: rgba(15, 41, 62, 0.8);
+    border-radius: 4rem;
+    white-space: nowrap;
+}
+.tab:hover { background-color: #315774; }
+.active { background-color: #32688b; color: white; font-weight: bold; }
+
+.row {
+    flex-shrink: 0;
+    min-width: 0;
+    padding: 8rem 12rem;
+    margin: 0 10rem 3rem 0;
+    border-radius: 4rem;
+    background-color: rgba(8, 24, 39, 0.74);
+    color: #eef8ff;
+    font-size: var(--fontSizeS);
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.name { flex: 1 1 170rem; min-width: 0; font-weight: bold; }
+.version, .status {
+    margin-left: 12rem;
+    max-width: 90%;
+    text-align: right;
+}
+.version { color: #bfd5e6; }
+.status { color: #b6dff6; }
+.Synced, .Supported { color: #79ebc8; }
+.Unknown, .KnownWorking { color: #ffda92; }
+.Unsupported { color: #ffad9d; }
+.hint, .inactive { margin-top: 3rem; color: #c4dbe8; }
+.inactive { color: #ffda92; }

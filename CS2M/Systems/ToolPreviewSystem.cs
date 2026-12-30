@@ -7,6 +7,7 @@ using CS2M.Networking;
 using Game;
 using Game.Rendering;
 using Game.Tools;
+using Unity.Entities;
 using Unity.Jobs;
 using Unity.Mathematics;
 using Color = UnityEngine.Color;
@@ -30,6 +31,25 @@ namespace CS2M.Systems
         private ToolSystem _tools;
         private OverlayRenderSystem _overlay;
         private double _sampleAt;
+        private static (ToolBaseSystem tool, int frame, Entity target, float3 center, float radius, bool deleting) _hover;
+
+        internal static void Hover(ToolBaseSystem tool, float3 center, float radius, bool deleting) =>
+            _hover = (tool, UnityEngine.Time.frameCount, Entity.Null, center, radius, deleting);
+
+        internal static void Hover(ToolBaseSystem tool, Entity target, bool deleting) =>
+            _hover = (tool, UnityEngine.Time.frameCount, target, default, 0, deleting);
+
+        private void CaptureHover()
+        {
+#if CS2M_TEST_FAULTS
+            if (_testHover.target != Entity.Null && CaptureTestHover()) return;
+#endif
+            var hover = _hover;
+            if (hover.tool == null || !ReferenceEquals(_tools.activeTool, hover.tool) ||
+                hover.frame != UnityEngine.Time.frameCount || !PlayerCursorSystem.PointerOverWorld) return;
+            if (hover.target != Entity.Null) _preview.AddTarget(EntityManager, hover.target, hover.deleting);
+            else if (hover.radius > 0) _preview.Point(hover.center, hover.radius, hover.deleting);
+        }
 
         protected override void OnCreate()
         {
@@ -45,6 +65,10 @@ namespace CS2M.Systems
 
         protected override void OnDestroy()
         {
+#if CS2M_TEST_FAULTS
+            _testHover = default;
+#endif
+            _hover = default;
             NetworkInterface.Instance.PlayerDisconnectedEvent -= Disconnect;
             base.OnDestroy();
         }
@@ -70,6 +94,9 @@ namespace CS2M.Systems
             {
                 _preview.Reset();
                 _remote.Clear();
+#if CS2M_TEST_FAULTS
+                _testHover = default;
+#endif
                 return;
             }
             double now = Now;
@@ -78,8 +105,11 @@ namespace CS2M.Systems
             {
                 _sampleAt = now + 1d / 30;
                 _preview.Begin();
-                if (_tools.activeTool != null && _tools.applyMode != ApplyMode.Apply)
+                if (net.LocalPlayer.CanEdit && TransformSync.Previewing)
+                    TransformSync.Preview(EntityManager, _preview);
+                else if (net.LocalPlayer.CanEdit && _tools.activeTool != null && _tools.applyMode != ApplyMode.Apply)
                 {
+                    CaptureHover();
                     CaptureDemolition();
                     if (!_preview.Full) CapturePlacement();
                 }
@@ -107,6 +137,41 @@ namespace CS2M.Systems
             }
             foreach (int id in _expired) _remote.Remove(id);
         }
+
+#if CS2M_TEST_FAULTS
+        private (Entity target, float radius, bool deleting, int session, double expires) _testHover;
+
+        internal void TestHover(Entity target, float radius, bool deleting)
+        {
+            _testHover = default;
+            if (target == Entity.Null || !math.isfinite(radius) || radius < 0) return;
+            _testHover = (target, radius, deleting, ToolSyncState.Session, Now + .65);
+        }
+
+        private bool CaptureTestHover()
+        {
+            var hover = _testHover;
+            var entity = hover.target;
+            if (hover.expires <= Now || hover.session != ToolSyncState.Session ||
+                !LiveDemolitionEntity(entity) || EntityManager.HasComponent<Temp>(entity) ||
+                !EntityManager.HasComponent<Game.Objects.Transform>(entity))
+            {
+                _testHover = default;
+                return false;
+            }
+            if (hover.radius == 0) _preview.AddTarget(EntityManager, entity, hover.deleting);
+            else _preview.Point(EntityManager.GetComponentData<Game.Objects.Transform>(entity).m_Position,
+                hover.radius, hover.deleting);
+            return true;
+        }
+
+        internal float[] VisiblePage(int sender)
+        {
+            if (!_remote.TryGetValue(sender, out var remote) || remote.Count == 0) return null;
+            var page = remote.Pages[0];
+            return page.expires > Now ? page.values : null;
+        }
+#endif
 
         private static float3 Read(float[] data, int index) =>
             new(data[index], data[index + 1] + .35f, data[index + 2]);

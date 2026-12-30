@@ -10,10 +10,10 @@ import {InputField} from "../util/input-field";
 import {setVal} from "api";
 import {HostRecovery, restoreStatus} from "./host-recovery";
 import {ModUpdates} from "./mod-updates";
+import {Compatibility} from "./compatibility";
 import {SavedServers} from "./saved-servers";
 
 export const joinMenuVisible = bindValue<boolean>(mod.id, 'JoinMenuVisible');
-export const modSupport = bindValue<Array<any>>(mod.id, 'modSupport');
 
 export const ipAddress = bindValue<string>(mod.id, 'JoinIpAddress');
 export const port = bindValue<number>(mod.id, 'JoinPort');
@@ -64,6 +64,7 @@ export const JoinGameSettings = () => {
                     break;
                 }
                 case "DLCS_MISMATCH":
+                case "SYNC_UNAVAILABLE":
                 case "MODS_MISMATCH": {
                     const err_id = "CS2M.UI.JoinError." + err;
                     message = <LocalizedString id={err_id}/>;
@@ -134,52 +135,19 @@ export const JoinGameSettings = () => {
 export const JoinGameMenu = ({focusKey}: {focusKey: number}) => {
     const SubScreen = getModule('game-ui/menu/components/shared/sub-screen/sub-screen.tsx', 'SubScreen');
     const LoadGameScreenCSS = getModule('game-ui/menu/components/load-game-screen/load-game-screen.module.scss', 'classes');
-    const DetailSection = getModule('game-ui/menu/components/shared/detail-section/detail-section.tsx', 'DetailSection');
     const DetailSectionCSS = getModule('game-ui/menu/components/shared/detail-section/detail-section.module.scss', 'classes');
-    const Field = getModule('game-ui/menu/components/shared/detail-section/detail-section.tsx', 'Field');
     const InputActionConsumer = getModule('game-ui/common/input-events/input-action-consumer.tsx', 'InputActionConsumer');
     const AutoNavigationScope = getModule('game-ui/common/focus/auto-navigation-scope.tsx', 'AutoNavigationScope');
     const SaveListCSS = getModule('game-ui/menu/components/load-game-screen/save-list/save-list.module.scss', 'classes');
     const FooterButton = getModule('game-ui/menu/components/shared/detail-section/detail-section.tsx', 'FooterButton');
 
     let visible: boolean = useValue(joinMenuVisible);
-    const modSupports = useValue(modSupport);
     const status = useValue(playerStatus);
 
     const restoring = useValue(restoreStatus) === "busy";
     let enabled = status == "INACTIVE" && !restoring;
 
     const actions = {};
-
-    let details = [];
-    let detailsTitle;
-    if (restoring) {
-        detailsTitle = <LocalizedString id="CS2M.UI.Recovery.busy"/>;
-    } else {
-        detailsTitle = <LocalizedString id={"CS2M.UI.Compatibility"}/>;
-        for (let support of modSupports) {
-            let support_str = <LocalizedString id={"CS2M.UI.Compatibility[" + support.support + "]"}/>;
-            if (support.client_side) {
-                support_str = <LocalizedString id={"CS2M.UI.ClientSide"}/>;
-            }
-            let color;
-            switch (support.support) {
-                case "Unsupported":
-                    color = "red";
-                    break;
-                case "Supported":
-                    color = "green";
-                    break;
-                case "KnownWorking":
-                    color = "yellow";
-                    break;
-                default:
-                    color = "orange";
-                    break;
-            }
-            details.push(<div style={{color: color}}><Field label={support.name}>{support_str}</Field></div>);
-        }
-    }
 
     let footer = <>
         <FooterButton disabled={!enabled} onSelect={joinGame}><LocalizedString id={"CS2M.UI.JoinGame"}/></FooterButton>
@@ -200,9 +168,7 @@ export const JoinGameMenu = ({focusKey}: {focusKey: number}) => {
                                     <JoinGameSettings></JoinGameSettings>
                                 </div>
                             </div>
-                            <DetailSection title={detailsTitle} className={LoadGameScreenCSS.detail} content={details}
-                                           footer={footer}>
-                            </DetailSection>
+                            <Compatibility className={LoadGameScreenCSS.detail} footer={footer} restoring={restoring}/>
                         </AutoNavigationScope>
                     </div>
                 </InputActionConsumer>

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using CS2M.Helpers;
+using CS2M.Mods;
 
 namespace CS2M.Networking
 {
@@ -227,19 +228,59 @@ namespace CS2M.Networking
             return true;
         }
 
-        public SlicedPacketStream ToStream()
+        // Share every complete block with the save. Only the boundary block
+        // and the small document tail need new buffers. Do not modify the
+        // stream retained by host recovery or blocks retained by the cache.
+        internal static IReadOnlyList<byte[]> WithDocuments(IReadOnlyList<byte[]> save, byte[] documents)
+        {
+            if (documents.Length > ModDocumentSnapshot.Limit || save.Count == 0)
+                throw new InvalidDataException("Invalid document transfer");
+            if (documents.Length == 0) return save;
+            var blocks = new List<byte[]>(save.Count + documents.Length / BlockSize + 1);
+            for (int i = 0; i < save.Count - 1; i++) blocks.Add(save[i]);
+            var last = save[save.Count - 1];
+            var tail = new SlicedPacketStream(BlockSize);
+            tail.Write(last, 0, last.Length);
+            tail.Write(documents, 0, documents.Length);
+            tail.Flush();
+            blocks.AddRange(tail.GetSlices());
+            return blocks;
+        }
+
+        public SlicedPacketStream ToStream() => ToStream(0, out _);
+
+        internal static int ValidateDocumentLength(int totalBytes, int documentBytes)
+        {
+            if (documentBytes < 0 || documentBytes > ModDocumentSnapshot.Limit || documentBytes >= totalBytes)
+                throw new InvalidDataException("Invalid document transfer length");
+            return documentBytes;
+        }
+
+        internal SlicedPacketStream ToStream(int documentBytes, out byte[] documents)
         {
             if (!Complete)
             {
                 throw new InvalidOperationException("The world download is incomplete.");
             }
 
+            ValidateDocumentLength(TotalBytes, documentBytes);
+            int remaining = TotalBytes - documentBytes;
+            documents = new byte[documentBytes];
+            int written = 0;
             var stream = new SlicedPacketStream(BlockSize);
             foreach (byte[] block in _blocks)
             {
-                stream.AppendSlice(block, takeOwnership: true);
+                int saveBytes = Math.Min(remaining, block.Length);
+                if (saveBytes == block.Length) stream.AppendSlice(block, takeOwnership: true);
+                else
+                {
+                    if (saveBytes > 0) stream.Write(block, 0, saveBytes);
+                    Buffer.BlockCopy(block, saveBytes, documents, written, block.Length - saveBytes);
+                    written += block.Length - saveBytes;
+                }
+                remaining -= saveBytes;
             }
-
+            stream.Flush();
             return stream;
         }
 

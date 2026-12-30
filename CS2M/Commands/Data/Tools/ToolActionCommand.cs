@@ -164,7 +164,7 @@ namespace CS2M.Commands.Data.Tools
         public byte A { get; set; }
     }
 
-    public enum DirectEditKind : byte { None, Transform, Tree, ObjectOption }
+    public enum DirectEditKind : byte { None, Transform, Tree, ObjectOption, Property, SubElement, Document }
     public enum MovedKind : byte { Object = 1, Node, Edge, Surface }
 
     public class MoveProperties
@@ -174,6 +174,8 @@ namespace CS2M.Commands.Data.Tools
         public float ElevationX { get; set; }
         public float ElevationY { get; set; }
         public int ElevationFlags { get; set; }
+        // Only a detach has a previous parent distinct from the final AttachedNetId.
+        public ulong PreviousAttachedNetId { get; set; }
     }
 
     public class SerializedToolDefinition
@@ -206,6 +208,9 @@ namespace CS2M.Commands.Data.Tools
         public RouteColorDto RouteColor { get; set; }
         public MoveProperties Move { get; set; }
         public ObjectOptionEdit OptionChange { get; set; }
+        public Mods.PropertyChange Property { get; set; }
+        public Systems.SubElementEdit SubElement { get; set; }
+        public Mods.DocumentChange Document { get; set; }
     }
 
     public enum AreaRemoval : byte { None, District, Park, ParkAndBuildings, Upgrade, TransportLine }

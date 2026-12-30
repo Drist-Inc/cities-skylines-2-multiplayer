@@ -25,6 +25,9 @@ namespace CS2M.Commands.Data.Internal
         public WorldTransferKind Kind { get; set; }
         public int TransferId { get; set; }
         public WorldManifest Manifest { get; set; }
+        // Block: zero-based block index. Manifest: byte length of the optional
+        // document tail. Older manifests have zero here. Adding a key to
+        // WorldManifest would break its fixed MessagePack layout.
         public int BlockIndex { get; set; }
         public bool Compressed { get; set; }
 

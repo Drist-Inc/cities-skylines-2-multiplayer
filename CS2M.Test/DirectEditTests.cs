@@ -1,12 +1,19 @@
 extern alias MsgPack;
+extern alias UnityCore;
+using Transform = Game.Objects.Transform;
+using JobHandle = UnityCore::Unity.Jobs.JobHandle;
+using Entities = UnityCore::Unity.Collections.NativeArray<Unity.Entities.Entity>;
+using Poses = UnityCore::Unity.Collections.NativeArray<Game.Objects.Transform>;
 using System.Collections.Generic;
 using CS2M.API.Commands;
 using CS2M.Commands.Data.Tools;
 using CS2M.Networking;
+using CS2M.Mods;
 using CS2M.Systems;
 using MsgPack::MessagePack;
 using MsgPack::MessagePack.Attributeless;
 using NUnit.Framework;
+using Entity = Unity.Entities.Entity;
 
 namespace CS2M.Test
 {
@@ -24,6 +31,70 @@ namespace CS2M.Test
 
         private static EntityNetIdBinding Link(ulong id) =>
             new() { NetId = id, CanonicalKey = $"target-{id}", Detail = $"selection-{id}" };
+
+        private sealed class ExampleProperty : IObjectProperty
+        {
+            public byte Value = 1;
+            public bool Fail;
+            public bool IsValid(byte[] value) => value.Length == 1 && value[0] <= 3;
+            public byte[] Read(Unity.Entities.EntityManager em, Unity.Entities.Entity target) => new[] { Value };
+            public void Write(Unity.Entities.EntityManager em, Unity.Entities.Entity target, byte[] value) => Store(value);
+            public void Store(byte[] value)
+            {
+                Value = value[0];
+                if (Fail && Value == 2) throw new System.InvalidOperationException();
+            }
+        }
+
+        [Test, NonParallelizable]
+        public void ThirdPartyPropertyIsOrderedVerifiedAndRolledBackOnFailure()
+        {
+            const string schema = "example.newtool.v1";
+            var codec = new ExampleProperty();
+            var change = new PropertyChange { Schema = schema, Before = new byte[] { 1 }, After = new byte[] { 2 } };
+            var cmd = new ToolActionCommand
+            {
+                SenderId = 7, ActionSeq = 10, ToolName = schema, AwaitHost = true, EditKind = DirectEditKind.Property,
+                References = { Link(19) },
+                Definitions = { new() { OriginalNetId = 19, Property = change } }
+            };
+            var guard = new ToolReplayGuard();
+            try
+            {
+                Assert.That(guard.GetRejection(cmd, true), Is.Not.Null);
+                Assert.That(ModChanges.Register("../bad", codec), Is.False);
+                Assert.That(ModChanges.Register(schema, codec), Is.True);
+                Assert.That(ModChanges.Register(schema, new ExampleProperty()), Is.False);
+                Assert.That(ModSupport.Instance.RequiredModsForSync, Does.Contain("property/" + schema));
+                Assert.That(guard.GetRejection(cmd, true), Is.Null);
+                var journal = new ConstructionJournal();
+                var entry = journal.Append(cmd, Encode);
+                var replay = (ToolActionCommand)Decode(entry.Receipt);
+                Assert.That(replay.Revision, Is.EqualTo(1));
+                Assert.That(guard.GetRejection(replay), Is.Null);
+                int updates = 0;
+                string Apply() => ModChanges.ApplyBatch(replay.Definitions,
+                    _ => new[] { codec.Value }, (_, value) => codec.Store(value), _ => updates++);
+                codec.Fail = true;
+                Assert.Throws<System.InvalidOperationException>(() => Apply());
+                Assert.That(codec.Value, Is.EqualTo(1));
+                codec.Fail = false;
+                Assert.That(Apply(), Is.Null);
+                Assert.That(codec.Value, Is.EqualTo(2));
+                Assert.That(Apply(), Is.Not.Null);
+                Assert.That(updates, Is.EqualTo(2));
+                foreach (var invalid in new[] { null, new byte[0], new byte[] { 1 }, new byte[] { 4 },
+                    new byte[ModChanges.MaxBytes + 1] })
+                {
+                    change.After = invalid;
+                    Assert.That(guard.GetRejection(cmd, true), Is.Not.Null);
+                }
+                change.After = new byte[] { 2 };
+                cmd.EditKind = DirectEditKind.None;
+                Assert.That(guard.GetRejection(cmd), Is.Not.Null);
+            }
+            finally { ModChanges.Clear(); }
+        }
 
         private static ToolActionCommand Move()
         {
@@ -74,7 +145,104 @@ namespace CS2M.Test
             };
         }
 
+        private sealed class UnknownEditor
+        {
+            public Entity Hovered => throw new System.InvalidOperationException();
+            public void A(Entity target, Transform pose) { }
+            public void B(Entity[] targets, Transform[] poses) { }
+            public JobHandle C(JobHandle dependency, Entities targets, Poses poses, int extra) => dependency;
+            public JobHandle WrongOrder(JobHandle dependency, Poses poses, Entities targets) => dependency;
+            public void Incomplete(Entity[] targets) { }
+            public static void Static(Entity target, Transform pose) { }
+            public bool Query(Entity target, Transform pose) => false;
+        }
+
+        [TestCase("A", true)]
+        [TestCase("B", true)]
+        [TestCase("C", true)]
+        [TestCase("WrongOrder", false)]
+        [TestCase("Incomplete", false)]
+        [TestCase("Static", false)]
+        [TestCase("Query", false)]
+        [TestCase("get_Hovered", false)]
+        public void DetectMovementByArgumentsWithoutReadingToolState(string method, bool expected)
+        {
+            var prefix = ToolSelection.MovementPrefix(typeof(UnknownEditor).GetMethod(method));
+            Assert.That(prefix != null, Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void UnknownToolUsesOnlyRequestedTargetsAndTheLatestPose()
+        {
+            var a = new Entity { Index = 8, Version = 1 };
+            var b = new Entity { Index = 8, Version = 2 };
+            var pose = new Transform(new Unity.Mathematics.float3(1, 2, 3), Unity.Mathematics.quaternion.identity);
+            var expected = ToolSelection.Pair(new[] { a }, new[] { pose });
+            Assert.That(expected.Keys, Is.EquivalentTo(new[] { a }));
+            Assert.That(TransformSync.UpdateExpected(expected, ToolSelection.Pair(new[] { a }, new[] { pose })), Is.False);
+            pose.m_Position.x += 1;
+            Assert.That(TransformSync.UpdateExpected(expected, ToolSelection.Pair(new[] { a }, new[] { pose })), Is.True);
+            SerializedToolDefinition Object(ulong id, float x) => new()
+            {
+                OriginalNetId = id,
+                Move = new MoveProperties { Kind = MovedKind.Object },
+                ObjectDef = new ObjectDefinitionDto { PosX = x, PosY = 2, PosZ = 3, RotW = 1 }
+            };
+            var before = new Dictionary<Entity, SerializedToolDefinition> { [a] = Object(1, 1) };
+            Assert.That(TransformSync.TryCollect(before, _ => Object(1, 2), out var changed, out _, expected), Is.True);
+            Assert.That(changed, Has.Count.EqualTo(1));
+            Assert.That(TransformSync.TryCollect(before, _ => Object(1, 4), out _, out _, expected), Is.False);
+            Assert.That(TransformSync.TryCollect(before, _ => null, out _, out _, expected), Is.False);
+            before[a] = Object(1, 2);
+            before[b] = Object(2, 1);
+            Assert.That(TransformSync.TryCollect(before, e => e == a ? Object(1, 2) : Object(2, 3),
+                out _, out _, expected), Is.False, "Unchanged target cannot claim a background change");
+            Assert.That(ToolSelection.Pair(new[] { a, b }, new[] { pose, pose }), Has.Count.EqualTo(2));
+            Assert.That(ToolSelection.Pair(new[] { a, a }, new[] { pose, pose }), Is.Null);
+            Assert.That(ToolSelection.Pair(new[] { Entity.Null }, new[] { pose }), Is.Null);
+            Assert.That(ToolSelection.Pair(new[] { a }, new Transform[0]), Is.Null);
+            Assert.That(ToolSelection.Pair(new Entity[0], new Transform[0]), Is.Null);
+            Assert.That(ToolSelection.Pair(new Entity[DirectEdits.Limit + 1], new Transform[DirectEdits.Limit + 1]), Is.Null);
+        }
+
+        [Test]
+        public void UnknownEditorSendsOnlyFinalChangesWithDependenciesAndNoLocalHandles()
+        {
+            var original = Move();
+            var result = (ToolActionCommand)Decode(Encode(original));
+            var before = new Dictionary<Entity, SerializedToolDefinition>();
+            for (int i = 0; i < original.Definitions.Count; i++)
+                before.Add(new Entity { Index = 500 + i }, original.Definitions[i]);
+            SerializedToolDefinition Read(Entity entity) => result.Definitions[entity.Index - 500];
+            Assert.That(TransformSync.TryCollect(before, Read, out var changes, out var ids), Is.True);
+            Assert.That(changes, Is.Empty);
+            Assert.That(ids, Is.Empty);
+            result.Definitions[0].ObjectDef.PosZ += 8;
+            result.Definitions[2].NetCourse.Cx += 7;
+            result.Definitions[3].AreaNodes[1].Z += 3;
+            Assert.That(TransformSync.TryCollect(before, Read, out changes, out ids), Is.True);
+            Assert.That(changes, Has.Count.EqualTo(3));
+            Assert.That(ids, Is.EquivalentTo(new ulong[] { 1, 2, 3, 4, 5, 6 }));
+            var cmd = new ToolActionCommand
+            {
+                ToolName = "Transform", SenderId = 12, ActionSeq = 2, AwaitHost = true,
+                EditKind = DirectEditKind.Transform, References = original.References, Definitions = changes
+            };
+            var guard = new ToolReplayGuard();
+            Assert.That(guard.GetRejection(cmd, true), Is.Null);
+            var packet = new ConstructionJournal().Append(cmd, Encode).Receipt;
+            var replay = (ToolActionCommand)Decode(packet);
+            Assert.That(guard.GetRejection(replay, true), Is.Null);
+            Assert.That(replay.Definitions[0].ObjectDef.PosZ, Is.EqualTo(35));
+            Assert.That(replay.Definitions[1].NetCourse.Cx, Is.EqualTo(48));
+            Assert.That(replay.Definitions[2].AreaNodes[1].Z, Is.EqualTo(3));
+            result.Definitions[2].NetCourse.End.EntityNetId = 7;
+            Assert.That(TransformSync.TryCollect(before, Read, out _, out _), Is.False);
+            Assert.That(TransformSync.TryCollect(before, _ => null, out _, out _), Is.False);
+        }
+
         [TestCase("Move It")]
+        [TestCase("Future tool with no registered adapter")]
         [TestCase("Net Tool")]
         [TestCase("Bulldoze Tool")]
         public void MixedSelectionSurvivesWireAndDispatchesByKind(string name)
@@ -86,6 +254,90 @@ namespace CS2M.Test
             Assert.That(DirectEdits.Handles(copy), Is.True);
             Assert.That(new ToolReplayGuard().GetRejection(copy, true), Is.Null);
             Assert.That(new ToolReplayGuard().GetRejection(copy), Is.Null);
+        }
+
+        [Test]
+        public void OnlyHostCommitCanReplaceTheWrittenCurveAfterPreviewRollback()
+        {
+            var cmd = Move();
+            var journal = new ConstructionJournal();
+            var replay = (ToolActionCommand)Decode(journal.Append(cmd, Encode).Receipt);
+            var segment = replay.References[2];
+            var local = Move().References[2].Witness;
+            // Same endpoints. The client retained a different control point.
+            local.Points[6] += 133.7624f;
+            bool Matches(bool client) => TransformSync.MatchesRoad(replay, segment, segment.CanonicalKey, local, client, out _);
+            Assert.That(Matches(false), Is.False);
+            Assert.That(Matches(true), Is.True);
+            Assert.That(RoadWitness.Matches(segment.Witness, local), Is.False);
+            replay.Revision = 0;
+            Assert.That(Matches(true), Is.False);
+            replay.Revision = 1;
+            replay.EditKind = DirectEditKind.None;
+            Assert.That(Matches(true), Is.False);
+            replay.EditKind = DirectEditKind.Transform;
+            local.Context[0] ^= 1;
+            Assert.That(Matches(true), Is.False);
+            local.Context[0] ^= 1;
+            local.Points[local.Points.Length - 1] = float.NaN;
+            Assert.That(Matches(true), Is.False);
+            local.Points[local.Points.Length - 1] = 0;
+            replay.Definitions.RemoveAt(2);
+            Assert.That(Matches(true), Is.False);
+        }
+
+        [Test]
+        public void ConfirmedNodeMoveUsesItsFullIdentityEvenWhenTheOldPositionKeyDrifted()
+        {
+            var cmd = Move();
+            var node = cmd.References[1];
+            RoadWitness Node(float x, string prefab, float height = 0)
+            {
+                var b = new RoadWitness.Builder();
+                b.Add(node.NetId, prefab, 0, 0, new[] { x, 1, 0 });
+                return b.Finish(node.NetId, "branch-3", new[] { height, height, 1f });
+            }
+            node.CanonicalKey = "cm1|0|100|0|Alley";
+            node.Witness = Node(0, "Alley");
+            const string actualKey = "cm1|200|100|0|Alley";
+            var actual = Node(2, "Alley");
+            Assert.That(ToolBindingMatcher.Equivalent(node.CanonicalKey, actualKey), Is.False);
+            bool Matches(bool client) => TransformSync.MatchesRoad(cmd, node, actualKey, actual, client, out _);
+            Assert.That(Matches(true), Is.False);
+            cmd.Revision = 42;
+            Assert.That(Matches(false), Is.False);
+            Assert.That(Matches(true), Is.True);
+            actual = Node(0, "Alley", 1f);
+            Assert.That(Matches(true), Is.True);
+            Assert.That(Matches(false), Is.False);
+            actual = Node(2, "Highway");
+            Assert.That(Matches(true), Is.False);
+            actual = Node(2, "Alley");
+            cmd.Definitions.RemoveAt(1);
+            Assert.That(Matches(true), Is.False);
+        }
+
+        [Test]
+        public void MovementIgnoresBufferOrderButPreservesJunctionAndOwnership()
+        {
+            var first = new MovementTopology();
+            Assert.That(first.Add("owner", 7, "Owner"), Is.True);
+            Assert.That(first.Add("branch", 3, "Road", 2, 4), Is.True);
+            var reversed = new MovementTopology();
+            reversed.Add("branch", 3, "Road", 2, 4);
+            reversed.Add("owner", 7, "Owner");
+            Assert.That(reversed.Describe(), Is.EqualTo(first.Describe()));
+            foreach (var other in new[] { (3UL, "Road", 4UL, 2UL), (3UL, "Other", 2UL, 4UL),
+                (3UL, "Road", 2UL, 5UL), (5UL, "Road", 2UL, 4UL) })
+            {
+                var changed = new MovementTopology();
+                changed.Add("owner", 7, "Owner");
+                changed.Add("branch", other.Item1, other.Item2, other.Item3, other.Item4);
+                Assert.That(changed.Describe(), Is.Not.EqualTo(first.Describe()));
+            }
+            Assert.That(first.Add("branch", 3, "Road", 2, 4), Is.False);
+            Assert.That(first.Add("branch", 5, "Road", 0, 4), Is.False);
+            Assert.That(first.Add("middle", 0, "Road"), Is.False);
         }
 
         [TestCase("unknown kind")]

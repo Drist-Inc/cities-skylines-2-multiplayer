@@ -8,7 +8,7 @@ namespace CS2M.Util
 {
     public static class PreconditionsUtil
     {
-        public static Result CheckPreconditions(PreconditionsCheckCommand remote)
+        public static Result CheckPreconditions(PreconditionsCheckCommand remote, bool allowDifferentModVersions = false)
         {
             var result = new Result();
 
@@ -36,7 +36,7 @@ namespace CS2M.Util
                 result.Errors |= Errors.DLCS_MISMATCH;
             }
 
-            CheckMods(result, ModSupport.Instance.RequiredModsForSync, ReadInventory(), remote);
+            CheckMods(result, ModSupport.Instance.RequiredModsForSync, ReadInventory(), remote, allowDifferentModVersions);
             return result;
         }
 
@@ -50,20 +50,43 @@ namespace CS2M.Util
             }
         }
 
+        internal static bool IsUnavailable(string capability) =>
+            capability?.StartsWith(ModSupport.UnavailablePrefix, StringComparison.Ordinal) == true;
+
         internal static void CheckMods(Result result, List<string> integrations, List<string> required,
-            PreconditionsCheckCommand remote)
+            PreconditionsCheckCommand remote, bool allowDifferentModVersions = false)
         {
+            // Equal capability sets may mean that the same hook failed on both PCs.
+            // Only return a flag for client failures. The client has its own names.
+            bool unavailable = integrations.Any(IsUnavailable) || remote.Mods?.Any(IsUnavailable) == true;
+            if (unavailable) result.Errors |= Errors.SYNC_UNAVAILABLE;
+
             // Integrations affect the wire schema and must match in both directions.
-            // Other code mods are required only when the host uses them.
+            // Host code builds and active content must be present on the client.
             if (required == null || remote.LoadedMods == null || remote.Mods == null ||
                 remote.LoadedMods.Any(string.IsNullOrWhiteSpace) || remote.Mods.Any(string.IsNullOrWhiteSpace))
             {
                 result.Errors |= Errors.MOD_LIST_UNAVAILABLE;
                 return;
             }
-            result.MissingMods = required.Except(remote.LoadedMods, StringComparer.Ordinal).ToList();
+            var missing = required.Except(remote.LoadedMods, StringComparer.Ordinal).ToList();
+            if (allowDifferentModVersions && missing.Count > 0)
+            {
+                // One client package must never satisfy two different required builds.
+                var host = required.Distinct(StringComparer.Ordinal).ToLookup(ModInventory.BuildIdentity, StringComparer.Ordinal);
+                var client = remote.LoadedMods.Distinct(StringComparer.Ordinal).ToLookup(ModInventory.BuildIdentity, StringComparer.Ordinal);
+                foreach (string key in missing)
+                {
+                    var identity = ModInventory.BuildIdentity(key);
+                    if (identity != null && host[identity].Count() == 1 && client[identity].Count() == 1)
+                        result.DifferentVersions.Add(ModInventory.DisplayName(key));
+                    else
+                        result.MissingMods.Add(ModInventory.DisplayName(key));
+                }
+            }
+            else result.MissingMods = missing.Select(ModInventory.DisplayName).ToList();
             if (result.MissingMods.Count != 0 ||
-                !new HashSet<string>(integrations, StringComparer.Ordinal).SetEquals(remote.Mods))
+                !unavailable && !new HashSet<string>(integrations, StringComparer.Ordinal).SetEquals(remote.Mods))
                 result.Errors |= Errors.MODS_MISMATCH;
         }
 
@@ -71,6 +94,7 @@ namespace CS2M.Util
         {
             public Errors Errors { get; set; } = Errors.NONE;
             public List<string> MissingMods { get; set; } = new();
+            internal List<string> DifferentVersions { get; } = new();
         }
 
         [Flags]
@@ -84,6 +108,7 @@ namespace CS2M.Util
             DLCS_MISMATCH = 16,
             MODS_MISMATCH = 32,
             MOD_LIST_UNAVAILABLE = 64,
+            SYNC_UNAVAILABLE = 128,
         }
     }
 }

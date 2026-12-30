@@ -269,12 +269,13 @@ namespace CS2M.Systems
             return true;
         }
 
+        internal static bool PointerOverWorld => Application.isFocused && InputManager.instance is
+            { controlOverWorld: true, mouseOverUI: false, hasInputFieldFocus: false, mouseOnScreen: true };
+
         private bool TryGetWorldPoint(out float3 position)
         {
             position = default;
-            var input = InputManager.instance;
-            if (input == null || !input.controlOverWorld || input.mouseOverUI || input.hasInputFieldFocus ||
-                !input.mouseOnScreen || !Application.isFocused) return false;
+            if (!PointerOverWorld) return false;
             if (_raycastSystem.GetRaycastResult(out RaycastResult result))
             {
                 position = result.m_Hit.m_HitPosition;

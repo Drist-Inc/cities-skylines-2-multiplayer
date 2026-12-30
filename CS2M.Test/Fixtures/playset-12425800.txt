@@ -1,0 +1,50 @@
+dll|Traffic|Traffic.Mod|0.2.14.2|64dc4c37-1d43-44b9-9c68-2aa762e2d6ae
+dll|UnifiedIconLibrary|UnifiedIconLibrary.Mod|1.0.15.0|3b25ca2a-96b4-4945-bfc5-6276c34ba0c4
+dll|MoveIt|MoveIt.Mod|0.5.16.0|fd61d311-8135-44ba-ab79-97e7f56f07d5
+cok|China Pack|2169926519
+cok|French Pack|3981813767
+dll|RoadBuilder|RoadBuilder.Mod|0.8.2.0|c8f8c9a3-ec4a-4728-9722-7858071e1b7c
+dll|FindIt|FindIt.Mod|2.0.3.0|a264a266-b90f-4f68-bed8-d7ac6f356a45
+dll|AssetIconLibrary|AssetIconLibrary.Mod|4.1.1.0|74c22fce-e288-4fb1-abaa-f21597ee8601
+cok|UK Pack|7596160802
+cok|Japan Pack|4915205131
+cok|German Pack|1264668973
+cok|Eastern Europe Pack|4266041008
+cok|USA Northeast Pack|4775016439
+cok|USA Southwest Pack|6306244900
+cok|Netherlands Pack|1912895965
+dll|I18NEverywhere|I18NEverywhere.I18NEverywhere|1.0.0.0|4462cebd-6141-44fa-bc32-3f867cdf0896
+dll|ExtraNetworksAndAreas|ExtraNetworksAndAreas.ENA|1.4.2.0|419969d6-1025-4967-9842-37dd27246246
+dll|ExtraLib|ExtraLib.EL|1.0.0.0|a1281ffd-6906-4077-b2cb-4e74e8a712c9
+dll|ExtraDetailingTools|ExtraDetailingTools.EDT|1.0.0.0|9cf27d21-fe1c-4f9d-9ebc-f67f978bff25
+dll|Anarchy|Anarchy.AnarchyMod|1.8.1.0|6db3c8f2-ffb5-4c4c-860e-0096d02e1bfe
+dll|BetterBulldozer|Better_Bulldozer.BetterBulldozerMod|1.3.19.0|e495c09f-3f08-45e7-b677-86438ffec533
+dll|Tree_Controller|Tree_Controller.TreeControllerMod|1.7.6.0|74f7aa3c-d045-4531-8285-6aa1715f28cb
+cok|EU_CornerDomeLResidentialHigh04_L5_3x3_daa9ebd407689dbfdf059e74bfd0988d|838277540
+dll|OverpassesUnderpasses|OverpassesUnderpasses.Mod|0.4.9.0|b92f936f-580a-4381-a1a2-1a2b7d2fffd0
+cok|EuropeanRetailAlbertHeijn_2864a976c4a838aae5e2f6789731cd3d|136885094
+cok|WineEstate_f1d24abc58ee137ba68d7ed2b562632c|67310613
+dll|JunctionMarkings|JunctionMarkings.Mod|0.4.2.0|05373247-aa4f-4f00-b53c-e3539b5fa8ff
+dll|TransitionsAutoroute|TransitionsAutoroute.Mod|1.0.5.0|be74fbf0-7290-4d98-97b9-06788009d62e
+dll|HoverColors|HoverColors.Mod|1.0.0.0|c9413e98-0e40-4695-a9b3-06a2d26dc493
+dll|CivilEngineer|CivilEngineer.Mod|1.0.0.0|d34e62a1-3a14-465b-9f84-d22e2b4d6dea
+dll|OptimizedSkylines|OptimizedSkylines.Mod|0.2.1.0|2790bcd1-3ad3-4710-b34d-cf2508c8ecbd
+cok|NA_MiaProps_CeilVaporBlackHigh_1dc5ac2b743f833f9e2d0a076c45c45a|244904531
+cok|NA_MiaProps_LitBollardBlackHigh_d36dc706a11d6e9c72b3e3eac0cbc85c|23479902
+cok|NA_MiaProps_WheelStopCarConcGrey_489c49639f11b8815429b5d729a9eae6|20579160
+cok|NA_MiaProps_DeckPole20QuadBlackHigh_3a32fbae83ca5782de643266352f8723|196140748
+cok|NA_MiaProps_TopiaryMedClusia_ba57dfa01d9d081f0e7ba0b325a773c3|35928609
+cok|NA_MiaProps_CeilRoundWhiteMid_1c7946181ea8fab97b47eaf4fbf2b883|52509407
+cok|NA_MiaProps_WallPackMiniBlackHigh_31df65f18c450c4cf985f9b3cf9ddc47|23520072
+cok|NA_MiaProps_WallSlimBlackHigh_c2a93d5e68a09c2497f893e35052bab2|216184986
+cok|NA_MiaProps_WallPackBlackHigh_f6c331340d0ecccb1730e131f68a11c7|45278544
+cok|NA_MiaProps_RapidEntryBoxBronze_3ab1b72514c32f5f12715a3f99238b58|5418109
+cok|NA_MiaParking_SchofieldBarracks_61ca5afdadde2dccbfae695380b4a17d|617063770
+dll|Paths Enhanced|Automatic_Stairs.Mod|1.0.0.0|6b484f42-0263-401b-a3ba-df9b0abd375e
+dll|ExtraAssetsImporter|ExtraAssetsImporter.EAI|1.0.0.0|9a98fa55-5684-451c-a9f6-244dc6eeff02
+dll|Roundabout Pack 1|Roundabout_Pack_1.Mod|1.0.0.0|07211296-ecdd-4bb2-acd8-d8302301d2ce
+dll|RealisticParking|RealisticParking.Mod|1.0.0.0|0e62fbbd-92b7-4811-9c3e-f4def6260f41
+dll|G87 UP Grass|G87_UP_Grass.Mod|1.0.0.0|2ea273aa-2fd1-4b68-b591-4e1221f1c13e
+dll|Basketball Courts Decal Pack|Basketball_Courts_Decal_Pack.Mod|1.0.0.0|fa077186-6762-42a1-8586-15edd8daddf3
+dll|Grates and Covers|Tree_Grates.Mod|1.0.0.0|3b5b694a-7e93-4304-b871-9f4a70be1a3f
+cok|Fences|2748754

@@ -43,6 +43,10 @@ namespace CS2M.Networking
                 int raw = BitConverter.ToInt32(world, offset);
                 int size = BitConverter.ToInt32(world, offset + 4);
                 offset += 8;
+                // Cache and delta IDs include the document tail, but only
+                // the preceding game frames may reach the native Zstd codec.
+                if (raw == Mods.ModDocumentSnapshot.Marker && size > 0 &&
+                    size <= Mods.ModDocumentSnapshot.Limit - 8 && size == world.Length - offset) break;
                 var frame = new WorldFrame(offset, size, raw);
                 if (raw != 0 || size != 0)
                 {

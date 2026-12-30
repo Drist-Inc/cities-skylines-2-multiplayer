@@ -174,6 +174,10 @@ namespace CS2M.Helpers
         /// </summary>
         public void Poll()
         {
+#if CS2M_TEST_FAULTS
+            TickDrag();
+            TickGesture();
+#endif
             while (_queue.TryDequeue(out PendingRequest req))
             {
                 // A request which timed out while the game was loading must not
@@ -215,6 +219,65 @@ namespace CS2M.Helpers
                 case "ping":
                     return "{\"ok\":true,\"pong\":true}";
 #if CS2M_TEST_FAULTS
+                case "test_mod_versions":
+                    return ProbeModVersions();
+                case "test_traffic":
+                    return ProbeTraffic(parts, net);
+                case "test_builder":
+                    return ProbeBuilder(parts, net);
+                case "test_paint":
+                    return ProbePaint(parts, net);
+                case "test_children":
+                    return ProbeChildren(parts, net);
+                case "test_drag":
+                    return ProbeDrag(parts, net);
+                case "test_gesture":
+                    return ProbeGesture(parts, net);
+                case "test_hover":
+                {
+                    if (CheckDisposableEditor(net) is { } denied) return denied;
+                    if (parts.Length != 3 || parts[2] is not ("target" or "brush" or "delete") ||
+                        !ulong.TryParse(parts[1], out ulong treeId) || net.PlayerListJoined.Count != 2 ||
+                        !net.PlayerListJoined.Exists(p => p.Username == "TestClient") ||
+                        !net.PlayerListJoined.Exists(p => p.Username == "TestServer"))
+                        return "{\"ok\":false,\"error\":\"expected a test pair and a tree\"}";
+                    var scene = World.DefaultGameObjectInjectionWorld;
+                    var ids = scene.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+                    var previewSystem = scene.GetExistingSystemManaged<ToolPreviewSystem>();
+                    if (ids == null || previewSystem == null || !ids.TryGetEntity(treeId, out var tree) ||
+                        !IsTestTree(scene.EntityManager, tree, ids, treeId))
+                        return "{\"ok\":false,\"error\":\"unbound test tree\"}";
+                    previewSystem.TestHover(tree, parts[2] == "brush" ? 10f : 0f, parts[2] == "delete");
+                    return "{\"ok\":true}";
+                }
+                case "test_seen_preview":
+                {
+                    if (CheckDisposableEditor(net) is { } denied) return denied;
+                    if (net.PlayerListJoined.Count != 2) return "{\"ok\":false,\"error\":\"expected a pair\"}";
+                    var previews = World.DefaultGameObjectInjectionWorld.GetExistingSystemManaged<ToolPreviewSystem>();
+                    int sender = net.PlayerListJoined.First(p => p.PlayerId != net.LocalPlayer.PlayerId).PlayerId;
+                    var values = previews?.VisiblePage(sender) ?? Array.Empty<float>();
+                    var encoded = string.Join(",", values.Select(v => v.ToString("R", CultureInfo.InvariantCulture)));
+                    return $"{{\"ok\":true,\"data\":[{encoded}]}}";
+                }
+                case "test_property":
+                    return ProbeProperty(parts, net);
+                case "test_tree_edit":
+                    return ProbeTreeEdit(parts, net);
+                case "test_allow_versions":
+                {
+                    if (Environment.GetEnvironmentVariable("CS2M_TEST_DISPOSABLE") != "1" ||
+                        net.LocalPlayer.PlayerType != PlayerType.SERVER || net.LocalPlayer.Username != "TestServer" ||
+                        parts.Length != 2 || !bool.TryParse(parts[1], out var allow))
+                        return "{\"ok\":false,\"error\":\"requires disposable server and a boolean\"}";
+                    World.DefaultGameObjectInjectionWorld.GetExistingSystemManaged<CS2M.UI.UISystem>()
+                        .SetAllowDifferentModVersions(allow);
+                    return $"{{\"ok\":true,\"allow\":{Bool(net.LocalPlayer.AllowDifferentModVersions)}}}";
+                }
+                case "test_playset":
+                    return ProbePlayset(parts, net);
+                case "test_move_curve":
+                    return ProbeMovement(parts, net);
                 case "test_tiles":
                 case "test_historical":
                     return ProbeCity(parts, net);
@@ -616,7 +679,11 @@ namespace CS2M.Helpers
                 {
                     var tax = World.DefaultGameObjectInjectionWorld.GetOrCreateSystemManaged<TaxSystem>();
                     if (parts.Length == 2 && int.TryParse(parts[1], out int rate) && rate >= 0 && rate <= 20)
+                    {
+                        if (net.LocalPlayer.WaitingForEdits) return "{\"ok\":false,\"error\":\"busy\"}";
+                        tax.Readers.Complete();
                         tax.TaxRate = rate;
+                    }
                     return $"{{\"ok\":true,\"rate\":{tax.TaxRate}}}";
                 }
 
