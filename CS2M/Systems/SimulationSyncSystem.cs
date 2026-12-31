@@ -26,10 +26,11 @@ namespace CS2M.Systems
         private SimulationSystem _simulationSystem;
         private CitySystem _citySystem;
         private ClimateSystem _climateSystem;
+        private ClimateOverride _temperature, _precipitation, _cloudiness;
         private NetworkEntityRegistrySystem _registry;
 
         private float _lastObservedSpeed = -1f;
-        private float _authoritativeSpeed = 1f;
+        private ClientSimulationClock _clientClock;
         private float _speedBeforeJoinBarrier = 1f;
         private bool _joinBarrierActive;
         private bool _throttledByServerFrame;
@@ -38,7 +39,7 @@ namespace CS2M.Systems
         internal int PausedBy { get; private set; } = -1;
         private uint _lastHeartbeatSentFrame;
         private readonly System.Diagnostics.Stopwatch _checksumClock = System.Diagnostics.Stopwatch.StartNew();
-        private uint _lastServerFrame;
+        private long _lastHeartbeatSentAt;
 
         protected override void OnCreate()
         {
@@ -64,7 +65,9 @@ namespace CS2M.Systems
                 PausedBy = -1;
                 _joinBarrierActive = false;
                 _throttledByServerFrame = false;
-                _lastServerFrame = _lastHeartbeatSentFrame = 0;
+                _clientClock = default;
+                _lastHeartbeatSentFrame = 0;
+                _lastHeartbeatSentAt = 0;
                 ThrottleCount = 0;
                 ClearClimateOverrides();
                 return;
@@ -88,7 +91,7 @@ namespace CS2M.Systems
         // Never echo that initialization as a player's request to resume the city.
         internal void BeginClientJoin()
         {
-            _lastServerFrame = 0;
+            _clientClock = default;
             _throttledByServerFrame = false;
             _joinBarrierActive = true;
             SetSpeedInternally(0f);
@@ -126,6 +129,8 @@ namespace CS2M.Systems
                     });
                     Log.Info("[SimSync] Join pause-barrier engaged while a player transfers/loads the map.");
                 }
+                // Existing players can take out a loan or build during this pause.
+                if (NetworkInterface.Instance.PlayerListJoined.Count > 1) SendHeartbeat(0f);
                 return;
             }
 
@@ -137,7 +142,6 @@ namespace CS2M.Systems
                 if (_registry != null && _registry.RegisteredCount >= EntityKindWarmup.Threshold)
                     _checksumClock.Restart();
                 SetSpeedInternally(_speedBeforeJoinBarrier);
-                _authoritativeSpeed = _speedBeforeJoinBarrier;
                 CommandInternal.Instance.SendToClients(new SpeedPauseCommand
                 {
                     SelectedSpeed = _speedBeforeJoinBarrier,
@@ -151,7 +155,6 @@ namespace CS2M.Systems
             if (_lastObservedSpeed >= 0f && Math.Abs(currentSpeed - _lastObservedSpeed) > SpeedEpsilon)
             {
                 _lastObservedSpeed = currentSpeed;
-                _authoritativeSpeed = currentSpeed;
                 if (!IgnoreHelper.Instance.IsIgnored())
                 {
                     PausedBy = currentSpeed == 0f ? Command.LocalPlayerId : -1;
@@ -166,36 +169,9 @@ namespace CS2M.Systems
             else if (_lastObservedSpeed < 0f)
             {
                 _lastObservedSpeed = currentSpeed;
-                _authoritativeSpeed = currentSpeed;
             }
 
-            // Periodic authoritative heartbeat (frameIndex + speed + treasury)
-            uint frame = _simulationSystem.frameIndex;
-            if (SimulationPacing.Due(frame, _lastHeartbeatSentFrame, currentSpeed))
-            {
-                _lastHeartbeatSentFrame = frame;
-                bool hasMoney = false;
-                int money = 0;
-                if (_citySystem != null && _citySystem.City != Entity.Null &&
-                    EntityManager.HasComponent<PlayerMoney>(_citySystem.City))
-                {
-                    hasMoney = true;
-                    money = EntityManager.GetComponentData<PlayerMoney>(_citySystem.City).money;
-                }
-
-                bool hasClimate = _climateSystem != null;
-                CommandInternal.Instance.SendToClients(new SimulationTickCommand
-                {
-                    ServerFrameIndex = frame,
-                    SelectedSpeed = currentSpeed,
-                    HasMoney = hasMoney,
-                    PlayerMoney = money,
-                    HasClimate = hasClimate,
-                    Temperature = hasClimate ? (float)_climateSystem.temperature : 0f,
-                    Precipitation = hasClimate ? (float)_climateSystem.precipitation : 0f,
-                    Cloudiness = hasClimate ? (float)_climateSystem.cloudiness : 0f
-                });
-            }
+            SendHeartbeat(currentSpeed);
 
             long elapsed = _checksumClock.ElapsedMilliseconds;
             if (elapsed >= ChecksumIntervalMs && _registry != null &&
@@ -204,6 +180,38 @@ namespace CS2M.Systems
             {
                 _checksumClock.Restart();
                 CommandInternal.Instance.SendToClients(SampleWorld(_registry));
+            }
+        }
+
+        private void SendHeartbeat(float currentSpeed)
+        {
+            uint frame = _simulationSystem.frameIndex;
+            long now = NetworkInterface.Instance.LocalPlayer.NowMs;
+            if (SimulationPacing.Due(frame, _lastHeartbeatSentFrame, currentSpeed, now - _lastHeartbeatSentAt))
+            {
+                _lastHeartbeatSentFrame = frame;
+                _lastHeartbeatSentAt = now;
+                Entity city = _citySystem?.City ?? Entity.Null;
+                bool hasMoney = city != Entity.Null && EntityManager.HasComponent<PlayerMoney>(city);
+                bool hasLoan = city != Entity.Null && EntityManager.HasComponent<Loan>(city);
+                var money = hasMoney ? EntityManager.GetComponentData<PlayerMoney>(city) : default;
+                var loan = hasLoan ? EntityManager.GetComponentData<Loan>(city) : default;
+                bool hasClimate = _climateSystem != null;
+                CommandInternal.Instance.SendToClients(new SimulationTickCommand
+                {
+                    ServerFrameIndex = frame,
+                    SelectedSpeed = currentSpeed,
+                    HasMoney = hasMoney,
+                    PlayerMoney = StoredBalance(money),
+                    UnlimitedMoney = money.m_Unlimited,
+                    HasLoan = hasLoan,
+                    LoanAmount = loan.m_Amount,
+                    LoanLastModified = loan.m_LastModified,
+                    HasClimate = hasClimate,
+                    Temperature = hasClimate ? (float)_climateSystem.temperature : 0f,
+                    Precipitation = hasClimate ? (float)_climateSystem.precipitation : 0f,
+                    Cloudiness = hasClimate ? (float)_climateSystem.cloudiness : 0f
+                });
             }
         }
 
@@ -231,6 +239,11 @@ namespace CS2M.Systems
             }
 
             float currentSpeed = _simulationSystem.selectedSpeed;
+            if (_clientClock.RestoreJoinSpeed(currentSpeed, Game.SceneFlow.GameManager.instance?.isGameLoading == true))
+            {
+                SetSpeedInternally(_clientClock.Speed);
+                return;
+            }
             if (!_throttledByServerFrame &&
                 _lastObservedSpeed >= 0f &&
                 Math.Abs(currentSpeed - _lastObservedSpeed) > SpeedEpsilon)
@@ -253,29 +266,25 @@ namespace CS2M.Systems
             }
 
             // Prevent client from running far ahead of server simulation clock
-            if (_lastServerFrame > 0 && _authoritativeSpeed > 0f)
+            if (_clientClock.ShouldWait(_simulationSystem.frameIndex, _throttledByServerFrame))
             {
-                int diff = unchecked((int)(_simulationSystem.frameIndex - _lastServerFrame));
-                if (diff > SimulationPacing.MaxLead)
+                if (!_throttledByServerFrame)
                 {
-                    if (!_throttledByServerFrame)
-                    {
-                        _throttledByServerFrame = true;
-                        ThrottleCount++;
-                        SetSpeedInternally(0f);
-                    }
+                    _throttledByServerFrame = true;
+                    ThrottleCount++;
                 }
-                else if (_throttledByServerFrame && diff <= SimulationPacing.MaxLead / 2)
-                {
-                    _throttledByServerFrame = false;
-                    SetSpeedInternally(_authoritativeSpeed);
-                }
+                if (currentSpeed != 0f) SetSpeedInternally(0f);
+            }
+            else if (_throttledByServerFrame)
+            {
+                _throttledByServerFrame = false;
+                SetSpeedInternally(_clientClock.Speed);
             }
         }
 
         public void ApplyRemoteSpeed(SpeedPauseCommand cmd)
         {
-            if (_simulationSystem == null)
+            if (_simulationSystem == null || !SimulationPacing.ValidSpeed(cmd.SelectedSpeed))
             {
                 return;
             }
@@ -284,9 +293,18 @@ namespace CS2M.Systems
             if (cmd.SelectedSpeed != 0f) PausedBy = -1;
             else if (!cmd.IsJoinBarrier && !_joinBarrierActive) PausedBy = cmd.SenderId;
             _joinBarrierActive = cmd.IsJoinBarrier;
-            _authoritativeSpeed = cmd.SelectedSpeed;
             _throttledByServerFrame = false;
             SetSpeedInternally(cmd.SelectedSpeed);
+            if (NetworkInterface.Instance.LocalPlayer.PlayerType == PlayerType.SERVER)
+            {
+                cmd.FrameIndex = _simulationSystem.frameIndex;
+                // Preserve SenderId for the pause indicator.
+                CommandInternal.Instance.SendToOtherClients(cmd, null);
+            }
+            else
+            {
+                _clientClock.ConfirmSpeed(cmd);
+            }
             Log.Debug($"[SimSync] Applied remote speed={cmd.SelectedSpeed} (barrier={cmd.IsJoinBarrier}, frame={cmd.FrameIndex})");
         }
 
@@ -297,52 +315,99 @@ namespace CS2M.Systems
                 return;
             }
 
-            if (_lastServerFrame != 0 && unchecked((int)(cmd.ServerFrameIndex - _lastServerFrame)) < 0) return;
-            _lastServerFrame = cmd.ServerFrameIndex;
-            _authoritativeSpeed = cmd.SelectedSpeed;
-            if (cmd.SelectedSpeed != 0f) PausedBy = -1;
+            if (!_clientClock.Advance(cmd.ServerFrameIndex)) return;
 
-            if (!_joinBarrierActive && !_throttledByServerFrame &&
-                Math.Abs(_simulationSystem.selectedSpeed - cmd.SelectedSpeed) > SpeedEpsilon)
+            // LoanSystem.ChangeLoan queues a change to both components. Running
+            // it here could credit the loan twice after receiving the balance.
+            Entity city = _citySystem?.City ?? Entity.Null;
+            if (city != Entity.Null && cmd.HasMoney && EntityManager.HasComponent<PlayerMoney>(city))
             {
-                SetSpeedInternally(cmd.SelectedSpeed);
+                var current = EntityManager.GetComponentData<PlayerMoney>(city);
+                if (ReconcileBalance(cmd, ref current)) EntityManager.SetComponentData(city, current);
             }
-
-            // Reconcile treasury balance with authoritative server value
-            if (cmd.HasMoney && _citySystem != null && _citySystem.City != Entity.Null &&
-                EntityManager.HasComponent<PlayerMoney>(_citySystem.City))
+            if (city != Entity.Null && cmd.HasLoan && EntityManager.HasComponent<Loan>(city))
             {
-                PlayerMoney current = EntityManager.GetComponentData<PlayerMoney>(_citySystem.City);
-                if (!current.m_Unlimited && current.money != cmd.PlayerMoney)
-                {
-                    EntityManager.SetComponentData(_citySystem.City, new PlayerMoney(cmd.PlayerMoney));
-                }
+                var loan = EntityManager.GetComponentData<Loan>(city);
+                if (ReconcileLoan(cmd, ref loan)) EntityManager.SetComponentData(city, loan);
             }
 
             // Reconcile weather / climate with server
             if (cmd.HasClimate && _climateSystem != null)
             {
-                _climateSystem.temperature.overrideValue = cmd.Temperature;
-                _climateSystem.temperature.overrideState = true;
-                _climateSystem.precipitation.overrideValue = cmd.Precipitation;
-                _climateSystem.precipitation.overrideState = true;
-                _climateSystem.cloudiness.overrideValue = cmd.Cloudiness;
-                _climateSystem.cloudiness.overrideState = true;
+                _temperature.Apply(_climateSystem.temperature, cmd.Temperature);
+                _precipitation.Apply(_climateSystem.precipitation, cmd.Precipitation);
+                _cloudiness.Apply(_climateSystem.cloudiness, cmd.Cloudiness);
             }
+        }
+
+        // The getter returns a display limit in unlimited mode. Loans and
+        // saves still use the stored balance, so read it from a value copy.
+        internal static int StoredBalance(PlayerMoney money)
+        {
+            money.m_Unlimited = false;
+            return money.money;
+        }
+
+        internal static bool ReconcileBalance(SimulationTickCommand sample, ref PlayerMoney current)
+        {
+            if (!sample.HasMoney || current.m_Unlimited == sample.UnlimitedMoney &&
+                StoredBalance(current) == sample.PlayerMoney) return false;
+            current = new PlayerMoney(sample.PlayerMoney) { m_Unlimited = sample.UnlimitedMoney };
+            return true;
+        }
+
+        internal static bool ReconcileLoan(SimulationTickCommand sample, ref Loan loan)
+        {
+            if (!sample.HasLoan || sample.LoanAmount < 0 ||
+                loan.m_Amount == sample.LoanAmount && loan.m_LastModified == sample.LoanLastModified) return false;
+            loan.m_Amount = sample.LoanAmount;
+            loan.m_LastModified = sample.LoanLastModified;
+            return true;
         }
 
         private void ClearClimateOverrides()
         {
-            if (_climateSystem == null) return;
-            _climateSystem.temperature.overrideState = false;
-            _climateSystem.precipitation.overrideState = false;
-            _climateSystem.cloudiness.overrideState = false;
+            _temperature.Restore();
+            _precipitation.Restore();
+            _cloudiness.Restore();
         }
 
         private void SetSpeedInternally(float speed)
         {
             _simulationSystem.selectedSpeed = speed;
             _lastObservedSpeed = speed;
+        }
+    }
+
+    // Preserve overrides owned by the player or another mod, including ones
+    // edited just before disconnect. Never touch the weather in solo play.
+    internal struct ClimateOverride
+    {
+        private OverridableProperty<float> _property;
+        private bool _previousState;
+        private float _previous, _applied;
+
+        internal void Apply(OverridableProperty<float> property, float value)
+        {
+            if (_property != property) Restore();
+            if (_property == null || !property.overrideState || property.overrideValue != _applied)
+            {
+                _property = property;
+                _previousState = property.overrideState;
+                _previous = property.overrideValue;
+            }
+            _applied = value;
+            property.overrideValue = value;
+        }
+
+        internal void Restore()
+        {
+            if (_property != null && _property.overrideState && _property.overrideValue == _applied)
+            {
+                _property.overrideValue = _previous;
+                _property.overrideState = _previousState;
+            }
+            _property = null;
         }
     }
 }

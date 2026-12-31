@@ -26,6 +26,7 @@ namespace CS2M.Test
         {
             Assert.That(SharedCityStats.HasMoney, Is.False);
             Assert.That(SharedCityStats.UnlimitedMoney, Is.False);
+            Assert.That(SharedCityStats.HasMoneyDelta, Is.False);
             Assert.That(SharedCityStats.WaterCapacity, Is.EqualTo(-1));
             Assert.That(SharedCityStats.WaterDemand, Is.EqualTo(-1));
             Assert.That(SharedCityStats.SewageCapacity, Is.EqualTo(-1));
@@ -42,6 +43,7 @@ namespace CS2M.Test
             var sample = new CityStatsCommand
             {
                 Money = money, HasMoney = true, UnlimitedMoney = unlimited,
+                MoneyDelta = money, HasMoneyDelta = true,
                 WaterCapacity = 5000, WaterDemand = 6800, SewageCapacity = 6500,
                 SewageDemand = 1200, GarbageProduction = 3000000000L
             };
@@ -71,6 +73,8 @@ namespace CS2M.Test
                 Assert.That(SharedCityStats.HasMoney, Is.True);
                 Assert.That(SharedCityStats.Money, Is.EqualTo(money));
                 Assert.That(SharedCityStats.UnlimitedMoney, Is.EqualTo(unlimited));
+                Assert.That(SharedCityStats.HasMoneyDelta, Is.True);
+                Assert.That(SharedCityStats.MoneyDelta, Is.EqualTo(money));
                 Assert.That(SharedCityStats.WaterCapacity, Is.EqualTo(5000));
                 Assert.That(SharedCityStats.WaterDemand, Is.EqualTo(6800));
                 Assert.That(SharedCityStats.SewageCapacity, Is.EqualTo(6500));

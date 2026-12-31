@@ -310,6 +310,8 @@ namespace CS2M.UI
                 writer.PropertyName("money"); writer.Write(SharedCityStats.Money);
                 writer.PropertyName("hasMoney"); writer.Write(SharedCityStats.HasMoney);
                 writer.PropertyName("unlimitedMoney"); writer.Write(SharedCityStats.UnlimitedMoney);
+                writer.PropertyName("hasMoneyDelta"); writer.Write(SharedCityStats.HasMoneyDelta);
+                writer.PropertyName("moneyDelta"); writer.Write(SharedCityStats.MoneyDelta);
                 writer.PropertyName("waterCapacity"); writer.Write(SharedCityStats.WaterCapacity);
                 writer.PropertyName("waterDemand"); writer.Write(SharedCityStats.WaterDemand);
                 writer.PropertyName("sewageCapacity"); writer.Write(SharedCityStats.SewageCapacity);

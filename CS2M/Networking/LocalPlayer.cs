@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Colossal;
 using Colossal.PSI.Common;
+using Colossal.Serialization.Entities;
 using CS2M.API;
 using CS2M.API.Commands;
 using CS2M.API.Helpers;
@@ -14,6 +15,7 @@ using CS2M.Mods;
 using CS2M.Systems;
 using CS2M.UI;
 using CS2M.Util;
+using Game;
 using LiteNetLib;
 using Unity.Entities;
 
@@ -67,6 +69,7 @@ namespace CS2M.Networking
         private ConnectionConfig _clientConfig;
         private HashSet<string> _joinCapabilities;
         private readonly ReconnectSchedule _retry = new();
+        private readonly ClientJoinDeadline _joinDeadline = new();
         private readonly BackgroundSession _background = new(
             () => UnityEngine.Application.runInBackground, value => UnityEngine.Application.runInBackground = value);
         private long _lastNetworkFrame;
@@ -75,6 +78,9 @@ namespace CS2M.Networking
             PlayerStatus.GET_SERVER_INFO or PlayerStatus.DIRECT_CONNECT or
             PlayerStatus.CONNECTION_ESTABLISHED or PlayerStatus.WAITING_TO_JOIN or
             PlayerStatus.DOWNLOADING_MAP;
+
+        internal static bool KeepSessionOnPreload(GameMode mode, Purpose purpose, bool loadingSave) =>
+            loadingSave && mode == GameMode.Game && purpose == Purpose.LoadGame;
 
         public bool GetServerInfo(ConnectionConfig connectionConfig)
         {
@@ -87,12 +93,28 @@ namespace CS2M.Networking
         {
             if (config == null || !config.TryGetEndPoint(out var endpoint))
             {
-                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.InvalidIP");
+                _uiSystem?.SetJoinErrors(config?.HasValidPort == false
+                    ? "CS2M.UI.InvalidPort" : "CS2M.UI.JoinError.InvalidIP");
                 return false;
             }
+            try
+            {
+                return ConnectClient(config, endpoint.ToString());
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Join] Could not start client. {ex}");
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.ClientFailed");
+                Inactive();
+                return false;
+            }
+        }
+
+        private bool ConnectClient(ConnectionConfig config, string endpoint)
+        {
             ModSupport.Instance.EnsureConnections();
-            if (_downloadHost != endpoint.ToString()) _partial = null;
-            _downloadHost = endpoint.ToString();
+            if (_downloadHost != endpoint) _partial = null;
+            _downloadHost = endpoint;
             _transferId = 0;
             _clientConfig = config;
             _networkManager = new NetworkManager();
@@ -116,7 +138,12 @@ namespace CS2M.Networking
             if (_clientConfig == null || _networkManager == null) return false;
             if (!_retry.Schedule(reason, NowMs, PlayerStatus))
             {
-                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.FailedToConnect");
+                _uiSystem?.SetJoinErrors(PlayerStatus switch
+                {
+                    PlayerStatus.CONNECTION_ESTABLISHED => "CS2M.UI.JoinError.HandshakeFailed",
+                    PlayerStatus.DOWNLOADING_MAP or PlayerStatus.LOADING_MAP => "CS2M.UI.JoinError.DownloadFailed",
+                    _ => "CS2M.UI.JoinError.FailedToConnect"
+                });
                 return Inactive();
             }
 
@@ -136,6 +163,24 @@ namespace CS2M.Networking
         {
             if (PlayerStatus != PlayerStatus.DIRECT_CONNECT) return false;
 
+            try
+            {
+                SendPreconditions();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Preconditions] Could not prepare or send the connection request. {ex}");
+                _uiSystem?.SetJoinErrors("CS2M.UI.JoinError.HandshakeFailed");
+                Inactive();
+                return false;
+            }
+
+            PlayerStatus = PlayerStatus.CONNECTION_ESTABLISHED;
+            return true;
+        }
+
+        private void SendPreconditions()
+        {
             // Some playsets finish loading their optional assemblies after menu preload.
             Mod.InstallToolAdapters();
             var capabilities = ModSupport.Instance.RequiredModsForSync;
@@ -150,9 +195,6 @@ namespace CS2M.Networking
                 LoadedMods = PreconditionsUtil.ReadInventory(),
                 DlcIds = DlcCompat.RequiredDLCsForSync,
             });
-
-            PlayerStatus = PlayerStatus.CONNECTION_ESTABLISHED;
-            return true;
         }
 
         public void PreconditionsError(PreconditionsErrorCommand command)
@@ -229,7 +271,14 @@ namespace CS2M.Networking
             if (!command.Errors.HasFlag(PreconditionsUtil.Errors.MODS_MISMATCH)) return;
             // A failed binding also changes the schema list. Do not present its
             // internal keys as mods that need to be installed.
-            var missing = (command.MissingMods ?? new List<string>()).Where(s => !ModSupport.IsWire(s));
+            var missing = (command.MissingMods ?? new List<string>()).Where(s => !ModSupport.IsWire(s)).ToList();
+            var builds = missing.Intersect(command.DifferentBuilds ?? new List<string>()).ToList();
+            if (builds.Count > 0)
+            {
+                errors.Add("precondition:MOD_BUILDS");
+                errors.Add(string.Join(", ", builds));
+                missing = missing.Except(builds).ToList();
+            }
             var serverOnly = serverMods.Except(clientMods).ToList();
             var clientOnly = clientMods.Except(serverMods).ToList();
             int wireDifferences = serverOnly.RemoveAll(ModSupport.IsWire) + clientOnly.RemoveAll(ModSupport.IsWire);
@@ -237,7 +286,7 @@ namespace CS2M.Networking
             if (incompatible) errors.Add("CS2M.UI.JoinError.COMMANDS_MISMATCH");
             string required = string.Join(", ", unavailable ? missing : serverOnly.Union(missing));
             string extra = unavailable ? "" : string.Join(", ", clientOnly);
-            if ((unavailable || incompatible) && required.Length == 0 && extra.Length == 0) return;
+            if ((unavailable || incompatible || builds.Count > 0) && required.Length == 0 && extra.Length == 0) return;
             errors.Add("precondition:MODS_MISMATCH");
             errors.Add(required);
             errors.Add(extra);
@@ -304,6 +353,7 @@ namespace CS2M.Networking
                     _documentBytes = WorldDownload.ValidateDocumentLength(manifest.TotalBytes, cmd.BlockIndex);
                     // The manifest and construction commands share the ordered gameplay
                     // channel. Preserve edits arriving after the snapshot.
+                    TransactionHandler.ClearTransactions();
                     ToolSyncState.Reset(preserveHistory: Review.HasSession);
                     SectorRepair.Reset();
                     SharedCityStats.Reset();
@@ -325,6 +375,7 @@ namespace CS2M.Networking
                     // Keep the previous verified blocks until the new cache has
                     // opened. A second disconnect may arrive while it is scanning.
                     _opening = _cache.OpenAsync(manifest.TotalBytes, cmd.Payload, _partial, manifest.Prefixes, offer, city);
+                    _joinDeadline.Manifest(NowMs);
                     _wireBytes = 0;
                     _lastProgressMs = 0;
                     _lastProgressLogMs = 0;
@@ -337,6 +388,7 @@ namespace CS2M.Networking
                     var block = WorldBlockCodec.Decode(cmd.Payload, cmd.Compressed);
                     if (!_download.Add(cmd.BlockIndex, block)) return;
                     _wireBytes += cmd.Payload.Length;
+                    _joinDeadline.Received(_download.ReceivedBytes, _wireBytes, NowMs);
                     long now = _downloadClock.ElapsedMilliseconds;
                     if (now - _lastProgressLogMs >= 10000)
                     {
@@ -376,6 +428,7 @@ namespace CS2M.Networking
                         if (elapsed - _lastProgressMs >= 100)
                         {
                             var (have, transferred) = _tcp.Progress;
+                            _joinDeadline.Received(have, transferred, NowMs);
                             _lastProgressMs = elapsed;
                             _uiSystem?.SetLoadProgress(have, _download.TotalBytes - have, wireBytes: transferred);
                             if (elapsed - _lastProgressLogMs >= 10000)
@@ -422,6 +475,7 @@ namespace CS2M.Networking
                     }
                 }
                 // This is both a TCP receipt and the request for any missing UDP blocks.
+                _joinDeadline.Received(_download.ReceivedBytes, _wireBytes, NowMs);
                 if (!_download.Complete) _uiSystem?.SetDownloadTransport("UDP");
                 SendToServer(new WorldTransferCommand
                 {
@@ -564,7 +618,17 @@ namespace CS2M.Networking
             _retry.Reset();
             _clientConfig = null;
             ResetConnection();
+            (Chat.Instance as ChatPanel)?.EndSession();
             return true;
+        }
+
+        internal void EnterCitySession(string session)
+        {
+            // A retry also passes through INACTIVE. Keep chat and the draft
+            // until the host identifies the city, or the user disconnects.
+            if (Review.Enter(session, Username)) return;
+            ToolSyncState.History.Clear();
+            if (_retry.Attempt != 0) (Chat.Instance as ChatPanel)?.EndSession();
         }
 
         private void InterruptEdits()
@@ -643,6 +707,12 @@ namespace CS2M.Networking
                 _networkManager.ProcessEvents();
                 SectorRepair.Poll(this);
                 PollDownloadCache();
+                if (_joinDeadline.Expired(NowMs))
+                {
+                    Log.Warn($"[Join] No progress in {PlayerStatus}.");
+                    Disconnected(DisconnectReason.Timeout);
+                    return;
+                }
                 if (PlayerType == PlayerType.SERVER && PlayerStatus == PlayerStatus.PLAYING) HostRecovery.Poll();
                 if (PlayerType == PlayerType.CLIENT && PlayerStatus == PlayerStatus.PLAYING)
                 {
@@ -761,6 +831,7 @@ namespace CS2M.Networking
 
         public void PlayerStatusChanged(PlayerStatus oldPlayerStatus, PlayerStatus newPlayerStatus)
         {
+            _joinDeadline.Status(newPlayerStatus, NowMs);
             if (_background.SetActive(newPlayerStatus != PlayerStatus.INACTIVE || _retry.Attempt != 0))
             {
                 if (_background.Active)

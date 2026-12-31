@@ -20,6 +20,7 @@ function fixture() {
         "../../mod.json": {default: {id: "CS2M"}},
         "./join-game-menu": {playerStatus: "PlayerStatus"},
         "./map-progress.module.scss": {default: {}},
+        "cs2/ui": {Button: ({children}) => React.createElement("button", null, children)},
         "cs2/api": {
             bindValue: (_, name, initial) => { state[name] = initial; return name; },
             useValue: name => state[name]
@@ -60,6 +61,14 @@ test("one overlay survives closing the join menu and switching to the loading sc
     assert.match(loading, /loading.*LOADING_MAP/);
     assert.doesNotMatch(loading, /UDP|MiB|progressbar|%/);
     assert.equal(render({PlayerStatus: "PLAYING"}), "game");
+});
+
+test("losing the host while the join form is hidden leaves a dismissible offline warning", () => {
+    const render = fixture();
+    assert.match(render({PlayerStatus: "LOADING_MAP"}, "loading"), /LOADING_MAP/);
+    assert.match(render({PlayerStatus: "INACTIVE", SessionLost: true}), /role="alert".*SessionLost.*dismissView/);
+    assert.equal(render({SessionLost: false}), "game");
+    assert.doesNotMatch(render({PlayerStatus: "DIRECT_CONNECT", SessionLost: true}), /SessionLost/);
 });
 
 test("repair progress never leaks into fallback, success or the next download", () => {

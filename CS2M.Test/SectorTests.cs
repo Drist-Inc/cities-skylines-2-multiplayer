@@ -175,7 +175,9 @@ namespace CS2M.Test
             CommandBase RoundTrip(CommandBase value) =>
                 MessagePackSerializer.Deserialize<CommandBase>(MessagePackSerializer.Serialize(value, model), model);
             var msg = new SectorCommand { Survey = 42, Page = 2, Reply = true, Rows = new() { Record(303, "edge") } };
+            msg.Rows[0].ContentDigest = 0xfedcba9812345678;
             var decoded = (SectorCommand)RoundTrip(msg);
+            Assert.That(decoded.Rows[0].ContentDigest, Is.EqualTo(msg.Rows[0].ContentDigest));
             Assert.That(decoded.Rows[0].Key, Is.EqualTo("edge"));
             Assert.That(decoded.Survey, Is.EqualTo(42));
             Assert.That(((CityStatsCommand)RoundTrip(new CityStatsCommand { Lines = 44 })).Lines, Is.EqualTo(44));

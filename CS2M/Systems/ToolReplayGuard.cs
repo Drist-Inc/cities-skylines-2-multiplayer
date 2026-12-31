@@ -78,6 +78,7 @@ namespace CS2M.Systems
             bool Missing(ulong id) => id != 0 && references?.Contains(id) != true;
             if (!TrafficTool.ValidBatch(cmd, Missing)) return "Invalid traffic junction or lane identity";
 
+            bool hasRoute = false;
             foreach (SerializedToolDefinition definition in cmd.Definitions)
             {
                 if (definition == null)
@@ -129,6 +130,11 @@ namespace CS2M.Systems
 
                 if (definition.RouteWaypoints != null)
                 {
+                    // GenerateRoutesSystem.FindSubElements indexes one shared
+                    // preview's points and segments into each route's buffers.
+                    // Two lines in a single preview can overwrite each other.
+                    if (hasRoute) return "Multiple routes in one preview";
+                    hasRoute = true;
                     if (!cmd.AwaitHost) return "Route requires host confirmation";
                     if (definition.OriginalNetId == 0 && definition.Prefab?.IsValid != true)
                         return "Route has no valid prefab or original entity";

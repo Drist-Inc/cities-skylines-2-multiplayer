@@ -14,6 +14,7 @@ import {setVal} from "../api";
 
 export const hostMenuVisible = bindValue<boolean>(mod.id, 'HostMenuVisible');
 export const port = bindValue<number>(mod.id, 'HostPort');
+const hostError = bindValue<string>(mod.id, "HostError", "");
 export const password = bindValue<string>(mod.id, 'Password');
 export const username = bindValue<string>(mod.id, 'Username');
 export const playerStatus = bindValue<string>(mod.id, 'PlayerStatus');
@@ -44,6 +45,7 @@ export const HostGameSettings = () => {
     let usernameValue = useValue(username);
     const status = useValue(playerStatus);
     const players = useValue(connectedPlayers);
+    const error = useValue(hostError);
     const allowVersions = useValue(allowDifferentModVersions);
 
     const enabled = status == "INACTIVE";
@@ -84,6 +86,8 @@ export const HostGameSettings = () => {
                     </NavigationScope>
                 </Scrollable>
                 <div className={GameOptionsCSS.infoColumn}>
+                    {enabled && error && <div role="alert" style={{color: "#ff8080"}}><LocalizedString id={error}/></div>}
+                    <div className={styles.hint}><LocalizedString id="CS2M.UI.HostNetworkHint"/></div>
                     {!enabled && players && players.length > 0 && (
                         <div>
                             {players.map((p: string, idx: number) => <div key={idx}>{p}</div>)}

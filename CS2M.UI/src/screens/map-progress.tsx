@@ -1,4 +1,5 @@
-import {bindValue, useValue} from "cs2/api";
+import {bindValue, trigger, useValue} from "cs2/api";
+import {Button} from "cs2/ui";
 import {LocalizedNumber, LocalizedString, Unit} from "cs2/l10n";
 import type {ModuleRegistryExtend} from "cs2/modding";
 import mod from "../../mod.json";
@@ -11,6 +12,7 @@ const downloadDone = bindValue<number>(mod.id, "DownloadDone", 0);
 const downloadRemaining = bindValue<number>(mod.id, "DownloadRemaining", 0);
 const downloadSpeed = bindValue<number>(mod.id, "DownloadSpeed", 0);
 const downloadTransport = bindValue<string>(mod.id, "DownloadTransport", "");
+const sessionLost = bindValue<boolean>(mod.id, "SessionLost", false);
 const repairDone = bindValue<number>(mod.id, "RepairDone", 0);
 const repairTotal = bindValue<number>(mod.id, "RepairTotal", 0);
 
@@ -52,6 +54,7 @@ function Timings({details}: {details: TransferDetails}) {
 
 function MapProgress() {
     const status = useValue(playerStatus);
+    const disconnected = useValue(sessionLost);
     const wait = useValue(resyncWaitBinding);
     const stage = useValue(downloadStage);
     const done = useValue(downloadDone);
@@ -71,6 +74,16 @@ function MapProgress() {
     const repairing = status === "PLAYING" && stage === "repair" && targets > 0 && checked <= targets;
     let title: string;
     switch (status) {
+        case "INACTIVE":
+            if (!disconnected) return null;
+            return <div className={styles.layer}>
+                <div className={styles.panel} role="alert">
+                    <LocalizedString id="CS2M.UI.SessionLost"/>
+                    <Button className={styles.dismiss} onSelect={() => trigger(mod.id, "DismissSessionLost")}>
+                        <LocalizedString id="CS2M.UI.Coop.dismissView"/>
+                    </Button>
+                </div>
+            </div>;
         case "PLAYING":
             if (summary || starting) {
                 title = summary ? "CS2M.UI.Transfer.ready" : "CS2M.UI.Transfer.sync";

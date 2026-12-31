@@ -219,6 +219,14 @@ namespace CS2M.Helpers
                 case "ping":
                     return "{\"ok\":true,\"pong\":true}";
 #if CS2M_TEST_FAULTS
+                case "test_chat":
+                {
+                    if (Environment.GetEnvironmentVariable("CS2M_TEST_DISPOSABLE") != "1" ||
+                        Chat.Instance is not UI.ChatPanel chat) return "{\"ok\":false}";
+                    var entries = chat.ChatMessages.value;
+                    var last = entries.Count == 0 ? default : entries[entries.Count - 1];
+                    return $"{{\"ok\":true,\"count\":{entries.Count},\"id\":{last.Id},\"probe\":{Bool(last.Text == "CS2M-test")},\"fromHost\":{Bool(last.User == "TestServer")}}}";
+                }
                 case "test_mod_versions":
                     return ProbeModVersions();
                 case "test_traffic":
@@ -469,6 +477,7 @@ namespace CS2M.Helpers
 
                 case "host":
                 {
+                    if (!NetworkInterface.CityReady) return "{\"ok\":false,\"error\":\"city not ready\"}";
                     int port = parts.Length > 1 && int.TryParse(parts[1], out int p) ? p : 4230;
                     string user = parts.Length > 2 ? parts[2] : "Host";
                     string pass = parts.Length > 3 ? parts[3] : "";

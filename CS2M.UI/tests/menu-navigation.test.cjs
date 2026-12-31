@@ -61,7 +61,8 @@ function fixture(menu) {
             ui.buttons.push(disabled ? null : onSelect);
             return children;
         }}, "cs2/l10n": {
-            LocalizedString: ({id}) => id, useLocalization: () => ({translate: id => id})
+            LocalizedString: ({id, args}) => id.startsWith("CS2M.UI.JoinError.") && args
+                ? id + " " + Object.values(args).join(" ") : id, useLocalization: () => ({translate: id => id})
         },
         "../util/export-logs": {ExportLogs: () => "logs"},
         "../util/input-field": {InputField: ({disabled}) => disabled ? "locked" : "input"},
@@ -208,6 +209,30 @@ test("saved profiles expose only their address and login and connect without ref
     assert.match(ui.settings("INACTIVE"), /Servers\.save/);
     assert.ok(ui.buttons.every(action => action === null));
     assert.equal(fixture("host").settings("INACTIVE").includes("Servers."), false);
+});
+
+test("host startup errors and connection guidance appear on the appropriate screen", () => {
+    const host = fixture("host");
+    const join = fixture("join");
+    assert.match(host.settings("INACTIVE"), /HostNetworkHint/);
+    for (const error of ["CS2M.UI.InvalidPort", "CS2M.UI.HostStartFailed"]) {
+        host.state.HostError = error;
+        assert.ok(host.settings("INACTIVE").includes(error));
+        assert.ok(!host.settings("PLAYING").includes(error));
+        assert.ok(!join.settings("INACTIVE").includes(error));
+    }
+    join.state.JoinErrorMessage = ["CS2M.UI.JoinError.HandshakeFailed"];
+    assert.match(join.settings("INACTIVE"), /JoinError.HandshakeFailed/);
+    join.state.JoinErrorMessage = ["precondition:DLCS_MISMATCH", "DLC #64", "DLC #32",
+        "precondition:MOD_BUILDS", "Traffic 1.0", "precondition:MODS_MISMATCH", "City Pack", ""];
+    assert.match(join.settings("INACTIVE"),
+        /DLCS_MISMATCH.server DLC #64.*DLCS_MISMATCH.client DLC #32.*MOD_BUILDS Traffic 1.0.*MODS_MISMATCH.server City Pack/);
+    const dir = path.join(__dirname, "../../lang");
+    for (const file of fs.readdirSync(dir).filter(name => name.endsWith(".json"))) {
+        const locale = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
+        for (const key of ["InvalidPort", "HostStartFailed", "HostNetworkHint", "SessionLost", "JoinError.HandshakeFailed", "JoinError.MOD_BUILDS"])
+            assert.ok(locale["CS2M.UI." + key]?.trim(), file + " " + key);
+    }
 });
 
 test("only the host can allow different mod versions before and during play", () => {

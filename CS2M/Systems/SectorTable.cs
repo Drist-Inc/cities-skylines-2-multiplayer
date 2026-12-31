@@ -154,6 +154,7 @@ namespace CS2M.Systems
     {
         public ulong Id { get; set; }
         public ulong Fingerprint { get; set; }
+        public ulong ContentDigest { get; set; }
         public string Key { get; set; }
         public string Detail { get; set; }
         public float X { get; set; }
@@ -206,6 +207,9 @@ namespace CS2M.Systems
             return h == 0 ? 1UL : h;
         }
 
+        internal static ulong WithContent(ulong fingerprint, ulong digest) =>
+            digest == 0 ? fingerprint : Mix(fingerprint ^ digest);
+
         // Mirror the registry's decimetre hash from the evidence in each row.
         // A familiar prefab and a near position alone never explain an arbitrary hash.
         internal static ulong Fingerprint(SectorRecord row, string prefab)
@@ -220,7 +224,7 @@ namespace CS2M.Systems
                 h = Mix(Mix(h ^ row.Links[0]) ^ row.Links[1]);
                 foreach (float coordinate in row.Curve) Add(coordinate);
             }
-            return h;
+            return WithContent(h, row.ContentDigest);
         }
 
         private static bool ValidKey(SectorRecord row, string[] key)
@@ -276,6 +280,7 @@ namespace CS2M.Systems
             if (a.Fingerprint == 0) return "missing-local";
             if (b.Fingerprint == 0) return "missing-host";
             if (a.Fingerprint == b.Fingerprint) return "unchanged";
+            if (a.ContentDigest != b.ContentDigest) return "content";
             if (!a.CanBind || !b.CanBind) return "missing-identity";
             string[] left = a.Key.Split(Separator, 7), right = b.Key.Split(Separator, 7);
             if (!ValidKey(a, left) || !ValidKey(b, right)) return "invalid-key";
@@ -413,7 +418,8 @@ namespace CS2M.Systems
             for (int i = 0; i < host.Count; i++)
             {
                 var key = (SectorPrecision.BindingKey(host[i]), host[i].Detail);
-                if (!index.TryGetValue(key, out int source) || source == i) return null;
+                if (!index.TryGetValue(key, out int source) || source == i ||
+                    local[source].ContentDigest != host[i].ContentDigest) return null;
                 index.Remove(key);
                 map[i] = source;
             }

@@ -10,7 +10,9 @@ namespace CS2M.Commands.Handler.Internal
         public SpeedPauseHandler()
         {
             TransactionCmd = false;
-            RelayOnServer = true;
+            // The host stamps the decision with its own frame and confirms
+            // it to everyone, including the player who requested the change.
+            RelayOnServer = false;
         }
 
         protected override void Handle(SpeedPauseCommand command)

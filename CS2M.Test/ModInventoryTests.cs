@@ -20,6 +20,40 @@ namespace CS2M.Test
         private sealed class Roads { }
         private sealed class Services { }
 
+        [TestCase("Cities: Skylines II - Bridges", "BridgesId", "Bridges")]
+        [TestCase("  ", "BridgesId", "BridgesId")]
+        [TestCase(null, null, "DLC #64")]
+        public void DlcDifferenceRemainsVisibleWithoutLocalizedMetadata(string backend, string name, string expected) =>
+            Assert.That(DlcCompat.DisplayName(backend, name, 64), Is.EqualTo(expected));
+
+        [Test]
+        public void ExistingBuildIsDistinguishedFromMissingPackagesAndEmptyClientLists()
+        {
+            string host = ModInventory.CodeKey("Traffic", new Version(1, 0), Guid.NewGuid());
+            string client = ModInventory.CodeKey("Traffic", new Version(1, 0), Guid.NewGuid());
+            var offer = new PreconditionsCheckCommand { LoadedMods = new() { client }, Mods = new() };
+            foreach (bool allow in new[] { false, true })
+            {
+                var result = new PreconditionsUtil.Result();
+                PreconditionsUtil.CheckMods(result, new(), new() { host, "City Pack" }, offer, allow);
+                var error = new PreconditionsErrorCommand
+                {
+                    Errors = result.Errors, MissingMods = result.MissingMods,
+                    DifferentBuilds = result.DifferentVersions.Intersect(result.MissingMods).ToList()
+                };
+                var messages = new List<string>();
+                LocalPlayer.AppendModErrors(messages, error, offer.Mods);
+                var expected = new List<string> { "precondition:MODS_MISMATCH", "City Pack", "" };
+                if (!allow) expected.InsertRange(0, new[] { "precondition:MOD_BUILDS", "Traffic 1.0" });
+                Assert.That(messages, Is.EqualTo(expected));
+            }
+            offer.LoadedMods.Clear();
+            var empty = new PreconditionsUtil.Result();
+            PreconditionsUtil.CheckMods(empty, new(), new() { host }, offer);
+            Assert.That(empty.MissingMods, Is.EqualTo(new[] { "Traffic 1.0" }));
+            Assert.That(empty.DifferentVersions, Is.Empty);
+        }
+
         [Test]
         public void DifferentVersionsAreAHostChoiceAndOnlyChangeBuildMatching()
         {

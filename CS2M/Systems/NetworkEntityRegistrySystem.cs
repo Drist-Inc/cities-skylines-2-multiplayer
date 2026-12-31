@@ -20,6 +20,35 @@ using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace CS2M.Systems
 {
+    // Match AreaBoundaryHash for cyclic rotations, consecutive duplicate
+    // vertices and the optional closing vertex in an area buffer.
+    internal struct AreaVertexMean
+    {
+        private double3 _sum;
+        private float3 _first, _last;
+        private int _count;
+
+        internal void Add(float3 point)
+        {
+            if (_count == 0) _first = point;
+            else if (_last.Equals(point)) return;
+            _last = point;
+            _sum += (double3)point;
+            _count++;
+        }
+
+        internal readonly float3 Value
+        {
+            get
+            {
+                if (_count <= 1) return _first;
+                return _last.Equals(_first)
+                    ? (float3)((_sum - (double3)_last) / (_count - 1))
+                    : (float3)(_sum / _count);
+            }
+        }
+    }
+
     public readonly struct WorldChecksumReport
     {
         public readonly int RegisteredCount;
@@ -554,13 +583,10 @@ namespace CS2M.Systems
 
             if (EntityManager.HasBuffer<Game.Areas.Node>(e))
             {
-                var nodes = EntityManager.GetBuffer<Game.Areas.Node>(e, true);
-                if (nodes.Length > 0)
-                {
-                    double3 sum = default;
-                    for (int i = 0; i < nodes.Length; ++i) sum += (double3)nodes[i].m_Position;
-                    return (float3)(sum / nodes.Length);
-                }
+                var center = new AreaVertexMean();
+                foreach (var node in EntityManager.GetBuffer<Game.Areas.Node>(e, true))
+                    center.Add(node.m_Position);
+                return center.Value;
             }
 
             return float3.zero;
@@ -650,6 +676,7 @@ namespace CS2M.Systems
 
             ulong xorAcc = _trees.Xor;
             ulong sumAcc = _trees.Sum;
+            ZoneCellHashes zones = null;
             List<Entity> stale = null;
 
             foreach (var kv in _entityKind)
@@ -694,6 +721,8 @@ namespace CS2M.Systems
                 eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.y * 10f));
                 eh = SplitMix64(eh ^ (ulong)(long)math.round(pos.z * 10f));
                 eh = HashRoad(e, kind, eh);
+                if ((kind & (KindBlock | KindRoute | KindArea | KindEdge | KindNode)) != 0)
+                    eh = SectorPrecision.WithContent(eh, SectorContent(e, kind, ref zones));
 
                 Sectors.Put(netId, eh);
                 xorAcc ^= eh;

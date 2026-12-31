@@ -99,10 +99,16 @@ namespace CS2M.Test
             var offered = Pack.MessagePackSerializer.Serialize<CommandBase>(offer, extra);
             var check = (PreconditionsCheckCommand)Pack.MessagePackSerializer.Deserialize<CommandBase>(offered, plain);
             Assert.That(check.Mods, Is.EqualTo(offer.Mods));
-            var error = new PreconditionsErrorCommand { Errors = PreconditionsUtil.Errors.MODS_MISMATCH };
+            var error = new PreconditionsErrorCommand
+            {
+                Errors = PreconditionsUtil.Errors.MODS_MISMATCH,
+                MissingMods = new() { "Traffic 1.0", "City Pack" }, DifferentBuilds = new() { "Traffic 1.0" }
+            };
             var rejected = Pack.MessagePackSerializer.Serialize<CommandBase>(error, plain);
             var response = (PreconditionsErrorCommand)Pack.MessagePackSerializer.Deserialize<CommandBase>(rejected, extra);
             Assert.That(response.Errors, Is.EqualTo(error.Errors));
+            Assert.That(response.DifferentBuilds, Is.EqualTo(error.DifferentBuilds));
+            Assert.That(response.MissingMods, Is.EqualTo(error.MissingMods));
         }
 
         [Test]

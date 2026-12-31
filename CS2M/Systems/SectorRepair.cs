@@ -264,10 +264,10 @@ namespace CS2M.Systems
                 }
                 if (!complete)
                 {
-                    // An incomplete survey cannot justify a partial edit.
-                    if (_registry.RegisteredCount != _hostCount ||
-                        NetworkInterface.Instance.LocalPlayer.Construction.FailedRevision != 0)
-                        CheckRecovery();
+                    // A large repaint can change more than the survey limit
+                    // without changing the object count. Warn only after the
+                    // usual two stable observations. Never apply a partial edit.
+                    CheckRecovery();
                     return;
                 }
                 // Replay only when a single skipped action accounts for the entire
@@ -284,11 +284,11 @@ namespace CS2M.Systems
                 for (int i = 0; i < Here.Count; i++)
                 {
                     // A change to a node ID also changes its adjacent edges' checksums.
-                    if (Here[i].Key == Remote[i].Key && Here[i].Detail == Remote[i].Detail) continue;
+                    if (SameBindingAndContent(Here[i], Remote[i])) continue;
                     before.Add(Here[i]);
                     after.Add(Remote[i]);
                 }
-                if (!_registry.ApplySectorPlan(before, after))
+                if (before.Count == 0 || !_registry.ApplySectorPlan(before, after))
                 {
                     CheckRecovery();
                     return;
@@ -300,6 +300,16 @@ namespace CS2M.Systems
             finally { End(); }
         }
 
+        internal static bool SameBindingAndContent(SectorRecord a, SectorRecord b) =>
+            a.Key == b.Key && a.Detail == b.Detail && a.ContentDigest == b.ContentDigest;
+
+        internal static bool HasMaterialChange(IReadOnlyList<SectorRecord> local, IReadOnlyList<SectorRecord> host)
+        {
+            for (int i = 0; i < local.Count; i++)
+                if (IsMaterialChange(local[i], host[i])) return true;
+            return false;
+        }
+
         internal static bool IsMaterialChange(SectorRecord a, SectorRecord b)
         {
             double dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
@@ -308,15 +318,13 @@ namespace CS2M.Systems
                 a.Curve != null && b.Curve != null && SectorPrecision.CurveDelta(a.Curve, b.Curve) > 0.02)
                 return true;
             // Upgrades and reconnected roads can keep the same coordinates.
-            return SectorPrecision.Classify(a, b) is "kind" or "prefab" or "bindings";
+            return SectorPrecision.Classify(a, b) is "kind" or "prefab" or "bindings" or "content";
         }
 
         private static void CheckRecovery()
         {
             var local = NetworkInterface.Instance.LocalPlayer;
-            bool material = local.Construction.FailedRevision != 0;
-            for (int i = 0; !material && i < Here.Count; i++)
-                material = IsMaterialChange(Here[i], Remote[i]);
+            bool material = local.Construction.FailedRevision != 0 || HasMaterialChange(Here, Remote);
             if (!local.Recovery.Observe(local.NowMs, _revision, _localHash, _hostHash, Current(local), material))
                 return;
             // Keep checking bindings and leave a full reload to the client.

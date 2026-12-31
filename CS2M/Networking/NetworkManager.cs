@@ -29,7 +29,7 @@ namespace CS2M.Networking
         private const int DefaultDisconnectTimeoutMs = 120000;
         private const int FastUpdateTimeMs = 1;
 
-        private const int HandshakeTimeoutMs = 10000;
+        internal const int HandshakeTimeoutMs = 10000;
         private readonly NetManager _netManager;
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly List<(NetPeer Peer, long Deadline)> _pendingHandshakes = new();
@@ -139,7 +139,8 @@ namespace CS2M.Networking
                     return;
                 }
 
-                if (command is WorldTransferCommand { Kind: WorldTransferKind.Block })
+                if (handler.Channel == DeliveryChannel.Transient ||
+                    command is WorldTransferCommand { Kind: WorldTransferKind.Block })
                 {
                     if (Log.Logger.isTraceEnabled)
                         Log.Trace($"NetworkManager: OnNetworkReceiveEvent [PeerId: {peer.Id}] {command.GetType().Name}");
@@ -151,12 +152,17 @@ namespace CS2M.Networking
 
                 if (command is PreconditionsCheckCommand preconditionsCmd)
                 {
-                    if (_isServer)
+                    if (_isServer && !NetworkInterface.Instance.IsPeerConnected(peer))
                     {
                         ((PreconditionsCheckHandler)handler).HandleOnServer(preconditionsCmd, peer);
                     }
                     return;
                 }
+
+                // A resync client is still on the host's joined list. In-flight
+                // ticks and gameplay must not touch the city being replaced.
+                if (!_isServer && !CanReceiveOnClient(NetworkInterface.Instance.LocalPlayer.PlayerStatus, handler))
+                    return;
 
                 if (_isServer)
                 {
@@ -184,12 +190,16 @@ namespace CS2M.Networking
                             sync?.JoinPaused == true, speed.IsJoinBarrier)) return;
                     }
 
+                    if (command is ChatMessageCommand chat && !ChatMessageHandler.Prepare(chat, senderPlayer.Username))
+                        return;
                     if (command is PlayerCursorCommand cursor)
                         cursor.Username = IndicatorMath.Clean(cursor.Username);
 
                     // Always enforce authoritative sender id on server
                     command.SenderId = senderPlayer.PlayerId;
                 }
+                else if (command is ChatMessageCommand incoming && !ChatMessageHandler.Prepare(incoming, incoming.Username))
+                    return;
 
 #if CS2M_TEST_FAULTS
                 if (!_isServer && command is ToolActionCommand edit &&
@@ -218,6 +228,10 @@ namespace CS2M.Networking
             }
         }
 
+        internal static bool CanReceiveOnClient(PlayerStatus status, CommandHandler handler) =>
+            status == PlayerStatus.PLAYING || handler.AllowBeforeJoined ||
+            (handler is ChatMessageHandler && status is PlayerStatus.DOWNLOADING_MAP or PlayerStatus.LOADING_MAP);
+
         internal static bool RequiresPanelPhase(CommandBase command) =>
             command is PolicyModifyCommand or RouteColorCommand or ServiceBudgetCommand or ServiceFeeCommand
                 or DevTreePurchaseCommand or MapTileUnlockCommand or CustomNameCommand or TaxRateCommand
@@ -243,16 +257,20 @@ namespace CS2M.Networking
                 return;
             }
 
-            SendToPeers(command, excludePeer, channel, false);
+            SendToPeers(command, excludePeer, channel, CommandInternal.Instance.GetCommandHandler(command.GetType()));
         }
+
+        // The roster sent during the handshake is a snapshot. Later joins and
+        // departures also have to reach clients whose maps are still loading.
+        internal static List<Player> BroadcastTargets(NetworkInterface network, CommandHandler handler, bool panel) =>
+            panel || handler?.AllowBeforeJoined == true ? network.PlayerListConnected : network.PlayerListJoined;
 
         // Panel edits committed after a save must follow the same ordered backlog
         // as construction. Serialize at most once, even when some peers are loading.
-        private static void SendToPeers(CommandBase command, NetPeer origin, DeliveryChannel channel, bool beforeJoin)
+        private static void SendToPeers(CommandBase command, NetPeer origin, DeliveryChannel channel, CommandHandler handler)
         {
             bool panel = RequiresPanelPhase(command);
-            var network = NetworkInterface.Instance;
-            var targets = beforeJoin || panel ? network.PlayerListConnected : network.PlayerListJoined;
+            var targets = BroadcastTargets(NetworkInterface.Instance, handler, panel);
             byte[] data = null;
             var mode = GetDeliveryMethod(channel);
             int sent = 0;
@@ -272,7 +290,8 @@ namespace CS2M.Networking
                 player.NetPeer.Send(data, (byte)channel, mode);
                 ++sent;
             }
-            if (sent > 0 && Log.Logger.isDebugEnabled) Log.Debug($"Sending {command.GetType().Name} to {sent} clients");
+            if (sent > 0 && channel != DeliveryChannel.Transient && Log.Logger.isDebugEnabled)
+                Log.Debug($"Sending {command.GetType().Name} to {sent} clients");
         }
 
         private void ListenerOnPeerConnectedEvent(NetPeer peer)
@@ -424,7 +443,7 @@ namespace CS2M.Networking
             }
 
             CommandHandler handler = CommandInternal.Instance.GetCommandHandler(message.GetType());
-            SendToPeers(message, null, handler?.Channel ?? DeliveryChannel.Gameplay, handler?.AllowBeforeJoined == true);
+            SendToPeers(message, null, handler?.Channel ?? DeliveryChannel.Gameplay, handler);
         }
 
         public void SendToClient(NetPeer peer, CommandBase message)
@@ -438,7 +457,8 @@ namespace CS2M.Networking
             byte[] data = CommandInternal.Instance.Serialize(message);
             peer.Send(data, (byte)channel, GetDeliveryMethod(channel));
 
-            if (Log.Logger.isDebugEnabled) Log.Debug($"Sending {message.GetType().Name} to client at {peer.Address}:{peer.Port}");
+            if (channel != DeliveryChannel.Transient && Log.Logger.isDebugEnabled)
+                Log.Debug($"Sending {message.GetType().Name} to client at {peer.Address}:{peer.Port}");
         }
 
         public void SendToServer(CommandBase message)
@@ -459,7 +479,8 @@ namespace CS2M.Networking
             byte[] data = CommandInternal.Instance.Serialize(message);
             server.Send(data, (byte)channel, GetDeliveryMethod(channel));
 
-            if (Log.Logger.isDebugEnabled) Log.Debug($"Sending {message.GetType().Name} to server");
+            if (channel != DeliveryChannel.Transient && Log.Logger.isDebugEnabled)
+                Log.Debug($"Sending {message.GetType().Name} to server");
         }
 
         public bool StartServer(ConnectionConfig connectionConfig)

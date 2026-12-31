@@ -27,6 +27,8 @@ namespace CS2M.UI
         private GameMode _gameMode = GameMode.Other;
         private ValueBinding<bool> _hostMenuVisible;
         private ValueBinding<int> _hostPort;
+        private ValueBinding<string> _hostError;
+        private ValueBinding<bool> _sessionLost;
         private ValueBinding<bool> _allowVersions;
 
         private ValueBinding<string> _joinIPAddress;
@@ -67,7 +69,12 @@ namespace CS2M.UI
 
             AddBinding(new TriggerBinding<string>(Mod.Name, "SetJoinIpAddress", ip => { _joinIPAddress.Update(ip); }));
             AddBinding(new TriggerBinding<int>(Mod.Name, "SetJoinPort", port => { _joinPort.Update(port); }));
-            AddBinding(new TriggerBinding<int>(Mod.Name, "SetHostPort", port => { _hostPort.Update(port); }));
+            AddBinding(new TriggerBinding<int>(Mod.Name, "SetHostPort", port =>
+            {
+                _hostPort.Update(port);
+                _hostError.Update("");
+            }));
+            AddBinding(new TriggerBinding(Mod.Name, "DismissSessionLost", () => _sessionLost.Update(false)));
             AddBinding(new TriggerBinding<string>(Mod.Name, "SetPassword", password => { _password.Update(password); }));
             AddBinding(new TriggerBinding<string>(Mod.Name, "SetUsername", username =>
             {
@@ -87,6 +94,8 @@ namespace CS2M.UI
             AddBinding(_joinIPAddress = new ValueBinding<string>(Mod.Name, "JoinIpAddress", "127.0.0.1"));
             AddBinding(_joinPort = new ValueBinding<int>(Mod.Name, "JoinPort", 4230));
             AddBinding(_hostPort = new ValueBinding<int>(Mod.Name, "HostPort", 4230));
+            AddBinding(_hostError = new ValueBinding<string>(Mod.Name, "HostError", ""));
+            AddBinding(_sessionLost = new ValueBinding<bool>(Mod.Name, "SessionLost", false));
             AddBinding(_password = new ValueBinding<string>(Mod.Name, "Password", ""));
             _playerNames = new PlayerNameStore(UnityEngine.Application.persistentDataPath);
             AddBinding(_username = new ValueBinding<string>(Mod.Name, "Username", _playerNames.Load()));
@@ -197,6 +206,8 @@ namespace CS2M.UI
 
         private void LeaveCitySession()
         {
+            _sessionLost.Update(false);
+            _hostError.Update("");
             var network = NetworkInterface.Instance;
             var player = network.LocalPlayer;
             if (player.PlayerStatus == PlayerStatus.INACTIVE && player.PlayerType == PlayerType.NONE) return;
@@ -241,6 +252,7 @@ namespace CS2M.UI
         private void JoinGame()
         {
             if (HostRecovery.IsRestoring) return;
+            SetJoinErrors();
             RememberUsername();
             NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
             NetworkInterface.Instance.Connect(new ConnectionConfig(_joinIPAddress.value, _joinPort.value, _password.value));
@@ -256,9 +268,25 @@ namespace CS2M.UI
 
         private void HostGame()
         {
+            var network = NetworkInterface.Instance;
+            if (!network.LocalPlayer.CanStartSession) return;
+            if (!NetworkInterface.CityReady)
+            {
+                _hostError.Update("CS2M.UI.HostCityLoading");
+                return;
+            }
+            var config = new ConnectionConfig(_hostPort.value, _password.value);
+            if (!config.HasValidPort)
+            {
+                _hostError.Update("CS2M.UI.InvalidPort");
+                return;
+            }
             RememberUsername();
-            NetworkInterface.Instance.UpdateLocalPlayerUsername(_username.value);
-            NetworkInterface.Instance.StartServer(new ConnectionConfig(_hostPort.value, _password.value));
+            network.UpdateLocalPlayerUsername(_username.value);
+            network.StartServer(config);
+            bool started = network.LocalPlayer.PlayerType == PlayerType.SERVER;
+            _hostError.Update(started ? "" : "CS2M.UI.HostStartFailed");
+            if (started) SetJoinErrors();
         }
 
         private void StopServer()
@@ -268,9 +296,10 @@ namespace CS2M.UI
 
         protected override void OnGamePreload(Purpose purpose, GameMode mode)
         {
-            // Unloading a city does not dispose the mod. Stop networking before
-            // the old world disappears. Game-to-game resync keeps the session.
-            if (mode == GameMode.MainMenu) LeaveCitySession();
+            // New Game and Load Game can go directly from city to city. Only
+            // the client's own snapshot load (including resync) keeps the socket.
+            if (!LocalPlayer.KeepSessionOnPreload(mode, purpose, NetworkInterface.Instance.LocalPlayer.LoadingSave))
+                LeaveCitySession();
             base.OnGamePreload(purpose, mode);
         }
 
@@ -278,6 +307,7 @@ namespace CS2M.UI
         {
             base.OnGameLoadingComplete(purpose, mode);
             _gameMode = mode;
+            if (mode != GameMode.Game) _sessionLost.Update(false);
             _hostMenuVisible.Update(false);
             _joinMenuVisible.Update(false);
         }
@@ -326,6 +356,14 @@ namespace CS2M.UI
         public void SetJoinErrors(params string[] errorMessageKey)
         {
             _joinErrorMessage.Update(errorMessageKey.ToList());
+            var local = NetworkInterface.Instance.LocalPlayer;
+            if (errorMessageKey.Length > 0 && _gameMode == GameMode.MainMenu &&
+                local.PlayerStatus == PlayerStatus.LOADING_MAP && !local.LoadingSave)
+                _joinMenuVisible.Update(true);
+            // The join form is already hidden when the game opens a received save.
+            // Keep a visible warning if the session ends during that load or in play.
+            _sessionLost.Update(errorMessageKey.Length > 0 &&
+                (_gameMode == GameMode.Game || local.LoadingSave));
         }
     }
 }

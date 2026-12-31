@@ -29,6 +29,8 @@ namespace CS2M.Systems
         public int Money { get; set; }
         public bool HasMoney { get; set; }
         public bool UnlimitedMoney { get; set; }
+        public bool HasMoneyDelta { get; set; }
+        public int MoneyDelta { get; set; }
         public int WaterCapacity { get; set; } = -1;
         public int WaterDemand { get; set; } = -1;
         public int SewageCapacity { get; set; } = -1;
@@ -37,9 +39,10 @@ namespace CS2M.Systems
 
         // All fields are scalars. Never give the transport the cached instance,
         // since it sets SenderId before sending.
+        internal CityStatsCommand Copy() => (CityStatsCommand)MemberwiseClone();
         internal CityStatsCommand AsReply(uint request)
         {
-            var copy = (CityStatsCommand)MemberwiseClone();
+            var copy = Copy();
             copy.RequestId = request;
             copy.Reply = true;
             return copy;
@@ -65,6 +68,8 @@ namespace CS2M.Systems
         internal static int Money => _sample?.Money ?? 0;
         internal static bool HasMoney => _sample?.HasMoney ?? false;
         internal static bool UnlimitedMoney => _sample?.UnlimitedMoney ?? false;
+        internal static bool HasMoneyDelta => _sample?.HasMoneyDelta ?? false;
+        internal static int MoneyDelta => _sample?.MoneyDelta ?? 0;
         internal static int WaterCapacity => _sample?.WaterCapacity ?? -1;
         internal static int WaterDemand => _sample?.WaterDemand ?? -1;
         internal static int SewageCapacity => _sample?.SewageCapacity ?? -1;
@@ -111,17 +116,19 @@ namespace CS2M.Systems
         {
             long now = local.NowMs;
             // Sample only from PreSimulation, independently of clicks and network traffic.
-            // Keep the last complete snapshot when paused. A cold paused city reports -1.
+            // During a pause keep the last utility readings. Construction and
+            // loan payments can still change the treasury without a new tick.
             if (local.PlayerType == PlayerType.SERVER && now >= _refreshAt)
             {
                 _refreshAt = now + IntervalMs;
-                if (!system.IsPaused && !system.JoinPaused && !NetworkInterface.Instance.IsTransferringWorld &&
-                    GameManager.instance != null && GameManager.instance.gameMode == GameMode.Game &&
+                if (GameManager.instance != null && GameManager.instance.gameMode == GameMode.Game &&
                     !GameManager.instance.isGameLoading && !GameManager.instance.terminationToken.IsCancellationRequested)
                 {
                     try
                     {
-                        _hostSample = system.SampleStats();
+                        _hostSample = system.JoinPaused || NetworkInterface.Instance.IsTransferringWorld || system.IsPaused
+                            ? system.SampleCity(_hostSample?.Copy() ?? new CityStatsCommand())
+                            : system.SampleStats();
                     }
                     catch (Exception ex)
                     {
@@ -210,9 +217,11 @@ namespace CS2M.Systems
             var grid = World.GetExistingSystemManaged<ElectricityStatisticsSystem>();
             var water = World.GetExistingSystemManaged<WaterStatisticsSystem>();
             var garbage = World.GetExistingSystemManaged<GarbageAccumulationSystem>();
-            var city = _citySystem?.City ?? Entity.Null;
+            var budget = World.GetExistingSystemManaged<CityServiceBudgetSystem>();
             var stats = new CityStatsCommand
             {
+                // Same hourly estimate as ToolbarBottomUISystem.moneyDelta.
+                HasMoneyDelta = budget != null, MoneyDelta = budget?.GetMoneyDelta() ?? 0,
                 Lines = _transportLines.CalculateEntityCount(),
                 Services = _serviceBuildings.CalculateEntityCount(),
                 Produced = grid?.production ?? -1, Consumed = grid?.consumption ?? -1,
@@ -223,6 +232,12 @@ namespace CS2M.Systems
                 SewageDemand = water?.sewageConsumption ?? -1,
                 GarbageProduction = garbage?.garbageAccumulation ?? -1
             };
+            return SampleCity(stats);
+        }
+
+        internal CityStatsCommand SampleCity(CityStatsCommand stats)
+        {
+            var city = _citySystem?.City ?? Entity.Null;
             if (city == Entity.Null || !EntityManager.Exists(city)) return stats;
             if (EntityManager.HasComponent<Population>(city))
                 stats.Residents = EntityManager.GetComponentData<Population>(city).m_Population;

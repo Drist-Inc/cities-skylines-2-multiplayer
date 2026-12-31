@@ -132,15 +132,32 @@ async function areas() {
  }
 }
 // Only available in an explicit CS2M_TEST_FAULTS build with CS2M_TEST_DISPOSABLE=1.
-async function recovery() {
- const until = async (label, check, limit = 30000) => {
+async function until(label, check, limit = 30000) {
    const start = Date.now()
    while (Date.now() - start < limit) {
      if (await check()) return Date.now() - start
      await sleep(80)
    }
    throw Error('timeout '+label)
+}
+async function checkSession() {
+ const initial = await both('test_chat')
+ assert.ok(initial.every(x=>x.ok), 'Requires disposable test profiles')
+ for (const sender of [h,c]) {
+   const before = await both('test_chat')
+   await edit(sender,'chat CS2M-test')
+   await until('chat delivery',async()=> (await both('test_chat')).every((x,i)=>
+     x.id===before[i].id+1 && x.probe && x.fromHost===(sender===h)),5000)
  }
+ for (const [sender,speed] of [[h,2],[c,1],[h,0]]) {
+   await edit(sender,'speed '+speed)
+   await until('speed '+speed,async()=> (await both('test_speed')).every(x=>x.speed===speed),5000)
+ }
+ const tail = (await c('test_chat')).id
+ out({chatTail:tail,speeds:[2,1,0]})
+ return tail
+}
+async function recovery() {
  const start = await verify('fault baseline')
  const trees = async () => (await both('nearby -635 70 12 tree')).map(p=>p.items.map(t=>[t.netId,t.x]))
  assert.deepEqual(await trees(),[[],[]])
@@ -234,15 +251,22 @@ async function main(){
  }
  const tile=await h('find_tile')
  assert.ok(Math.abs(tile.x+623)<2&&Math.abs(tile.z)<2,'Expected a new Plains test city')
- if (['--networks','--areas','--recovery','--reconnect','--interrupted-load'].some(flag=>process.argv.includes(flag))) {
+ if (['--networks','--areas','--recovery','--reconnect','--interrupted-load','--session'].some(flag=>process.argv.includes(flag))) {
    assert.equal(host.username,'TestServer')
    assert.equal(client.username,'TestClient')
    await h('speed 0')
+   const tail=process.argv.includes('--session') ? await checkSession() : null
    if (process.argv.includes('--networks')) await networks()
    if (process.argv.includes('--areas')) await areas()
    if (process.argv.includes('--recovery')) await recovery()
    if (process.argv.includes('--reconnect')) await reconnect(false)
    if (process.argv.includes('--interrupted-load')) await reconnect(true)
+   if (tail!==null) {
+     const chat=await c('test_chat')
+     assert.ok(chat.ok && chat.id>=tail && chat.count>=Math.min(tail,200),'Chat history lost on reconnect')
+     assert.ok((await both('test_speed')).every(x=>x.speed===0),'Paused city resumed on join')
+     out({afterSession:chat,paused:true})
+   }
    return
  }
  const baseline=await verify('test city')

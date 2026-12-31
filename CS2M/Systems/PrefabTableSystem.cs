@@ -27,6 +27,14 @@ namespace CS2M.Systems
 
         public bool IsValid => !string.IsNullOrEmpty(TypeName) && !string.IsNullOrEmpty(Name);
 
+        // A named built-in can shadow a mod asset whose PrefabID also has a
+        // hash. Send the short key only if replay selects the exact source.
+        internal bool ConfirmSource(Entity source, Entity resolved, out NetPrefabKey key)
+        {
+            key = IsValid && source != Entity.Null && source == resolved ? this : null;
+            return key != null;
+        }
+
         public override string ToString() => $"{TypeName}:{Name}";
     }
 
@@ -87,6 +95,14 @@ namespace CS2M.Systems
         public bool TryGetPrefabKey(Entity prefabEntity, out NetPrefabKey key)
         {
             key = null;
+            return TryReadPrefabKey(prefabEntity, out var candidate) &&
+                TryResolvePrefab(candidate, out var resolved) &&
+                candidate.ConfirmSource(prefabEntity, resolved, out key);
+        }
+
+        private bool TryReadPrefabKey(Entity prefabEntity, out NetPrefabKey key)
+        {
+            key = null;
             if (_prefabSystem == null || !IsLivePrefab(prefabEntity))
             {
                 return false;
@@ -103,7 +119,7 @@ namespace CS2M.Systems
 
         public string GetPrefabDebugName(Entity prefabEntity)
         {
-            if (TryGetPrefabKey(prefabEntity, out NetPrefabKey key))
+            if (TryReadPrefabKey(prefabEntity, out NetPrefabKey key))
             {
                 return key.ToString();
             }

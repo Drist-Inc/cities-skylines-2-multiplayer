@@ -9,5 +9,6 @@ namespace CS2M.Commands.Data.Internal
         /// </summary>
         public PreconditionsUtil.Errors Errors { get; set; }
         public System.Collections.Generic.List<string> MissingMods { get; set; }
+        public System.Collections.Generic.List<string> DifferentBuilds { get; set; }
     }
 }

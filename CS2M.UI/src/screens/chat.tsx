@@ -12,6 +12,7 @@ import styles from "./chat.module.scss";
 import mod from "../../mod.json";
 
 interface Message {
+    id: number;
     timestamp: string;
     user: string;
     text: string;
@@ -65,7 +66,6 @@ const ChatComposer = ({onSend}: {onSend: () => void}) => {
     const {translate} = useLocalization();
     const value = useValue(localChatMessageBinding);
     const send = () => {
-        if (!value.trim()) return;
         onSend();
         trigger(mod.id, "SendChatMessage");
     };
@@ -73,6 +73,7 @@ const ChatComposer = ({onSend}: {onSend: () => void}) => {
     return (
         <PanelSection>
             <TextInput className={styles.messageInput}
+                       maxLength={1024}
                        showHint={true}
                        value={value}
                        placeholder={<LocalizedString id="CS2M.UI.ChatPanel.ChatMessageInput"/>}
@@ -116,7 +117,7 @@ export const ChatPanel = (e: any) => {
         // Coherent may finish laying out wrapped messages on the next frame.
         const frame = window.requestAnimationFrame(scrollToLatest);
         return () => window.cancelAnimationFrame(frame);
-    }, [chatMessages.length, scrollToLatest]);
+    }, [chatMessages[chatMessages.length - 1]?.id, scrollToLatest]);
 
     return (
         <SocialPanelLayout className={styles.socialPanelLayoutContent}>
@@ -128,8 +129,8 @@ export const ChatPanel = (e: any) => {
                    onClose={e.onClose}>
                 <Scrollable ref={viewport} controller={controller} onScroll={rememberScroll}
                             autoScroll={false} smooth={false} className={styles.history}>
-                    {chatMessages.map((message, index) => (
-                        <div key={index} className={message.user === currentUsername ? styles.chatBubbleRight : styles.chatBubble}>
+                    {chatMessages.map(message => (
+                        <div key={message.id} className={message.user === currentUsername ? styles.chatBubbleRight : styles.chatBubble}>
                             <div className={styles.content}>
                                 <div className={styles.header}>
                                     <PlayerName name={message.user} active={status === "PLAYING" && message.user !== currentUsername}/>

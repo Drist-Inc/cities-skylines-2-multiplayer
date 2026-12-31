@@ -4,12 +4,14 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using CS2M.API.Commands;
 using CS2M.Commands.Data.City;
+using CS2M.Commands.Data.Tools;
 using CS2M.Commands.Handler.City;
 using CS2M.Systems;
 using MsgPack::MessagePack;
 using MsgPack::MessagePack.Attributeless;
 using NUnit.Framework;
 using Unity.Entities;
+using Junction = Game.Prefabs.CompositionFlags.General;
 
 namespace CS2M.Test
 {
@@ -47,6 +49,63 @@ namespace CS2M.Test
             Assert.That(name.IsCityTarget, Is.True);
             Assert.That(name.TargetNetId, Is.Zero);
             Assert.That(name.Name, Is.EqualTo("Новый город"));
+            var street = (CustomNameCommand)Copy(new CustomNameCommand
+            {
+                StreetEdges = new ulong[] { 8, 41, ulong.MaxValue }, Name = "Лесная улица"
+            });
+            Assert.That(street.StreetEdges, Is.EqualTo(new ulong[] { 8, 41, ulong.MaxValue }));
+            Assert.That(street.Name, Is.EqualTo("Лесная улица"));
+            Assert.That(CustomNameHandler.HasSingleTarget(street), Is.True);
+            street.TargetNetId = 8;
+            Assert.That(CustomNameHandler.HasSingleTarget(street), Is.False);
+            street.TargetNetId = 0;
+            street.IsCityTarget = true;
+            Assert.That(CustomNameHandler.HasSingleTarget(street), Is.False);
+            Assert.That(new CustomNameHandler().RelayOnServer, Is.False);
+        }
+
+        [Test]
+        public void StreetRenameRequiresTheSameCompleteSetOfEdges()
+        {
+            var local = new ulong[] { 12, 3, 5 };
+            Assert.That(StreetName.Normalize(local), Is.True);
+            Assert.That(StreetName.Matches(new ulong[] { 3, 5, 12 }, local), Is.True);
+            Assert.That(StreetName.Matches(new ulong[] { 3, 5 }, local), Is.False);
+            Assert.That(StreetName.Matches(new ulong[] { 3, 5, 12, 42 }, local), Is.False);
+            Assert.That(StreetName.Matches(new ulong[] { 3, 5, 10 }, local), Is.False);
+            Assert.That(StreetName.Matches(new ulong[] { 3, 3, 12 }, local), Is.False);
+            Assert.That(StreetName.Matches(local, null), Is.False);
+            Assert.That(StreetName.Normalize(Array.Empty<ulong>()), Is.False);
+            Assert.That(StreetName.Normalize(new ulong[] { 0, 5 }), Is.False);
+            Assert.That(StreetName.Normalize(new ulong[] { 3, 5, 3 }), Is.False);
+        }
+
+        [Test]
+        public void JunctionUpgradePreservesTrafficLightsStopAndExplicitRemoval()
+        {
+            var model = MessagePackSerializerOptions.Standard.Configure()
+                .BetterGraphOf(typeof(CommandBase), typeof(CommandBase).Assembly, typeof(ToolActionCommand).Assembly)
+                .Build();
+            var guard = new ToolReplayGuard();
+            foreach (var flags in new[] { Junction.TrafficLights, Junction.RemoveTrafficLights, Junction.AllWayStop, (Junction)0 })
+            {
+                var change = new ToolActionCommand
+                {
+                    SenderId = 1, ActionSeq = 10, ToolName = "Net Tool", AwaitHost = true,
+                    References = { new() { NetId = 12, CanonicalKey = "junction" } },
+                    Definitions = { new()
+                    {
+                        OriginalNetId = 12, Flags = (uint)Game.Tools.CreationFlags.Upgrade,
+                        Upgraded = new UpgradedDto { General = (uint)flags }
+                    } }
+                };
+                var bytes = MessagePackSerializer.Serialize<CommandBase>(change, model);
+                var received = (ToolActionCommand)MessagePackSerializer.Deserialize<CommandBase>(bytes, model);
+                Assert.That(guard.GetRejection(received, validateDependencies: true), Is.Null);
+                Assert.That(received.Definitions[0].Upgraded.General, Is.EqualTo((uint)flags));
+                received.References.Clear();
+                Assert.That(guard.GetRejection(received, validateDependencies: true), Is.Not.Null);
+            }
         }
 
         [TestCase(TaxChangeKind.Area, 4, 0L, 4, -1)]

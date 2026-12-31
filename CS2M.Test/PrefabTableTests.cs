@@ -9,6 +9,18 @@ namespace CS2M.Test
         private static Entity Prefab(int index) => new Entity { Index = index, Version = 1 };
 
         [Test]
+        public void AMatchingBuiltInNameCannotStandInForTheSelectedAsset()
+        {
+            var candidate = new NetPrefabKey("BuildingPrefab", "Recycling Centre");
+            Assert.That(candidate.ConfirmSource(Prefab(1), Prefab(2), out var wrong), Is.False);
+            Assert.That(wrong, Is.Null);
+            Assert.That(candidate.ConfirmSource(Prefab(1), new Entity { Index = 1, Version = 2 }, out _), Is.False);
+            Assert.That(candidate.ConfirmSource(Entity.Null, Entity.Null, out _), Is.False);
+            Assert.That(candidate.ConfirmSource(Prefab(1), Prefab(1), out var original), Is.True);
+            Assert.That(original, Is.SameAs(candidate));
+        }
+
+        [Test]
         public void FallbackRequiresExactTypeAndName()
         {
             var index = new PrefabFallbackIndex();

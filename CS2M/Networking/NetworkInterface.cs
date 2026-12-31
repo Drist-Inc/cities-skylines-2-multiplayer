@@ -11,6 +11,8 @@ using CS2M.Commands.Data.Internal;
 using CS2M.Helpers;
 using CS2M.Mods;
 using CS2M.Systems;
+using Game;
+using Game.SceneFlow;
 using LiteNetLib;
 using Unity.Entities;
 
@@ -98,17 +100,32 @@ namespace CS2M.Networking
             LocalPlayer.UpdateUsername(username);
         }
 
+        // The game switches to Game mode before its initial simulation warmup
+        // completes. A save taken then misses the remaining host-only frames.
+        internal static bool CanHostCity(GameMode mode, bool loading) => mode == GameMode.Game && !loading;
+
+        internal static bool CityReady => GameManager.instance is { } game &&
+            CanHostCity(game.gameMode, game.isGameLoading) && !game.terminationToken.IsCancellationRequested;
+
         public void StartServer(ConnectionConfig connectionConfig)
         {
-            if (!LocalPlayer.CanStartSession) return;
+            if (!LocalPlayer.CanStartSession || connectionConfig?.HasValidPort != true || !CityReady) return;
             ResetPlayerLists();
             LocalPlayer.PlayerId = 0;
             Command.LocalPlayerId = 0;
-            World.DefaultGameObjectInjectionWorld?
-                .GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
-                .EnsureAllPersistentEntitiesRegistered();
-            if (LocalPlayer.Playing(connectionConfig)) HostRecovery.Start();
-            else LocalPlayer.PlayerId = Command.LocalPlayerId = -1;
+            try
+            {
+                World.DefaultGameObjectInjectionWorld?
+                    .GetOrCreateSystemManaged<NetworkEntityRegistrySystem>()
+                    .EnsureAllPersistentEntitiesRegistered();
+                if (LocalPlayer.Playing(connectionConfig)) HostRecovery.Start();
+                else LocalPlayer.PlayerId = Command.LocalPlayerId = -1;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Host] Could not start server on UDP port {connectionConfig.Port}. {ex}");
+                StopServer();
+            }
         }
 
         public void StopServer()
@@ -296,8 +313,7 @@ namespace CS2M.Networking
                 LocalPlayer.PlayerStatus != PlayerStatus.CONNECTION_ESTABLISHED) return;
             ResetPlayerLists();
             LocalPlayer.PlayerId = cmd.AssignedPlayerId;
-            if (!LocalPlayer.Review.Enter(cmd.CitySession, LocalPlayer.Username))
-                ToolSyncState.History.Clear();
+            LocalPlayer.EnterCitySession(cmd.CitySession);
             Command.LocalPlayerId = cmd.AssignedPlayerId;
 
             if (cmd.JoinedPlayerIds != null && cmd.JoinedPlayerNames != null)

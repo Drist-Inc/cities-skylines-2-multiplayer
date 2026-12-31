@@ -17,6 +17,7 @@ type Overview = {
     reason: string, outbox: number, differences: number, focus: boolean, lastPacket: number,
     population: number, lines: number, services: number, production: number, demand: number,
     money: number, hasMoney: boolean, unlimitedMoney: boolean,
+    hasMoneyDelta: boolean, moneyDelta: number,
     waterCapacity: number, waterDemand: number, sewageCapacity: number, sewageDemand: number,
     garbageProduction: number
 };
@@ -349,6 +350,12 @@ const CoopPanel = (props: {onClose: () => void}) => {
                         <span className={data.hasMoney && !data.unlimitedMoney && data.money < 0 ? styles.error : undefined}>
                             {!data.hasMoney ? "?" : data.unlimitedMoney ? <L label="unlimited"/> :
                                 <LocalizedNumber value={data.money} unit={Unit.Money}/>}
+                        </span>
+                    </div>
+                    <div className={styles.row}>
+                        <span><L label="moneyDelta"/></span>
+                        <span className={data.hasMoneyDelta && data.moneyDelta < 0 ? styles.error : undefined}>
+                            {data.hasMoneyDelta ? <LocalizedNumber value={data.moneyDelta} unit={Unit.MoneyPerHour}/> : "?"}
                         </span>
                     </div>
                     <UtilityLoad label="electricity" demand={data.demand} capacity={data.production} unit={Unit.Power}/>

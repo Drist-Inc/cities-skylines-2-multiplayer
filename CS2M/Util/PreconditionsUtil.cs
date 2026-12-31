@@ -70,7 +70,7 @@ namespace CS2M.Util
                 return;
             }
             var missing = required.Except(remote.LoadedMods, StringComparer.Ordinal).ToList();
-            if (allowDifferentModVersions && missing.Count > 0)
+            if (missing.Count > 0)
             {
                 // One client package must never satisfy two different required builds.
                 var host = required.Distinct(StringComparer.Ordinal).ToLookup(ModInventory.BuildIdentity, StringComparer.Ordinal);
@@ -78,13 +78,13 @@ namespace CS2M.Util
                 foreach (string key in missing)
                 {
                     var identity = ModInventory.BuildIdentity(key);
-                    if (identity != null && host[identity].Count() == 1 && client[identity].Count() == 1)
+                    bool differentBuild = identity != null && host[identity].Count() == 1 && client[identity].Count() == 1;
+                    if (differentBuild)
                         result.DifferentVersions.Add(ModInventory.DisplayName(key));
-                    else
+                    if (!allowDifferentModVersions || !differentBuild)
                         result.MissingMods.Add(ModInventory.DisplayName(key));
                 }
             }
-            else result.MissingMods = missing.Select(ModInventory.DisplayName).ToList();
             if (result.MissingMods.Count != 0 ||
                 !unavailable && !new HashSet<string>(integrations, StringComparer.Ordinal).SetEquals(remote.Mods))
                 result.Errors |= Errors.MODS_MISMATCH;

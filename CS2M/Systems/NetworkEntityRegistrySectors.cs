@@ -3,11 +3,35 @@ using System.Collections.Generic;
 using Game.Common;
 using Game.Net;
 using Game.Tools;
+using Game.Zones;
 using Unity.Entities;
 using Unity.Mathematics;
 
 namespace CS2M.Systems
 {
+    // Local zone indices may differ after loading the same assets in a different
+    // order. Resolve each used type once per sample, regardless of block count.
+    internal sealed class ZoneCellHashes
+    {
+        private readonly Dictionary<ushort, ulong> _prefabs = new();
+        private readonly Func<ZoneType, ulong> _resolve;
+
+        internal ZoneCellHashes(Func<ZoneType, ulong> resolve) => _resolve = resolve;
+
+        internal void Add(ref OutcomeHash hash, Cell cell)
+        {
+            var zone = cell.m_Zone;
+            if (zone.Equals(ZoneType.None))
+            {
+                hash.Add(0);
+                return;
+            }
+            if (!_prefabs.TryGetValue(zone.m_Index, out var value))
+                _prefabs.Add(zone.m_Index, value = _resolve(zone));
+            hash.Add(value);
+        }
+    }
+
     public partial class NetworkEntityRegistrySystem
     {
         internal readonly SectorTable Sectors = new();
@@ -36,6 +60,64 @@ namespace CS2M.Systems
             return HashPoint(HashPoint(HashPoint(HashPoint(seed, curve.a), curve.b), curve.c), curve.d);
         }
 
+        private ZoneCellHashes NewZoneSample()
+        {
+            var zones = World.GetExistingSystemManaged<Game.Prefabs.ZoneSystem>();
+            return new ZoneCellHashes(type =>
+            {
+                var prefab = zones == null ? Entity.Null : zones.GetPrefab(type);
+                return prefab == Entity.Null ? ulong.MaxValue : GetCachedPrefabHash(prefab);
+            });
+        }
+
+        // The position and prefab survive repainting a block, editing a line,
+        // upgrading one road side or redrawing a district around the same center.
+        // Fold the authored state into the existing registry walk.
+        private ulong SectorContent(Entity entity, byte kind, ref ZoneCellHashes zones)
+        {
+            var em = EntityManager;
+            var hash = new OutcomeHash();
+            if ((kind & KindBlock) != 0 && em.HasBuffer<Cell>(entity))
+            {
+                zones ??= NewZoneSample();
+                var block = em.GetComponentData<Block>(entity);
+                hash.ZoneShape(block);
+                foreach (var cell in em.GetBuffer<Cell>(entity, true)) zones.Add(ref hash, cell);
+                return hash.Value;
+            }
+            if ((kind & KindRoute) != 0 && em.HasComponent<Game.Routes.TransportLine>(entity) &&
+                em.HasBuffer<Game.Routes.RouteWaypoint>(entity))
+            {
+                foreach (var item in em.GetBuffer<Game.Routes.RouteWaypoint>(entity, true))
+                {
+                    var point = item.m_Waypoint;
+                    ulong id = OutcomeLink(point);
+                    var stop = id != 0 && em.HasComponent<Game.Routes.Connected>(point)
+                        ? em.GetComponentData<Game.Routes.Connected>(point).m_Connected : Entity.Null;
+                    hash.Waypoint(id, OutcomeLink(stop));
+                }
+                return hash.Value;
+            }
+            if ((kind & KindArea) != 0)
+            {
+                if (em.HasComponent<Game.Areas.MapTile>(entity))
+                    return em.HasComponent<Native>(entity) ? 1UL : 2UL;
+                if (DistrictDeletePatch.IsDistrict(em, entity) && em.HasBuffer<Game.Areas.Node>(entity))
+                {
+                    var boundary = new AreaBoundaryHash();
+                    foreach (var node in em.GetBuffer<Game.Areas.Node>(entity, true))
+                        boundary.Add(new float3(node.m_Position.x, 0, node.m_Position.z), 0);
+                    return boundary.Value;
+                }
+            }
+            if ((kind & (KindEdge | KindNode)) != 0 && em.HasComponent<Upgraded>(entity))
+            {
+                hash.Upgrade(em.GetComponentData<Upgraded>(entity));
+                return hash.Value;
+            }
+            return 0;
+        }
+
         internal SectorRecord ReadSectorRecord(ulong id, ulong fingerprint)
         {
             var item = new SectorRecord { Id = id, Fingerprint = fingerprint };
@@ -48,6 +130,8 @@ namespace CS2M.Systems
             item.Z = p.z;
             item.Key = GetCanonicalKey(entity);
             item.Detail = Describe(entity);
+            ZoneCellHashes zones = null;
+            item.ContentDigest = SectorContent(entity, ClassifyEntity(entity), ref zones);
             item.Links = ReadSectorLinks(entity, item);
             if (item.Links is { Length: > 0 } && TrySurfaceChild(entity, out var pose, out _))
                 item.Rotation = new[] { pose.Qx, pose.Qy, pose.Qz, pose.Qw };
@@ -119,6 +203,7 @@ namespace CS2M.Systems
                 var expected = local[map[i]];
                 var current = ReadSectorRecord(expected.Id, expected.Fingerprint);
                 if (current == null || current.Key != expected.Key || current.Detail != expected.Detail ||
+                    current.ContentDigest != expected.ContentDigest ||
                     !TryGetEntity(expected.Id, out entities[i]) ||
                     !TryGetNetId(entities[i], out ulong prior) || prior != expected.Id) return false;
                 if (EntityManager.HasComponent<Game.Objects.Tree>(entities[i]) && ClassifyEntity(entities[i]) == KindTree &&

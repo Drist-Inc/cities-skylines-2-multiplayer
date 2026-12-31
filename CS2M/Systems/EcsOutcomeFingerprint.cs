@@ -37,6 +37,57 @@ namespace CS2M.Systems
             Point(math.forward(rotation), 100);
             Point(math.mul(rotation, new float3(0, 1, 0)), 100);
         }
+
+        // Use the same precision as the zone binding key on every peer.
+        internal void ZoneShape(Block block)
+        {
+            Add((uint)block.m_Size.x);
+            Add((uint)block.m_Size.y);
+            Number(block.m_Direction.x);
+            Number(block.m_Direction.y);
+        }
+
+        internal void Upgrade(Upgraded upgrade)
+        {
+            var flags = upgrade.m_Flags;
+            Add((uint)flags.m_General);
+            Add((uint)flags.m_Left);
+            Add((uint)flags.m_Right);
+        }
+
+        internal void Waypoint(ulong point, ulong stop)
+        {
+            Add(point);
+            Add(stop);
+        }
+    }
+
+    // Keep adjacent pairs even when the polygon starts at a different vertex
+    // or the game writes the closing vertex twice.
+    internal struct AreaBoundaryHash
+    {
+        private OutcomeSet _segments;
+        private ulong _first, _previous;
+
+        internal void Add(float3 position, float elevation)
+        {
+            var vertex = new OutcomeHash();
+            vertex.Point(position);
+            vertex.Number(elevation);
+            if (_first == 0) _first = vertex.Value;
+            else _segments.Boundary(_previous, vertex.Value);
+            _previous = vertex.Value;
+        }
+
+        internal readonly ulong Value
+        {
+            get
+            {
+                var closed = _segments;
+                closed.Boundary(_previous, _first);
+                return closed.Value;
+            }
+        }
     }
 
     // Parallel jobs can populate buffers in a different order. Include multiplicity.
@@ -149,19 +200,9 @@ namespace CS2M.Systems
                 ZoneOutcome(entity, ref hash);
             if (em.HasBuffer<Game.Areas.Node>(entity))
             {
-                // Preserve adjacent pairs, independent of starting node and winding.
-                var boundary = new OutcomeSet();
-                ulong first = 0, previous = 0;
+                var boundary = new AreaBoundaryHash();
                 foreach (var node in em.GetBuffer<Game.Areas.Node>(entity, true))
-                {
-                    var vertex = new OutcomeHash();
-                    vertex.Point(node.m_Position);
-                    vertex.Number(node.m_Elevation);
-                    if (first == 0) first = vertex.Value;
-                    else boundary.Boundary(previous, vertex.Value);
-                    previous = vertex.Value;
-                }
-                boundary.Boundary(previous, first);
+                    boundary.Add(node.m_Position, node.m_Elevation);
                 hash.Add(boundary.Value);
             }
             if ((kind & KindRoute) != 0)
@@ -236,12 +277,7 @@ namespace CS2M.Systems
                 hash.Number(height.y);
             }
             if (em.HasComponent<Upgraded>(entity))
-            {
-                var flags = em.GetComponentData<Upgraded>(entity).m_Flags;
-                hash.Add((uint)flags.m_General);
-                hash.Add((uint)flags.m_Left);
-                hash.Add((uint)flags.m_Right);
-            }
+                hash.Upgrade(em.GetComponentData<Upgraded>(entity));
         }
 
         private void ZoneOutcome(Entity entity, ref OutcomeHash hash)
@@ -249,10 +285,7 @@ namespace CS2M.Systems
             var em = EntityManager;
             var block = em.GetComponentData<Block>(entity);
             hash.Point(block.m_Position);
-            hash.Number(block.m_Direction.x, 100);
-            hash.Number(block.m_Direction.y, 100);
-            hash.Add((uint)block.m_Size.x);
-            hash.Add((uint)block.m_Size.y);
+            hash.ZoneShape(block);
             if (!em.HasBuffer<Cell>(entity)) return;
             var zones = World.GetExistingSystemManaged<Game.Prefabs.ZoneSystem>();
             // ZoneType indices are local. Ignore occupancy, preview and other cell flags.

@@ -63,6 +63,10 @@ export const JoinGameSettings = () => {
                     message = <LocalizedString id={err_id} args={{SERVER: errMsg[++i], CLIENT: errMsg[++i]}}/>;
                     break;
                 }
+                case "MOD_BUILDS": {
+                    message = <LocalizedString id="CS2M.UI.JoinError.MOD_BUILDS" args={{SERVER: errMsg[++i]}}/>;
+                    break;
+                }
                 case "DLCS_MISMATCH":
                 case "SYNC_UNAVAILABLE":
                 case "MODS_MISMATCH": {

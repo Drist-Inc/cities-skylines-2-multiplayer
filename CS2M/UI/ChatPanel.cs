@@ -3,6 +3,7 @@ using CS2M.API;
 using CS2M.API.Networking;
 using CS2M.Commands;
 using CS2M.Commands.Data.Internal;
+using CS2M.Commands.Handler.Internal;
 using CS2M.Networking;
 using CS2M.Systems;
 using CS2M.Util;
@@ -22,12 +23,14 @@ namespace CS2M.UI
     {
         public readonly struct Message : IJsonWritable
         {
+            public int Id { get; }
             public string Timestamp { get; }
             public string User { get; }
             public string Text { get; }
 
-            public Message(string timestamp, string user, string text)
+            public Message(string timestamp, string user, string text, int id = 0)
             {
+                Id = id;
                 Timestamp = timestamp;
                 User = user;
                 Text = text;
@@ -36,6 +39,8 @@ namespace CS2M.UI
             public void Write(IJsonWriter writer)
             {
                 writer.TypeBegin(this.GetType().FullName);
+                writer.PropertyName("id");
+                writer.Write(Id);
                 writer.PropertyName("timestamp");
                 writer.Write(this.Timestamp);
                 writer.PropertyName("user");
@@ -76,15 +81,12 @@ namespace CS2M.UI
 
         private void UpdateChatMessage(string message)
         {
-            if (message.EndsWith("\n"))
-            {
-                // User has pressed 'Enter' so we send the message they have input.
-                SendMessage();
-            }
-            else
-            {
-                LocalChatMessage.Update(message);
-            }
+            message ??= string.Empty;
+            bool submit = message.EndsWith("\n", StringComparison.Ordinal);
+            string value = submit ? message.TrimEnd('\r', '\n') : message;
+            if (value.Length > ChatMessageHandler.MaxLength) return;
+            LocalChatMessage.Update(value);
+            if (submit) SendMessage();
         }
 
         internal void RequestResync() => RequestResync(ResyncOrigin.Toolbar);
@@ -184,7 +186,8 @@ namespace CS2M.UI
                 return;
             }
 
-            if (text.Equals("/resync", StringComparison.OrdinalIgnoreCase))
+            if (text.Equals("/resync", StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("/sync", StringComparison.OrdinalIgnoreCase))
             {
                 RequestResync(ResyncOrigin.Chat);
                 LocalChatMessage.Update(string.Empty);
@@ -209,11 +212,27 @@ namespace CS2M.UI
             LocalChatMessage.Update(string.Empty);
         }
 
+        internal static void Append(List<Message> history, string timestamp, string sender, string msg)
+        {
+            // The UI binding serializes the whole list for each notification.
+            const int limit = 200;
+            int id = history.Count == 0 ? 1 : history[history.Count - 1].Id + 1;
+            if (history.Count >= limit) history.RemoveRange(0, history.Count - limit + 1);
+            history.Add(new Message(timestamp, sender, msg, id));
+        }
+
         private void PrintMessage(string sender, string msg)
         {
-            Log.Info($"Chat message: [{sender}] - {msg}");
-            ChatMessages.value.Add(new Message(DateTime.Now.ToShortTimeString(), sender, msg));
+            Append(ChatMessages.value, DateTime.Now.ToShortTimeString(), sender, msg);
             ChatMessages.TriggerUpdate();
+        }
+
+        internal void EndSession()
+        {
+            ChatMessages.value.Clear();
+            ChatMessages.TriggerUpdate();
+            LocalChatMessage.Update(string.Empty);
+            CurrentUsername.Update(string.Empty);
         }
 
         /// <summary>

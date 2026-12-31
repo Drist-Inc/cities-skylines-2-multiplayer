@@ -24,6 +24,11 @@
     font-size: var(--fontSizeM);
 }
 
+.layer .dismiss {
+    pointer-events: auto;
+    margin-top: 8rem;
+}
+
 .row {
     display: flex;
     flex-direction: row;

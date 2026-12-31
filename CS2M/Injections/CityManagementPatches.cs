@@ -261,12 +261,14 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(LoanSystem), nameof(LoanSystem.ChangeLoan))]
     internal static class LoanChangePatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
-
-        public static void Postfix(int amount)
+        private static bool Prefix(int amount)
         {
-            if (!CityPatchGuard.ShouldSend()) return;
-            CommandInternal.Instance.SendToAll(new LoanChangeCommand { Amount = amount });
+            if (!CityPatchGuard.AllowPanelChange()) return false;
+            if (Command.CurrentRole != MultiplayerRole.Client || !CityPatchGuard.ShouldSend()) return true;
+            // Only the host clamps and books the loan. Its next sample
+            // contains both the updated principal and the resulting balance.
+            CommandInternal.Instance.SendToServer(new LoanChangeCommand { Amount = amount });
+            return false;
         }
     }
 
@@ -419,29 +421,37 @@ namespace CS2M.Injections
     [HarmonyPatch(typeof(NameSystem), nameof(NameSystem.SetCustomName))]
     internal static class CustomNamePatch
     {
-        private static bool Prefix() => CityPatchGuard.AllowPanelChange();
-
-        public static void Postfix(Entity entity, string name)
+        private static bool Prefix(Entity entity, string name, out CustomNameCommand __state)
         {
-            if (!CityPatchGuard.ShouldSend()) return;
+            __state = null;
+            if (!CityPatchGuard.AllowPanelChange()) return false;
+            if (!CityPatchGuard.ShouldSend() || entity == Entity.Null) return true;
             World world = World.DefaultGameObjectInjectionWorld;
             var registry = world?.GetOrCreateSystemManaged<NetworkEntityRegistrySystem>();
             var city = world?.GetOrCreateSystemManaged<CitySystem>();
-            if (registry == null || city == null) return;
-
-            bool isCity = entity == city.City;
-            ulong targetNetId = 0;
-            if (!isCity && !registry.TryGetNetId(entity, out targetNetId))
+            if (registry == null || city == null) return true;
+            var cmd = new CustomNameCommand { Name = name ?? string.Empty };
+            if (entity == city.City) cmd.IsCityTarget = true;
+            else if (world.EntityManager.HasComponent<Game.Net.Aggregate>(entity))
             {
-                return;
+                cmd.StreetEdges = StreetName.Capture(registry, entity);
+                if (cmd.StreetEdges == null) return Command.CurrentRole != MultiplayerRole.Client;
             }
+            else if (registry.TryGetNetId(entity, out ulong id)) cmd.TargetNetId = id;
+            else return true;
 
-            CommandInternal.Instance.SendToAll(new CustomNameCommand
+            if (Command.CurrentRole == MultiplayerRole.Client)
             {
-                IsCityTarget = isCity,
-                TargetNetId = targetNetId,
-                Name = name ?? string.Empty
-            });
+                CommandInternal.Instance.SendToServer(cmd);
+                return false;
+            }
+            __state = cmd;
+            return true;
+        }
+
+        private static void Postfix(CustomNameCommand __state)
+        {
+            if (__state != null) CommandInternal.Instance.SendToClients(__state);
         }
     }
 

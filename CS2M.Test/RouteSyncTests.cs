@@ -94,6 +94,22 @@ namespace CS2M.Test
         }
 
         [Test]
+        public void TwoLinesNeverShareAPreviewEvenWhenTheirStopIdsMatch()
+        {
+            var guard = new ToolReplayGuard();
+            var cmd = Line();
+            cmd.Definitions.Add(new SerializedToolDefinition { ObjectDef = new ObjectDefinitionDto() });
+            Assert.That(guard.GetRejection(cmd, true), Is.Null);
+            var second = Line().Definitions[0];
+            second.RouteWaypoints.RemoveAt(2);
+            cmd.Definitions.Add(second);
+            Assert.That(guard.GetRejection(cmd, true), Does.Contain("Multiple routes"));
+            Assert.That(guard.GetRejection(cmd), Does.Contain("Multiple routes"));
+            cmd.Definitions.RemoveAt(0);
+            Assert.That(guard.GetRejection(cmd), Is.Null);
+        }
+
+        [Test]
         public void InvalidPointRejectsTheEntireBatch()
         {
             var guard = new ToolReplayGuard();

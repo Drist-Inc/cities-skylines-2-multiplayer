@@ -108,7 +108,9 @@ namespace CS2M.Systems
                     if (!WriteIdentity(waypoint) || !em.HasComponent<Waypoint>(waypoint)) return null;
                     Entity stop = em.HasComponent<Connected>(waypoint)
                         ? em.GetComponentData<Connected>(waypoint).m_Connected : Entity.Null;
-                    if (stop == Entity.Null) writer.Write(0UL);
+                    // The stop may already have disappeared with its road. Both
+                    // peers must agree it is gone. A live, unbound stop still fails.
+                    if (stop == Entity.Null || !em.Exists(stop) || em.HasComponent<Deleted>(stop)) writer.Write(0UL);
                     else if (!WriteIdentity(stop)) return null;
                 }
             }

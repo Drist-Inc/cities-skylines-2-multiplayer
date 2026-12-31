@@ -1,8 +1,10 @@
-# CS2M / Cities: Skylines II Multiplayer 1.6.0
+# CS2M / Cities: Skylines II Multiplayer 1.7.0
 
 CS2M lets players build and manage one city together. The host shares a city snapshot, then coordinates construction, zoning, budgets, policies, simulation speed and pause.
 
 [Подключение, синхронизация строительства и восстановление на русском](docs/construction-sync.ru.md)
+
+[Проверка 186 обращений из трекера CSM на CS2M](docs/csm-issues.ru.md)
 
 [Поддерживаемые моды, операции и ограничения для плейсета 12425800](docs/mod-compatibility.ru.md)
 
@@ -12,15 +14,15 @@ CS2M lets players build and manage one city together. The host shares a city sna
 
 ## Install on Windows
 
-**Use the same CS2M 1.6.0 build on the host and every client.** Game versions, required DLCs and required mods must also match.
+**Use the same CS2M 1.7.0 build on the host and every client.** Game versions, required DLCs and required mods must also match.
 
 Before sharing the city, the host checks the client's active mods. Missing requirements block the join and appear in the join menu. Use the same gameplay mods and content on all PCs. I18n Everywhere is optional. CS2M integrations must match in both directions. Extra client mods can pass the check, but different placement rules may cause the host to reject a build.
 
 CS2M checks code mod versions and module IDs, plus the name, size and ZIP directory hash of each required `.cok` pack. To verify every entry in playset 12425800 offline, run [Check-Playset.ps1](scripts/Check-Playset.ps1) with `-VerifyContent`.
 
 1. Save the host's city to a separate slot and close the game. If upgrading manually, move the old `CS2M` folder outside `Mods`.
-2. Extract the entire `CS2M` folder from `CS2M-1.6.0-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
-3. The host loads a city, opens **Multiplayer** from the pause menu, sets a name, port (default `4230`) and optional password, then clicks **Start server**.
+2. Extract the entire `CS2M` folder from `CS2M-1.7.0-win-x64.zip` into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`. Check that `CS2M.dll` and `CS2M.Updater.exe` are directly inside `Mods\CS2M`.
+3. Wait for the host's city to finish loading. Open **Multiplayer** from the pause menu, set a name, port (default `4230`) and optional password, then click **Start server**.
 4. Clients open **Multiplayer** from the main menu, choose distinct names and enter the host's IP and port in separate fields.
 
 **Updates on Windows.** The Multiplayer menu checks the latest stable GitHub release from `Drist-Inc/cities-skylines-2-multiplayer`. Select **Download and update after exit**, wait for the package to be verified and close the game normally. Start it again once installation finishes. Builders can override `CS2M_UPDATE_REPOSITORY` with another trusted `owner/repository` or set it to `off` for manual installation.
@@ -45,7 +47,7 @@ The list holds up to 32 entries. Windows DPAPI encrypts the full list for the cu
 
 The host orders edits from supported tools in the construction journal. A command describes the operation, the selected network IDs and their previous state. The display name does not select a handler. The author also receives the host's decision. A changed target can cause the host to reject the whole gesture.
 
-| Tool interface | Operations implemented in 1.6.0 |
+| Tool interface | Operations implemented in 1.7.0 |
 | --- | --- |
 | Move It 0.5.16 | Final poses of registered objects, nodes, road curves and surfaces, including undo and redo. Up to 512 targets including connected segments. |
 | Tree Controller 1.7.6 | Species, age and decoration of up to 128 existing trees per edit. No whole-map edits or conversions between trees and bushes. |
@@ -89,7 +91,8 @@ If the simulation is busy or edits are awaiting confirmation, wait for the queue
 - A persistent discrepancy can trigger a warning. Background checks continue while you play. **A mismatch alone does not trigger a full city reload.**
 - After a temporary connection loss, the client retries after 2, 5, 10 and 20 seconds. Rejoining the same running host session under the same player name lets you return to your previous camera view and review unconfirmed edits. The client asks the host about pending requests. Only missing or rejected edits can be retried manually, after the target is checked again. An unknown outcome never triggers an automatic demolition.
 - After a game crash, restart and reconnect manually. The previous camera view and pending requests are kept in memory and are lost on exit.
-- Click **Resync** below chat or type `/resync` to request missing edits and compare the city with the host in the background. A successful check keeps the city open. If the history has expired or recovery times out, a notification precedes a full reload from the host. Check the progress panel for queued edits and a three-second summary after loading.
+- Chat keeps the latest 200 messages in memory. Scrolling up pauses automatic scrolling. An automatic reconnect to the same city session preserves the conversation and draft.
+- Click **Resync** below chat or type `/resync` or `/sync` to request missing edits and compare the city with the host in the background. A successful check keeps the city open. If the history has expired or recovery times out, a notification precedes a full reload from the host. Check the progress panel for queued edits and a three-second summary after loading.
 - If the host crashes, open **Multiplayer → Host backups** from the main menu. Choose a compatible copy, confirm **Open backup**, save the city under a new name and start the server again. The host keeps up to three local snapshots (256 MiB each) under `ModsData\CS2M\HostRecovery`. Automatic saves typically run every five minutes. Changes since the snapshot may be lost.
 
 **Target history.** To check whether a queued edit still refers to the same object, the host tracks affected IDs separately from the replay journal. This history covers up to 4,112 revisions or 65,536 changes to targets, whichever limit is reached first. If the required history has expired, select the target again.
@@ -115,13 +118,13 @@ Before tagging a release, run `node scripts/check-release-version.cjs X.Y.Z --se
 ### Windows PowerShell
 
 ```powershell
-.\scripts\package-release.ps1 -Configuration Release -Version 1.6.0
+.\scripts\package-release.ps1 -Configuration Release -Version 1.7.0
 ```
 
 ### Linux or macOS
 
 ```bash
-./scripts/package-release.sh 1.6.0
+./scripts/package-release.sh 1.7.0
 ```
 
 ## License

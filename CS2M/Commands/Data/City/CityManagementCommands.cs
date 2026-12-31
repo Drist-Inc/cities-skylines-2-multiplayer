@@ -74,6 +74,7 @@ namespace CS2M.Commands.Data.City
     {
         public bool IsCityTarget { get; set; }
         public ulong TargetNetId { get; set; }
+        public ulong[] StreetEdges { get; set; }
         public string Name { get; set; }
     }
 

@@ -119,10 +119,11 @@ namespace CS2M.Commands.Handler.City
 
     public class LoanChangeHandler : CommandHandler<LoanChangeCommand>
     {
-        public LoanChangeHandler() { TransactionCmd = false; RelayOnServer = true; }
+        public LoanChangeHandler() { TransactionCmd = false; RelayOnServer = false; }
 
         protected override void Handle(LoanChangeCommand cmd)
         {
+            if (Command.CurrentRole != MultiplayerRole.Server || cmd.SenderId <= 0 || cmd.Amount < 0) return;
             var loans = World.DefaultGameObjectInjectionWorld?.GetOrCreateSystemManaged<LoanSystem>();
             loans?.ChangeLoan(cmd.Amount);
         }
@@ -186,26 +187,33 @@ namespace CS2M.Commands.Handler.City
 
     public class CustomNameHandler : CommandHandler<CustomNameCommand>
     {
-        public CustomNameHandler() { TransactionCmd = false; RelayOnServer = true; }
+        public CustomNameHandler() { TransactionCmd = false; RelayOnServer = false; }
+
+        internal static bool HasSingleTarget(CustomNameCommand cmd) =>
+            (cmd.IsCityTarget ? 1 : 0) + (cmd.TargetNetId != 0 ? 1 : 0) +
+            (cmd.StreetEdges != null ? 1 : 0) == 1;
 
         protected override void Handle(CustomNameCommand cmd)
         {
             World world = World.DefaultGameObjectInjectionWorld;
-            if (world == null) return;
+            if (world == null || !HasSingleTarget(cmd)) return;
             if (cmd.IsCityTarget)
             {
                 world.GetOrCreateSystemManaged<CityConfigurationSystem>().cityName = cmd.Name ?? string.Empty;
-                return;
             }
-
-            var registry = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
-            if (registry != null && registry.TryGetEntity(cmd.TargetNetId, out Entity target) &&
-                !world.EntityManager.HasComponent<Deleted>(target))
+            else
             {
+                var registry = world.GetExistingSystemManaged<NetworkEntityRegistrySystem>();
+                if (registry == null) return;
+                Entity target;
+                if (cmd.StreetEdges != null) target = StreetName.Resolve(registry, cmd.StreetEdges);
+                else if (!registry.TryGetEntity(cmd.TargetNetId, out target)) return;
+                if (target == Entity.Null || world.EntityManager.HasComponent<Deleted>(target)) return;
                 world.GetOrCreateSystemManaged<NameSystem>().SetCustomName(target, cmd.Name ?? string.Empty);
                 if (world.EntityManager.HasComponent<Route>(target))
                     world.GetExistingSystemManaged<TransportationOverviewUISystem>()?.RequestUpdate();
             }
+            if (Command.CurrentRole == MultiplayerRole.Server) CommandInternal.Instance.SendToClients(cmd);
         }
     }
 

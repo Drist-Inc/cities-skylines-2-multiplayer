@@ -82,6 +82,7 @@ namespace CS2M.Commands.Handler.Internal
                 {
                     Errors = result.Errors,
                     MissingMods = result.MissingMods,
+                    DifferentBuilds = result.DifferentVersions.Intersect(result.MissingMods).ToList(),
                     ModVersion = VersionUtil.GetModVersion(),
                     GameVersion = VersionUtil.GetGameVersion(),
                     Mods = ModSupport.Instance.RequiredModsForSync,

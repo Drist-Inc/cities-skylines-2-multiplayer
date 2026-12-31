@@ -1323,10 +1323,20 @@ namespace CS2M.Systems
             {
                 if (!_registry.TryGetEntity(dto.OriginalNetId, out Entity route) || !IsLive(route) ||
                     !EntityManager.HasComponent<Route>(route) || !EntityManager.HasComponent<Game.Routes.Color>(route) ||
-                    !EntityManager.HasComponent<PrefabRef>(route) || !EntityManager.HasBuffer<RouteWaypoint>(route))
+                    !EntityManager.HasComponent<PrefabRef>(route) || !EntityManager.HasBuffer<RouteWaypoint>(route) ||
+                    !EntityManager.HasBuffer<RouteSegment>(route))
                     return false;
                 prefab = EntityManager.GetComponentData<PrefabRef>(route).m_Prefab;
                 var waypoints = EntityManager.GetBuffer<RouteWaypoint>(route, true);
+                // GenerateWaypointsSystem.FillOriginalSegments reads each old
+                // segment directly, including segments omitted by this edit.
+                foreach (var item in EntityManager.GetBuffer<RouteSegment>(route, true))
+                {
+                    var segment = item.m_Segment;
+                    if (!IsLive(segment) || !EntityManager.HasComponent<Game.Routes.Segment>(segment) ||
+                        (uint)EntityManager.GetComponentData<Game.Routes.Segment>(segment).m_Index >= (uint)waypoints.Length)
+                        return false;
+                }
                 existing = new HashSet<Entity>();
                 for (int i = 0; i < waypoints.Length; i++) existing.Add(waypoints[i].m_Waypoint);
             }

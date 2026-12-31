@@ -12,10 +12,14 @@ namespace CS2M.Mods
         public static List<int> RequiredDLCsForSync =>
             GetDlcSupport().Where(dlc => !dlc.ClientSide).Select(dlc => dlc.DlcId.id).ToList();
 
-        private static string GetName(IDlc dlc)
+        internal static string DisplayName(string backendName, string internalName, int id)
         {
-            return (dlc.backendName ?? dlc.internalName).Replace("Cities: Skylines II - ", "");
+            var name = backendName?.Replace("Cities: Skylines II - ", "").Trim();
+            if (string.IsNullOrWhiteSpace(name)) name = internalName?.Trim();
+            return string.IsNullOrWhiteSpace(name) ? $"DLC #{id}" : name;
         }
+
+        private static string GetName(IDlc dlc) => DisplayName(dlc.backendName, dlc.internalName, dlc.id.id);
 
         public static IEnumerable<ModSupportStatus> GetDlcSupport()
         {
@@ -39,7 +43,7 @@ namespace CS2M.Mods
                 }
             }
 
-            return PlatformManager.instance.GetDlcName(id);
+            return DisplayName(PlatformManager.instance.GetDlcName(id), null, id.id);
         }
     }
 }
